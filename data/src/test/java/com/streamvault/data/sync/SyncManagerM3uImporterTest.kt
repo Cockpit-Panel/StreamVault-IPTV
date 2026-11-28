@@ -2,6 +2,7 @@ package com.streamvault.data.sync
 
 import com.google.common.truth.Truth.assertThat
 import com.streamvault.data.parser.M3uParser
+import com.streamvault.data.parser.M3uPlaybackMetadataCodec
 import com.streamvault.domain.model.LegacyProvider as Provider
 import com.streamvault.domain.model.ProviderType
 import kotlinx.coroutines.CancellationException
@@ -27,6 +28,15 @@ import java.io.IOException
 import java.util.zip.GZIPOutputStream
 
 class SyncManagerM3uImporterTest {
+
+    @Test fun `complete Live-only playlist commits an empty Movie section for reconciliation`() = runTest {
+        val fixture = fixture(
+            body = playlistEntry("News", "https://stream.example.com/news.ts").toByteArray(),
+            limits = CatalogSizeLimits(maxM3uDecompressedBytes = 4096, maxM3uLineBytes = 1024)
+        )
+        fixture.importer.importPlaylist(provider(), onProgress = null, includeLive = true, includeMovies = true)
+        verify(fixture.store).finalizeStagedImport(eq(PROVIDER_ID), eq(SESSION_ID), anyOrNull(), anyOrNull(), eq(true), eq(true), any())
+    }
 
     @Test
     fun `unknown length input accepts the exact decompressed byte limit`() = runTest {
@@ -129,6 +139,64 @@ class SyncManagerM3uImporterTest {
     }
 
     @Test
+    fun `adaptive metadata is included in staged channel entity`() = runTest {
+        val playlist = """
+            #EXTM3U
+            #EXTINF:-1 group-title="Protected",Protected channel
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            #KODIPROP:inputstream.adaptive.license_type=clearkey
+            #KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100
+            #EXTVLCOPT:http-user-agent=Mozilla/5.0
+            https://stream.example.com/protected.mpd
+        """.trimIndent().toByteArray()
+        val fixture = fixture(
+            body = playlist,
+            limits = CatalogSizeLimits(maxM3uDecompressedBytes = 4_096, maxM3uLineBytes = 1_024)
+        )
+        var stagedChannels = emptyList<com.streamvault.data.local.entity.ChannelEntity>()
+        doAnswer { invocation ->
+            @Suppress("UNCHECKED_CAST")
+            stagedChannels = (invocation.arguments[2] as List<com.streamvault.data.local.entity.ChannelEntity>).toList()
+            stagedChannels.size
+        }.whenever(fixture.store).stageM3uChannelBatch(any(), any(), any())
+
+        fixture.importer.importPlaylist(provider(), onProgress = null)
+
+        val metadata = M3uPlaybackMetadataCodec.decode(stagedChannels.single().playbackMetadataJson)
+        assertThat(metadata?.manifestType).isEqualTo(com.streamvault.domain.model.StreamType.DASH)
+        assertThat(metadata?.staticClearKeyLicense?.keys).hasSize(1)
+        assertThat(metadata?.userAgent).isEqualTo("Mozilla/5.0")
+    }
+
+    @Test
+    fun `pipe headers are staged as playback metadata`() = runTest {
+        val playlist = """
+            #EXTM3U
+            #EXTINF:-1 group-title="Notícias",CNN Brasil FHD
+            https://stream.example.com/cnnbrasil/index.m3u8|Referer=https://embed.example/&User-Agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64)
+        """.trimIndent().toByteArray()
+        val fixture = fixture(
+            body = playlist,
+            limits = CatalogSizeLimits(maxM3uDecompressedBytes = 4_096, maxM3uLineBytes = 1_024)
+        )
+        var stagedChannels = emptyList<com.streamvault.data.local.entity.ChannelEntity>()
+        doAnswer { invocation ->
+            @Suppress("UNCHECKED_CAST")
+            stagedChannels = (invocation.arguments[2] as List<com.streamvault.data.local.entity.ChannelEntity>).toList()
+            stagedChannels.size
+        }.whenever(fixture.store).stageM3uChannelBatch(any(), any(), any())
+
+        val stats = fixture.importer.importPlaylist(provider(), onProgress = null)
+
+        assertThat(stats.liveCount).isEqualTo(1)
+        val channel = stagedChannels.single()
+        assertThat(channel.streamUrl).isEqualTo("https://stream.example.com/cnnbrasil/index.m3u8")
+        val metadata = M3uPlaybackMetadataCodec.decode(channel.playbackMetadataJson)
+        assertThat(metadata?.referer).isEqualTo("https://embed.example/")
+        assertThat(metadata?.userAgent).isEqualTo("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+    }
+
+    @Test
     fun `http content type charset is honored by the streaming importer`() = runTest {
         val iso88591 = Charsets.ISO_8859_1
         val playlist = "#EXTM3U\n#EXTINF:-1 tvg-id=\"café-tv\" group-title=\"Télévision\",Café\nhttps://stream.example.com/cafe.ts\n"
@@ -141,8 +209,8 @@ class SyncManagerM3uImporterTest {
         doAnswer { invocation ->
             @Suppress("UNCHECKED_CAST")
             stagedChannels = (invocation.arguments[2] as List<com.streamvault.data.local.entity.ChannelEntity>).toList()
-            Unit
-        }.whenever(fixture.store).stageChannelBatch(any(), any(), any())
+            stagedChannels.size
+        }.whenever(fixture.store).stageM3uChannelBatch(any(), any(), any())
 
         fixture.importer.importPlaylist(provider(), onProgress = null)
 
@@ -162,8 +230,8 @@ class SyncManagerM3uImporterTest {
         doAnswer { invocation ->
             @Suppress("UNCHECKED_CAST")
             stagedChannels = (invocation.arguments[2] as List<com.streamvault.data.local.entity.ChannelEntity>).toList()
-            Unit
-        }.whenever(fixture.store).stageChannelBatch(any(), any(), any())
+            stagedChannels.size
+        }.whenever(fixture.store).stageM3uChannelBatch(any(), any(), any())
 
         val stats = fixture.importer.importPlaylist(
             provider(vodClassificationEnabled = false),
@@ -188,8 +256,8 @@ class SyncManagerM3uImporterTest {
         doAnswer { invocation ->
             @Suppress("UNCHECKED_CAST")
             stagedMovies = (invocation.arguments[2] as List<com.streamvault.data.local.entity.MovieEntity>).toList()
-            Unit
-        }.whenever(fixture.store).stageMovieBatch(any(), any(), any())
+            stagedMovies.size
+        }.whenever(fixture.store).stageM3uMovieBatch(any(), any(), any())
 
         val stats = fixture.importer.importPlaylist(
             provider(vodClassificationEnabled = true),
@@ -257,7 +325,7 @@ class SyncManagerM3uImporterTest {
             Triple(
                 liveEntries,
                 CatalogSizeLimits(maxChannelsPerProvider = 1, maxM3uDecompressedBytes = 8_192, maxM3uLineBytes = 1_024),
-                "live-channel limit"
+                "channel limit"
             ),
             Triple(
                 movieEntries,
@@ -320,7 +388,7 @@ class SyncManagerM3uImporterTest {
         )
         doAnswer { throw IOException("database full") }
             .whenever(fixture.store)
-            .stageChannelBatch(any(), any(), any())
+            .stageM3uChannelBatch(any(), any(), any())
 
         val failure = runCatching {
             fixture.importer.importPlaylist(provider(), onProgress = null, batchSize = 1)
@@ -339,7 +407,7 @@ class SyncManagerM3uImporterTest {
         )
         doAnswer { throw CancellationException("cancelled") }
             .whenever(fixture.store)
-            .stageChannelBatch(any(), any(), any())
+            .stageM3uChannelBatch(any(), any(), any())
 
         val failure = runCatching {
             fixture.importer.importPlaylist(provider(), onProgress = null, batchSize = 1)
@@ -359,6 +427,30 @@ class SyncManagerM3uImporterTest {
     ): Fixture {
         val store = mock<SyncCatalogStore>()
         whenever(store.newSessionId()).thenReturn(SESSION_ID)
+        val stagedChannelIds = mutableSetOf<Long>()
+        whenever(store.stageM3uChannelBatch(any(), any(), any())).thenAnswer { invocation ->
+            val incomingIds = invocation.getArgument<List<com.streamvault.data.local.entity.ChannelEntity>>(2)
+                .map { it.streamId }
+                .distinct()
+                .filterNot(stagedChannelIds::contains)
+            if (stagedChannelIds.size + incomingIds.size > limits.maxChannelsPerProvider) {
+                throw CatalogAdmissionExceeded("Staged channel limit exceeded")
+            }
+            stagedChannelIds.addAll(incomingIds)
+            incomingIds.size
+        }
+        val stagedMovieIds = mutableSetOf<Long>()
+        whenever(store.stageM3uMovieBatch(any(), any(), any())).thenAnswer { invocation ->
+            val incomingIds = invocation.getArgument<List<com.streamvault.data.local.entity.MovieEntity>>(2)
+                .map { it.streamId }
+                .distinct()
+                .filterNot(stagedMovieIds::contains)
+            if (stagedMovieIds.size + incomingIds.size > limits.maxMoviesPerProvider) {
+                throw CatalogAdmissionExceeded("Staged movie limit exceeded")
+            }
+            stagedMovieIds.addAll(incomingIds)
+            incomingIds.size
+        }
         val fixture = Fixture(store)
         doAnswer {
             fixture.finalized = true

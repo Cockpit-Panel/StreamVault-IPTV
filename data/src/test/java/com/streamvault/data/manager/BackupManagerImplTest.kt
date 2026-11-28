@@ -33,6 +33,7 @@ import com.streamvault.data.local.entity.RecordingScheduleEntity
 import com.streamvault.data.local.entity.SeriesEntity
 import com.streamvault.data.local.entity.VirtualGroupEntity
 import com.streamvault.data.mapper.toEntity
+import com.streamvault.data.mapper.toDomain
 import com.streamvault.data.provider.toProviderSnapshot
 import com.streamvault.data.preferences.PreferencesRepository
 import com.streamvault.data.security.CredentialCrypto
@@ -44,6 +45,10 @@ import com.streamvault.domain.manager.BackupRestoreOutcome
 import com.streamvault.domain.manager.BackupProviderReference
 import com.streamvault.domain.manager.PortableCategoryReference
 import com.streamvault.domain.manager.PortableCategorySortReference
+import com.streamvault.domain.manager.PortableLiveChannelOrderBackup
+import com.streamvault.domain.manager.PortableLiveChannelIdentity
+import com.streamvault.domain.manager.PortableCombinedLiveChannelOrderBackup
+import com.streamvault.domain.manager.PortableCombinedCategoryOrderBackup
 import com.streamvault.domain.manager.PortableChannelReference
 import com.streamvault.domain.manager.PortableContentReference
 import com.streamvault.domain.manager.PortableFavoriteBackup
@@ -72,6 +77,9 @@ import com.streamvault.domain.model.AppHomeDashboardShelf
 import com.streamvault.domain.model.AppTopLevelDestination
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.Category
+import com.streamvault.domain.model.LiveChannelOrder
+import com.streamvault.domain.model.LiveChannelOrderMode
+import com.streamvault.domain.model.LiveCategoryOrder
 import com.streamvault.domain.model.DecoderMode
 import com.streamvault.domain.model.Favorite
 import com.streamvault.domain.model.EpgSource
@@ -89,6 +97,8 @@ import com.streamvault.domain.model.StalkerConfig
 import com.streamvault.domain.repository.ProviderSnapshotRepository
 import com.streamvault.domain.model.XmltvTimezonePolicy
 import com.streamvault.domain.repository.CategoryRepository
+import com.streamvault.domain.repository.LiveChannelOrderRepository
+import com.streamvault.domain.repository.LiveChannelOrderSaveResult
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -102,6 +112,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.argThat
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doThrow
@@ -112,6 +123,33 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 class BackupManagerImplTest {
+
+    @Test
+    fun `importConfig restores movie and series featured modes independently`() = runBlocking {
+        val context: Context = mock()
+        val resolver: ContentResolver = mock()
+        val preferences: PreferencesRepository = mock()
+        val providerDao: ProviderDao = mock()
+        whenever(context.contentResolver).thenReturn(resolver)
+        whenever(providerDao.getAllSync()).thenReturn(emptyList())
+        val backup = BackupData(preferences = mapOf(
+            "movieFeaturedMode" to "RANDOM",
+            "seriesFeaturedMode" to "UP_NEXT"
+        ))
+        whenever(resolver.openInputStream(Uri.parse("content://featured-modes"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(backup).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferences,
+            providerDao = providerDao
+        ).importConfig("content://featured-modes", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        verify(preferences).setVodFeaturedMode(series = false, mode = "RANDOM")
+        verify(preferences).setVodFeaturedMode(series = true, mode = "UP_NEXT")
+    }
 
     @Test
     fun `v14 import durably queues catalog state that is unavailable before sync`() = runBlocking {
@@ -406,6 +444,107 @@ class BackupManagerImplTest {
     }
 
     @Test
+    fun `inspectBackup accepts release-obfuscated portable favorites with EPG and hidden state`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val playbackHistoryDao: PlaybackHistoryDao = mock()
+        val recordingManager: RecordingManager = mock()
+        val payload = """
+            {
+              "version":18,
+              "providerSnapshots":[
+                {
+                  "provider":{"id":1,"name":"News IPTV","type":"XTREAM_CODES","isActive":true,"status":"UNKNOWN","lastSyncedAt":0,"createdAt":1700000000000},
+                  "xtreamConfig":{"serverUrl":"https://example.com","username":"user","password":"pass","httpUserAgent":"","httpHeaders":"","epgSyncMode":"BACKGROUND","guideSourcePolicy":"AUTO","channelLogoSourcePolicy":"SUPPLIER_PREFERRED","fastSyncEnabled":true,"liveSyncMode":"AUTO","schemaVersion":1,"preferredLiveStreamFormat":null}
+                }
+              ],
+              "providerCredentials":[
+                {"a":"https://example.com","b":"user","c":"pass","d":"XTREAM_CODES"}
+              ],
+              "portableFavorites":[
+                {"a":{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"LIVE","c":"42","f":"News"},"b":3,"c":1700000000000}
+              ],
+              "portableManualEpgMappings":[
+                {"a":{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"LIVE","c":"42","f":"News"},"b":"https://example.com/guide-1.xml","c":"news.example","d":"EXTERNAL","e":"MANUAL","f":1.0}
+              ],
+              "portableHiddenContent":[
+                {"a":{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"LIVE","c":"42","f":"News"}}
+              ],
+              "portableProviderPreferences":{
+                "a":[{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"}],
+                "g":[{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":42,"c":"News","d":"https://example.com/live/42","e":7}],
+                "vodTrackPreferences":[{"a":{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"LIVE","c":"42","f":"News"},"b":{"a":{"a":"audio-track","b":"en","c":"English","d":false},"b":null}}]
+              },
+              "epgSources":[
+                {"id":1,"name":"Guide 1","url":"https://example.com/guide-1.xml"},
+                {"id":2,"name":"Guide 2","url":"https://example.com/guide-2.xml"},
+                {"id":3,"name":"Guide 3","url":"https://example.com/guide-3.xml"}
+              ],
+              "providerEpgAssignments":[
+                {"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"https://example.com/guide-1.xml","c":0,"d":true}
+              ],
+              "scheduledRecordings":[
+                {"a":"https://example.com","b":"user","c":null,"d":42,"e":"News","f":"https://example.com/live/42","g":1700000000000,"h":1700003600000,"i":null,"j":null,"k":0,"l":0,"m":null,"n":"NONE","o":null,"p":"XTREAM_CODES","q":{"a":{"a":"https://example.com","b":"user","c":null,"d":"XTREAM_CODES"},"b":"LIVE","c":"42","f":"News"}}
+              ]
+            }
+        """.trimIndent()
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(contentResolver.openInputStream(anyOrNull())).thenAnswer {
+            ByteArrayInputStream(payload.toByteArray())
+        }
+        whenever(providerDao.getAllSync()).thenReturn(emptyList())
+        whenever(playbackHistoryDao.getAllSync()).thenReturn(emptyList())
+        whenever(recordingManager.observeRecordingItems()).thenReturn(flowOf(emptyList()))
+
+        val manager = BackupManagerImpl(
+            context = context,
+            preferencesRepository = mock(),
+            credentialCrypto = mock(),
+            providerDao = providerDao,
+            favoriteDao = mock(),
+            virtualGroupDao = mock(),
+            playbackHistoryDao = playbackHistoryDao,
+            movieDao = mock(),
+            episodeDao = mock(),
+            categoryRepository = mock(),
+            recordingScheduleDao = mock(),
+            recordingManager = recordingManager,
+            transactionRunner = object : DatabaseTransactionRunner {
+                override suspend fun <T> inTransaction(block: suspend () -> T): T = block()
+            },
+            gson = Gson(),
+            channelDao = mock(),
+            seriesDao = mock()
+        )
+
+        val readMethod = BackupManagerImpl::class.java
+            .getDeclaredMethod("readBackupData", String::class.java)
+            .apply { isAccessible = true }
+        val parsed = readMethod.invoke(manager, "content://release-obfuscated-portable-favorite")
+        val dataField = parsed!!::class.java.getDeclaredField("data").apply { isAccessible = true }
+        val parsedData = dataField.get(parsed) as BackupData
+        assertThat(parsedData.portableManualEpgMappings?.single()?.content?.remoteContentId).isEqualTo("42")
+        assertThat(parsedData.portableManualEpgMappings?.single()?.sourceUrl)
+            .isEqualTo("https://example.com/guide-1.xml")
+        assertThat(parsedData.portableHiddenContent?.single()?.content?.name).isEqualTo("News")
+        assertThat(parsedData.portableProviderPreferences?.hiddenChannels?.single()?.remoteCategoryId).isEqualTo(7L)
+        assertThat(parsedData.portableProviderPreferences?.vodTrackPreferences?.single()?.preferences?.audio?.trackId)
+            .isEqualTo("audio-track")
+        assertThat(parsedData.providerEpgAssignments?.single()?.sourceUrl)
+            .isEqualTo("https://example.com/guide-1.xml")
+        assertThat(parsedData.providerCredentials?.single()?.password).isEqualTo("pass")
+        assertThat(parsedData.scheduledRecordings?.single()?.channel?.remoteContentId).isEqualTo("42")
+
+        val result = manager.inspectBackup("content://release-obfuscated-portable-favorite")
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        val preview = (result as Result.Success).data
+        assertThat(preview.favoriteCount).isEqualTo(1)
+        assertThat(preview.providerCount).isEqualTo(1)
+    }
+
+    @Test
     fun `release obfuscated backup fields remain importable`() = runBlocking {
         val payload = """{"version":12,"portableProviderPreferences":{"a":[{"a":"https://example.com","b":"user"}],"e":false,"f":[],"g":[],"h":[],"i":[{"a":{"a":"https://example.com","b":"user"},"b":"News","c":"LIVE","d":50}],"j":true,"k":[{"a":{"a":"https://example.com","b":"user"},"b":"LIVE","c":"TITLE_ASC"}],"l":true,"m":[{"a":{"a":"https://example.com","b":"user"},"b":30}],"n":true,"o":[{"a":{"a":"https://example.com","b":"user"},"b":"news","c":400}],"p":true,"q":[{"a":{"a":"https://example.com","b":"user"},"b":"movie","c":401}],"r":true,"s":[],"t":[{"a":{"a":{"a":"https://example.com","b":"user"},"b":400,"c":"News","d":"https://example.com/news"},"b":"FIT","c":125}],"u":true}}"""
         val checksum = "sha256:" + MessageDigest.getInstance("SHA-256")
@@ -611,7 +750,7 @@ class BackupManagerImplTest {
     fun `inspectBackup rejects unsupported version before reading sections`() = runBlocking {
         val error = inspectAdmissionFailure(
             "unsupported-version",
-            """{"version":15,"preferences":{"value":"${"x".repeat(8_193)}"}}"""
+            """{"version":999,"preferences":{"value":"${"x".repeat(8_193)}"}}"""
         )
 
         assertThat(error.reason).isEqualTo(BackupAdmissionReason.UNSUPPORTED_VERSION)
@@ -1641,6 +1780,33 @@ class BackupManagerImplTest {
     }
 
     @Test
+    fun `importConfig restores Stremio add-on visibility preference`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val providerDao: ProviderDao = mock()
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(emptyList())
+        whenever(contentResolver.openInputStream(Uri.parse("content://backup-stremio-visibility"))).thenReturn(
+            ByteArrayInputStream(
+                Gson().toJson(BackupData(preferences = mapOf("hideStremioAddons" to "true"))).toByteArray()
+            )
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao
+        ).importConfig(
+            uriString = "content://backup-stremio-visibility",
+            plan = preferencesOnlyPlan()
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        verify(preferencesRepository).setHideStremioAddons(true)
+    }
+
+    @Test
     fun `importConfig clears optional guide preferences when backup has no selected value`() = runBlocking {
         val context: Context = mock()
         val contentResolver: ContentResolver = mock()
@@ -1680,6 +1846,47 @@ class BackupManagerImplTest {
         assertThat(result).isInstanceOf(Result.Success::class.java)
         verify(preferencesRepository).clearGuideDefaultCategoryId()
         verify(preferencesRepository).clearGuideAnchorTime()
+        Unit
+    }
+
+    @Test
+    fun `importConfig restores pinned subtitle languages in order`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val providerDao: ProviderDao = mock()
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(emptyList())
+        whenever(contentResolver.openInputStream(Uri.parse("content://backup-pinned-subtitles"))).thenReturn(
+            ByteArrayInputStream(
+                Gson().toJson(
+                    BackupData(
+                        preferences = mapOf(
+                            "pinnedSubtitleLanguages" to "ru\nen\npt-br"
+                        )
+                    )
+                ).toByteArray()
+            )
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao
+        ).importConfig(
+            uriString = "content://backup-pinned-subtitles",
+            plan = BackupImportPlan(
+                importPreferences = true,
+                importProviders = false,
+                importSavedLibrary = false,
+                importPlaybackHistory = false,
+                importMultiViewPresets = false,
+                importRecordingSchedules = false
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        verify(preferencesRepository).setPinnedSubtitleLanguages(listOf("ru", "en", "pt-br"))
         Unit
     }
 
@@ -2069,6 +2276,7 @@ class BackupManagerImplTest {
         val categoryRepository: CategoryRepository = mock()
         val virtualGroupDao: VirtualGroupDao = mock()
         val channelDao: ChannelDao = mock()
+        val orderRepository: LiveChannelOrderRepository = mock()
         val provider = Provider(
             id = 2L,
             name = "Source",
@@ -2102,14 +2310,15 @@ class BackupManagerImplTest {
         whenever(preferencesRepository.vodVariantSelections)
             .thenReturn(flowOf(mapOf("${provider.id}|movie" to 401L)))
         whenever(categoryRepository.getCategories(provider.id)).thenReturn(flowOf(listOf(category)))
-        whenever(virtualGroupDao.getById(60L)).thenReturn(
-            VirtualGroupEntity(
-                id = 60L,
-                providerId = provider.id,
-                name = "My News",
-                contentType = ContentType.LIVE
-            )
+        val portableGroup = VirtualGroupEntity(
+            id = 60L,
+            providerId = provider.id,
+            name = "My News",
+            contentType = ContentType.LIVE,
+            identityKey = "portable-group-key"
         )
+        whenever(virtualGroupDao.getById(60L)).thenReturn(portableGroup)
+        whenever(virtualGroupDao.getByType(provider.id, ContentType.LIVE.name)).thenReturn(flowOf(listOf(portableGroup)))
         whenever(channelDao.getById(40L)).thenReturn(
             ChannelEntity(
                 id = 40L,
@@ -2128,6 +2337,18 @@ class BackupManagerImplTest {
                 providerId = provider.id
             )
         )
+        whenever(channelDao.getByProviderSync(provider.id)).thenReturn(listOf(
+            ChannelEntity(id = 40L, streamId = 900L, name = "Preferred News", streamUrl = "https://example.com/live/900", providerId = provider.id),
+            ChannelEntity(id = 41L, streamId = 801L, name = "Other News", streamUrl = "https://example.com/live/801", providerId = provider.id)
+        ))
+        whenever(orderRepository.observe(any())).thenAnswer { invocation ->
+            val scope = invocation.getArgument<com.streamvault.domain.model.LiveChannelOrderScope>(0)
+            flowOf(when (scope.categoryKey) {
+                "live:favorites" -> LiveChannelOrder(LiveChannelOrderMode.MANUAL, listOf("stream:900"))
+                "live:group:portable-group-key" -> LiveChannelOrder(LiveChannelOrderMode.MANUAL, listOf("stream:801"))
+                else -> LiveChannelOrder()
+            })
+        }
         val movieDao: MovieDao = mock()
         whenever(movieDao.getById(401L)).thenReturn(
             MovieEntity(
@@ -2144,7 +2365,8 @@ class BackupManagerImplTest {
             categoryRepository = categoryRepository,
             virtualGroupDao = virtualGroupDao,
             channelDao = channelDao,
-            movieDao = movieDao
+            movieDao = movieDao,
+            liveChannelOrderRepository = orderRepository
         ).buildPortableProviderPreferences(listOf(provider))
 
         val providerReference = BackupProviderReference(
@@ -2166,7 +2388,830 @@ class BackupManagerImplTest {
         assertThat(portable.epgTimeShiftsSpecified).isTrue()
         assertThat(portable.liveVariantSelections.single().logicalGroupId).isEqualTo("news")
         assertThat(portable.vodVariantSelections.single().rawItemId).isEqualTo(401L)
+        assertThat(portable.liveChannelOrders.filter { it.isFavorites }.single().manualChannels)
+            .containsExactly(PortableLiveChannelIdentity(BackupProviderReference(
+                provider.serverUrl, provider.username, providerType = provider.type
+            ), 900L))
+        assertThat(portable.liveChannelOrders.single { it.group != null }.group?.identityKey).isEqualTo("portable-group-key")
+        assertThat(portable.liveChannelOrders.single { it.group != null }.manualChannels.single().streamId).isEqualTo(801L)
         assertThat(portable.unresolvedReferences).isEmpty()
+    }
+
+    @Test
+    fun `portable guide default category preserves all channels selection`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        whenever(preferencesRepository.lastActiveProviderId).thenReturn(flowOf(null))
+        whenever(preferencesRepository.guideDefaultCategoryId)
+            .thenReturn(flowOf(com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID))
+        whenever(preferencesRepository.promotedLiveGroupIds).thenReturn(flowOf(emptySet()))
+        whenever(preferencesRepository.epgTimeShiftsByProvider).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.liveVariantSelections).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.vodVariantSelections).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.vodTrackPreferencesByScope).thenReturn(flowOf(emptyMap()))
+
+        val portable = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository
+        ).buildPortableProviderPreferences(emptyList())
+
+        assertThat(portable.guideDefaultVirtualCategoryId)
+            .isEqualTo(com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID)
+        assertThat(portable.guideDefaultCategory).isNull()
+        assertThat(portable.unresolvedReferences).isEmpty()
+
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(emptyList())
+        whenever(contentResolver.openInputStream(anyOrNull())).thenReturn(
+            ByteArrayInputStream(
+                Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray()
+            )
+        )
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao
+        ).importConfig("content://guide-default-all-channels", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.outcome).isEqualTo(BackupRestoreOutcome.COMPLETE)
+        verify(preferencesRepository).setGuideDefaultCategoryId(
+            com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID
+        )
+    }
+
+    @Test
+    fun `portable live channel order remaps remote identities onto target local rows`(): Unit = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val categoryDao: CategoryDao = mock()
+        val channelDao: ChannelDao = mock()
+        val orders: LiveChannelOrderRepository = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source",
+            type = ProviderType.XTREAM_CODES,
+            serverUrl = "https://example.com",
+            username = "viewer"
+        )
+        val targetProvider = sourceProvider.copy(id = 9L, name = "Target")
+        val providerReference = BackupProviderReference(
+            sourceProvider.serverUrl,
+            sourceProvider.username,
+            providerType = sourceProvider.type
+        )
+        val category = CategoryEntity(
+            id = 500L,
+            categoryId = 51L,
+            name = "News",
+            type = ContentType.LIVE,
+            providerId = targetProvider.id
+        )
+        val targetChannels = listOf(
+            ChannelEntity(id = 801L, streamId = 800L, name = "Eight Hundred", categoryId = 51L, providerId = targetProvider.id),
+            ChannelEntity(id = 902L, streamId = 900L, name = "Nine Hundred", categoryId = 51L, providerId = targetProvider.id),
+            ChannelEntity(id = 1003L, streamId = 1000L, name = "New Channel", categoryId = 51L, providerId = targetProvider.id)
+        )
+        val backup = BackupData(
+            portableProviderPreferences = PortableProviderPreferencesBackup(
+                providers = listOf(providerReference),
+                liveChannelOrdersSpecified = true,
+                liveChannelOrders = listOf(
+                    PortableLiveChannelOrderBackup(
+                        provider = providerReference,
+                        category = PortableCategoryReference(providerReference, "News", ContentType.LIVE, 51L),
+                        mode = LiveChannelOrderMode.MANUAL.name,
+                        manualChannels = listOf(
+                            PortableLiveChannelIdentity(providerReference, 900L),
+                            PortableLiveChannelIdentity(providerReference, 800L)
+                        )
+                    )
+                )
+            )
+        )
+
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(
+            flowOf(listOf(Category(id = 51L, name = "News", type = ContentType.LIVE)))
+        )
+        whenever(categoryDao.getByProviderAndTypeSync(targetProvider.id, ContentType.LIVE.name)).thenReturn(listOf(category))
+        whenever(channelDao.getByProviderSync(targetProvider.id)).thenReturn(targetChannels)
+        whenever(orders.observe(any())).thenReturn(flowOf(LiveChannelOrder(catalogRevision = "catalog-token")))
+        whenever(orders.save(any(), any(), any())).thenAnswer { invocation ->
+            LiveChannelOrderSaveResult.Saved(invocation.getArgument<LiveChannelOrder>(2))
+        }
+        whenever(contentResolver.openInputStream(Uri.parse("content://portable-live-order"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(backup).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            channelDao = channelDao,
+            categoryRepository = categoryRepository,
+            storedProviders = listOf(targetProvider),
+            categoryDao = categoryDao,
+            liveChannelOrderRepository = orders
+        ).importConfig("content://portable-live-order", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        val categoryScope = com.streamvault.domain.policy.liveChannelOrderScope(
+            targetProvider,
+            Category(id = 51L, name = "News", type = ContentType.LIVE)
+        )
+        verify(orders).save(
+            eq(categoryScope),
+            eq(0L),
+            argThat { mode == LiveChannelOrderMode.MANUAL &&
+                manualKeys == listOf("stream:900", "stream:800", "stream:1000") &&
+                catalogRevision == "catalog-token" }
+        )
+    }
+
+    @Test
+    fun `portable favorites and custom group orders restore by stable provider and group identity`(): Unit = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val channelDao: ChannelDao = mock()
+        val favoriteDao: FavoriteDao = mock()
+        val virtualGroupDao: VirtualGroupDao = mock()
+        val orders: LiveChannelOrderRepository = mock()
+        val sourceProvider = Provider(
+            id = 2L, name = "Source", type = ProviderType.XTREAM_CODES,
+            serverUrl = "https://example.com", username = "viewer"
+        )
+        val targetProvider = sourceProvider.copy(id = 9L, name = "Target")
+        val providerReference = BackupProviderReference(
+            sourceProvider.serverUrl, sourceProvider.username, providerType = sourceProvider.type
+        )
+        val targetRows = listOf(
+            ChannelEntity(id = 801L, streamId = 800L, name = "Family", providerId = targetProvider.id),
+            ChannelEntity(id = 902L, streamId = 900L, name = "Favorite", providerId = targetProvider.id)
+        )
+        val targetGroup = VirtualGroupEntity(
+            id = 404L, providerId = targetProvider.id, name = "Renamed Family",
+            contentType = ContentType.LIVE, identityKey = "opaque-family-key"
+        )
+        val portable = BackupData(
+            portableProviderPreferences = PortableProviderPreferencesBackup(
+                providers = listOf(providerReference),
+                liveChannelOrdersSpecified = true,
+                liveChannelOrders = listOf(
+                    PortableLiveChannelOrderBackup(
+                        provider = providerReference,
+                        mode = LiveChannelOrderMode.MANUAL.name,
+                        isFavorites = true,
+                        manualChannels = listOf(PortableLiveChannelIdentity(providerReference, 900L))
+                    ),
+                    PortableLiveChannelOrderBackup(
+                        provider = providerReference,
+                        mode = LiveChannelOrderMode.MANUAL.name,
+                        group = PortableVirtualGroupReference(
+                            providerReference, "Original Family", ContentType.LIVE, "opaque-family-key"
+                        ),
+                        manualChannels = listOf(PortableLiveChannelIdentity(providerReference, 800L))
+                    )
+                )
+            )
+        )
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(flowOf(emptyList()))
+        whenever(channelDao.getByProviderSync(targetProvider.id)).thenReturn(targetRows)
+        whenever(favoriteDao.getAllByType(targetProvider.id, ContentType.LIVE.name)).thenReturn(flowOf(listOf(
+            com.streamvault.data.local.entity.FavoriteEntity(
+                id = 11L, providerId = targetProvider.id, contentId = 902L,
+                contentType = ContentType.LIVE, position = 0
+            ),
+            com.streamvault.data.local.entity.FavoriteEntity(
+                id = 12L, providerId = targetProvider.id, contentId = 801L,
+                contentType = ContentType.LIVE, position = 0, groupId = targetGroup.id
+            )
+        )))
+        whenever(virtualGroupDao.getByType(targetProvider.id, ContentType.LIVE.name)).thenReturn(flowOf(listOf(targetGroup)))
+        whenever(orders.observe(any())).thenReturn(flowOf(LiveChannelOrder(revision = 2L, catalogRevision = "catalog-token")))
+        whenever(orders.save(any(), any(), any())).thenAnswer { invocation ->
+            LiveChannelOrderSaveResult.Saved(invocation.getArgument<LiveChannelOrder>(2))
+        }
+        whenever(contentResolver.openInputStream(Uri.parse("content://portable-virtual-orders"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(portable).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            channelDao = channelDao,
+            favoriteDao = favoriteDao,
+            virtualGroupDao = virtualGroupDao,
+            categoryRepository = categoryRepository,
+            storedProviders = listOf(targetProvider),
+            liveChannelOrderRepository = orders
+        ).importConfig("content://portable-virtual-orders", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.unresolvedReferences).isEmpty()
+        val providerIdentity = com.streamvault.domain.policy.liveProviderOrderIdentity(targetProvider)
+        verify(orders).save(
+            eq(com.streamvault.domain.policy.liveFavoritesOrderScope(providerIdentity)),
+            eq(2L),
+            argThat { mode == LiveChannelOrderMode.MANUAL && manualKeys == listOf("stream:900") }
+        )
+        verify(orders).save(
+            eq(com.streamvault.domain.policy.liveCustomGroupOrderScope(targetProvider, targetGroup.toDomain())),
+            eq(2L),
+            argThat { mode == LiveChannelOrderMode.MANUAL && manualKeys == listOf("stream:800") }
+        )
+    }
+
+    @Test
+    fun `portable combined order remaps profile and stream identities without room ids`(): Unit = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val profileDao: com.streamvault.data.local.dao.CombinedM3uProfileDao = mock()
+        val memberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val channelDao: ChannelDao = mock()
+        val orders: LiveChannelOrderRepository = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source playlist",
+            type = ProviderType.M3U,
+            serverUrl = "https://playlist.example.test/list.m3u"
+        )
+        val targetProvider = sourceProvider.copy(id = 91L, name = "Restored playlist")
+        val providerReference = BackupProviderReference(
+            sourceProvider.serverUrl,
+            sourceProvider.username,
+            providerType = sourceProvider.type
+        )
+        val profileIdentity = "combined-profile-portable-key"
+        val portable = PortableProviderPreferencesBackup(
+            providers = listOf(providerReference),
+            combinedLiveChannelOrdersSpecified = true,
+            combinedLiveChannelOrders = listOf(
+                PortableCombinedLiveChannelOrderBackup(
+                    profileIdentityKey = profileIdentity,
+                    categoryKey = "live:all",
+                    mode = LiveChannelOrderMode.MANUAL.name,
+                    manualChannels = listOf(PortableLiveChannelIdentity(providerReference, 7401L))
+                )
+            )
+        )
+        val profile = com.streamvault.data.local.entity.CombinedM3uProfileEntity(
+            id = 44L,
+            identityKey = profileIdentity,
+            name = "Family",
+            createdAt = 1L,
+            updatedAt = 2L
+        )
+        whenever(memberDao.getForProfileSync(profile.id)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(
+                id = 1L,
+                profileId = profile.id,
+                providerId = targetProvider.id,
+                priority = 0,
+                enabled = true,
+                providerName = targetProvider.name
+            )
+        ))
+        whenever(channelDao.getByProviderSync(targetProvider.id)).thenReturn(listOf(
+            ChannelEntity(id = 405L, streamId = 7401L, name = "One", providerId = targetProvider.id)
+        ))
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(profileDao.getAll()).thenReturn(flowOf(listOf(profile)))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(flowOf(emptyList()))
+        whenever(orders.observe(any())).thenReturn(flowOf(LiveChannelOrder(revision = 3L)))
+        whenever(orders.save(any(), any(), any())).thenAnswer { invocation ->
+            LiveChannelOrderSaveResult.Saved(invocation.getArgument<LiveChannelOrder>(2))
+        }
+        whenever(contentResolver.openInputStream(Uri.parse("content://portable-combined-order"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            channelDao = channelDao,
+            categoryRepository = categoryRepository,
+            storedProviders = listOf(targetProvider),
+            combinedM3uProfileDao = profileDao,
+            combinedM3uProfileMemberDao = memberDao,
+            liveChannelOrderRepository = orders
+        ).importConfig("content://portable-combined-order", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        val restored = (result as Result.Success).data
+        assertThat(restored.unresolvedReferences).isEmpty()
+        assertThat(restored.importedSections).contains("Preferences")
+        verify(profileDao).getAll()
+        val expectedScope = com.streamvault.domain.model.LiveChannelOrderScope(
+            "combined:$profileIdentity",
+            "live:all"
+        )
+        verify(orders).save(
+            eq(expectedScope),
+            eq(3L),
+            argThat {
+                mode == LiveChannelOrderMode.MANUAL &&
+                    manualKeys.singleOrNull()?.matches(Regex("provider:[0-9a-f]{64}\\|stream:7401")) == true
+            }
+        )
+    }
+
+    @Test
+    fun `legacy combined backup maps orders only to matching provider membership`() = runBlocking {
+        val profiles: com.streamvault.data.local.dao.CombinedM3uProfileDao = mock()
+        val members: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val provider = Provider(id = 7, name = "Provider", type = ProviderType.M3U, serverUrl = "https://example.test/list")
+        val other = provider.copy(id = 8, serverUrl = "https://other.test/list")
+        val reference = BackupProviderReference(provider.serverUrl, provider.username, providerType = provider.type)
+        val source = com.streamvault.domain.manager.CombinedM3uProfileBackup(name = "Family", identityKey = "legacy-combined-1",
+            members = listOf(com.streamvault.domain.manager.CombinedM3uProfileMemberBackup(reference, priority = 0)))
+        val portable = PortableProviderPreferencesBackup(combinedLiveChannelOrders = listOf(
+            com.streamvault.domain.manager.PortableCombinedLiveChannelOrderBackup("legacy-combined-1", "live:all", mode = "MANUAL")))
+        whenever(profiles.getAll()).thenReturn(flowOf(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileEntity(id = 10, identityKey = "wrong", name = "Family"),
+            com.streamvault.data.local.entity.CombinedM3uProfileEntity(id = 11, identityKey = "correct", name = "Family"))))
+        whenever(members.getForProfileSync(10)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(1, 10, 8, 0, true, "Other")))
+        whenever(members.getForProfileSync(11)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(2, 11, 7, 0, true, "Provider")))
+        val manager = backupManagerForValidation(context = mock(), combinedM3uProfileDao = profiles,
+            combinedM3uProfileMemberDao = members)
+        val remapped = manager.remapLegacyCombinedOrderReferences(BackupData(combinedM3uProfiles = listOf(source)), portable, listOf(provider, other))
+        assertThat(remapped.combinedLiveChannelOrders.single().profileIdentityKey).isEqualTo("correct")
+        val unresolved = manager.remapLegacyCombinedOrderReferences(BackupData(), portable, listOf(provider, other))
+        assertThat(unresolved.combinedLiveChannelOrders.single().profileIdentityKey).startsWith("unresolved-legacy:")
+    }
+
+    @Test
+    fun `portable provider category order preserves group identity and section positions`() = runBlocking {
+        val preferences: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val groups: VirtualGroupDao = mock()
+        val provider = Provider(id = 29L, name = "Playlist", type = ProviderType.M3U, serverUrl = "https://playlist.example.test/list.m3u")
+        val group = com.streamvault.data.local.entity.VirtualGroupEntity(id = 42, providerId = provider.id,
+            name = "Family", identityKey = "stable-family")
+        stubGuidePreferenceExport(preferences, 0L)
+        whenever(categoryRepository.getCategories(provider.id)).thenReturn(flowOf(listOf(
+            Category(id = 81, name = "News", type = ContentType.LIVE),
+            Category(id = 82, name = "Sports", type = ContentType.LIVE)
+        )))
+        whenever(groups.getByType(provider.id, ContentType.LIVE.name)).thenReturn(flowOf(listOf(group)))
+        whenever(preferences.getLiveCategoryOrder(provider.id)).thenReturn(flowOf(LiveCategoryOrder(
+            normalIds = listOf(82, 81), pinnedIds = listOf(81),
+            personalIds = listOf(-42, com.streamvault.domain.model.VirtualCategoryIds.FAVORITES)
+        )))
+        val portable = backupManagerForValidation(context = mock(), preferencesRepository = preferences,
+            categoryRepository = categoryRepository, virtualGroupDao = groups).buildPortableProviderPreferences(listOf(provider))
+        val order = portable.providerLiveCategoryOrders!!.single()
+        assertThat(order.normalCategoryIds).containsExactly(82L, 81L).inOrder()
+        assertThat(order.pinnedOrderCategoryIds).containsExactly(81L).inOrder()
+        assertThat(order.personalKeys).containsExactly("group:stable-family", "favorites").inOrder()
+    }
+
+    @Test
+    fun `portable provider category order restores group after local id remapping`() = runBlocking {
+        val context: Context = mock()
+        val resolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferences: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val groups: VirtualGroupDao = mock()
+        val provider = Provider(id = 91L, name = "Restored", type = ProviderType.M3U, serverUrl = "https://playlist.example.test/list.m3u")
+        val reference = BackupProviderReference(provider.serverUrl, provider.username, providerType = provider.type)
+        val portable = PortableProviderPreferencesBackup(providers = listOf(reference), providerLiveCategoryOrders = listOf(
+            com.streamvault.domain.manager.PortableProviderLiveCategoryOrderBackup(reference,
+                normalCategoryIds = listOf(82, 81), pinnedOrderCategoryIds = listOf(81),
+                personalKeys = listOf("group:stable-family", "favorites"))
+        ))
+        whenever(context.contentResolver).thenReturn(resolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(provider.toEntity()))
+        whenever(categoryRepository.getCategories(provider.id)).thenReturn(flowOf(listOf(
+            Category(id = 81, name = "News", type = ContentType.LIVE), Category(id = 82, name = "Sports", type = ContentType.LIVE))))
+        whenever(groups.getByType(provider.id, ContentType.LIVE.name)).thenReturn(flowOf(listOf(
+            com.streamvault.data.local.entity.VirtualGroupEntity(id = 909, providerId = provider.id, name = "Renamed", identityKey = "stable-family"))))
+        whenever(preferences.getLiveCategoryOrder(provider.id)).thenReturn(flowOf(LiveCategoryOrder(revision = 6)))
+        whenever(preferences.saveLiveCategoryOrder(any(), any(), any())).thenAnswer {
+            com.streamvault.domain.model.SaveLiveCategoryOrderResult.Saved(it.getArgument(2))
+        }
+        whenever(resolver.openInputStream(Uri.parse("content://provider-category-order"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray()))
+        val result = backupManagerForValidation(context = context, preferencesRepository = preferences,
+            providerDao = providerDao, categoryRepository = categoryRepository, virtualGroupDao = groups,
+            storedProviders = listOf(provider)).importConfig("content://provider-category-order", preferencesOnlyPlan())
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        val saved = argumentCaptor<LiveCategoryOrder>()
+        verify(preferences).saveLiveCategoryOrder(eq(provider.id), eq(6L), saved.capture())
+        assertThat(saved.firstValue.normalIds).containsExactly(82L, 81L).inOrder()
+        assertThat(saved.firstValue.pinnedIds).containsExactly(81L)
+        assertThat(saved.firstValue.personalIds).containsExactly(-909L, com.streamvault.domain.model.VirtualCategoryIds.FAVORITES).inOrder()
+    }
+
+    @Test
+    fun `portable combined category order exports stable profile and normalized category keys`() = runBlocking {
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val profileDao: com.streamvault.data.local.dao.CombinedM3uProfileDao = mock()
+        val memberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val provider = Provider(
+            id = 29L,
+            name = "Playlist",
+            type = ProviderType.M3U,
+            serverUrl = "https://playlist.example.test/list.m3u"
+        )
+        val profile = com.streamvault.data.local.entity.CombinedM3uProfileEntity(
+            id = 70L, identityKey = "portable-category-profile", name = "Family", createdAt = 1L, updatedAt = 2L
+        )
+        val news = Category(id = 81L, name = " News ", type = ContentType.LIVE)
+        val sports = Category(id = 82L, name = "Sports", type = ContentType.LIVE)
+        val newsId = com.streamvault.domain.model.CombinedCategoryIdentity.idForName(news.name)
+        val sportsId = com.streamvault.domain.model.CombinedCategoryIdentity.idForName(sports.name)
+        stubGuidePreferenceExport(preferencesRepository, 0L)
+        whenever(categoryRepository.getCategories(provider.id)).thenReturn(flowOf(listOf(news, sports)))
+        whenever(profileDao.getAll()).thenReturn(flowOf(listOf(profile)))
+        whenever(memberDao.getForProfileSync(profile.id)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(
+                id = 1L, profileId = profile.id, providerId = provider.id, priority = 0,
+                enabled = true, providerName = provider.name
+            )
+        ))
+        whenever(preferencesRepository.getCombinedLiveCategoryOrder(profile.identityKey)).thenReturn(flowOf(
+            LiveCategoryOrder(
+                sortMode = com.streamvault.domain.model.CategorySortMode.MANUAL,
+                normalIds = listOf(newsId, sportsId),
+                pinnedIds = listOf(sportsId),
+                pinnedCategoryIds = setOf(sportsId)
+            )
+        ))
+
+        val portable = backupManagerForValidation(
+            context = mock(),
+            preferencesRepository = preferencesRepository,
+            categoryRepository = categoryRepository,
+            combinedM3uProfileDao = profileDao,
+            combinedM3uProfileMemberDao = memberDao
+        ).buildPortableProviderPreferences(listOf(provider))
+
+        val order = portable.combinedLiveCategoryOrders.single()
+        assertThat(portable.combinedLiveCategoryOrdersSpecified).isTrue()
+        assertThat(order.profileIdentityKey).isEqualTo(profile.identityKey)
+        assertThat(order.sortMode).isEqualTo("MANUAL")
+        assertThat(order.normalCategoryKeys).containsExactly("news", "sports").inOrder()
+        assertThat(order.pinnedOrderCategoryKeys).containsExactly("sports")
+        assertThat(order.pinnedCategoryKeys).containsExactly("sports")
+        assertThat(portable.unresolvedReferences).isEmpty()
+    }
+
+    @Test
+    fun `portable combined category order resolves normalized keys after local id remapping`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val profileDao: com.streamvault.data.local.dao.CombinedM3uProfileDao = mock()
+        val memberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source playlist",
+            type = ProviderType.M3U,
+            serverUrl = "https://playlist.example.test/list.m3u"
+        )
+        val targetProvider = sourceProvider.copy(id = 91L, name = "Restored playlist")
+        val providerReference = BackupProviderReference(
+            sourceProvider.serverUrl,
+            sourceProvider.username,
+            providerType = sourceProvider.type
+        )
+        val profileIdentity = "combined-category-portable-key"
+        val profile = com.streamvault.data.local.entity.CombinedM3uProfileEntity(
+            id = 47L, identityKey = profileIdentity, name = "Family", createdAt = 1L, updatedAt = 2L
+        )
+        val news = Category(id = 901L, name = "News", type = ContentType.LIVE)
+        val sports = Category(id = 902L, name = "Sports", type = ContentType.LIVE)
+        val portable = PortableProviderPreferencesBackup(
+            providers = listOf(providerReference),
+            combinedLiveCategoryOrdersSpecified = true,
+            combinedLiveCategoryOrders = listOf(
+                PortableCombinedCategoryOrderBackup(
+                    profileIdentityKey = profileIdentity,
+                    sortMode = "MANUAL",
+                    normalCategoryKeys = listOf("sports", "news"),
+                    pinnedOrderCategoryKeys = listOf("news"),
+                    pinnedCategoryKeys = listOf("news")
+                )
+            )
+        )
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(profileDao.getAll()).thenReturn(flowOf(listOf(profile)))
+        whenever(memberDao.getForProfileSync(profile.id)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(
+                id = 1L, profileId = profile.id, providerId = targetProvider.id, priority = 0,
+                enabled = true, providerName = targetProvider.name
+            )
+        ))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(flowOf(listOf(news, sports)))
+        whenever(preferencesRepository.getCombinedLiveCategoryOrder(profileIdentity)).thenReturn(
+            flowOf(LiveCategoryOrder(revision = 6L))
+        )
+        whenever(preferencesRepository.saveCombinedLiveCategoryOrder(any(), any(), any())).thenReturn(
+            com.streamvault.domain.model.SaveLiveCategoryOrderResult.Saved(LiveCategoryOrder(revision = 7L))
+        )
+        whenever(contentResolver.openInputStream(Uri.parse("content://portable-combined-category-order"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            categoryRepository = categoryRepository,
+            storedProviders = listOf(targetProvider),
+            combinedM3uProfileDao = profileDao,
+            combinedM3uProfileMemberDao = memberDao
+        ).importConfig("content://portable-combined-category-order", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.unresolvedReferences).isEmpty()
+        val capture = argumentCaptor<LiveCategoryOrder>()
+        verify(preferencesRepository).saveCombinedLiveCategoryOrder(eq(profileIdentity), eq(6L), capture.capture())
+        val restored = capture.firstValue
+        assertThat(restored.sortMode).isEqualTo(com.streamvault.domain.model.CategorySortMode.MANUAL)
+        assertThat(restored.normalIds).containsExactly(
+            com.streamvault.domain.model.CombinedCategoryIdentity.idForName("Sports"),
+            com.streamvault.domain.model.CombinedCategoryIdentity.idForName("News")
+        ).inOrder()
+        assertThat(restored.pinnedIds).containsExactly(com.streamvault.domain.model.CombinedCategoryIdentity.idForName("News"))
+        assertThat(restored.pinnedCategoryIds)
+            .containsExactly(com.streamvault.domain.model.CombinedCategoryIdentity.idForName("News"))
+        Unit
+    }
+
+    @Test
+    fun `portable combined favorites order resolves only current profile members and favorite rows`(): Unit = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val favoriteDao: FavoriteDao = mock()
+        val channelDao: ChannelDao = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val profileDao: com.streamvault.data.local.dao.CombinedM3uProfileDao = mock()
+        val memberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val orders: LiveChannelOrderRepository = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source playlist",
+            type = ProviderType.M3U,
+            serverUrl = "https://playlist.example.test/list.m3u"
+        )
+        val targetProvider = sourceProvider.copy(id = 91L, name = "Restored playlist")
+        val providerReference = BackupProviderReference(
+            sourceProvider.serverUrl,
+            sourceProvider.username,
+            providerType = sourceProvider.type
+        )
+        val profileIdentity = "combined-favorites-portable-key"
+        val profile = com.streamvault.data.local.entity.CombinedM3uProfileEntity(
+            id = 45L, identityKey = profileIdentity, name = "Family", createdAt = 1L, updatedAt = 2L
+        )
+        val portable = PortableProviderPreferencesBackup(
+            providers = listOf(providerReference),
+            combinedLiveChannelOrdersSpecified = true,
+            combinedLiveChannelOrders = listOf(
+                PortableCombinedLiveChannelOrderBackup(
+                    profileIdentityKey = profileIdentity,
+                    categoryKey = "live:favorites",
+                    mode = LiveChannelOrderMode.MANUAL.name,
+                    manualChannels = listOf(PortableLiveChannelIdentity(providerReference, 7401L))
+                )
+            )
+        )
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(profileDao.getAll()).thenReturn(flowOf(listOf(profile)))
+        whenever(memberDao.getForProfileSync(profile.id)).thenReturn(listOf(
+            com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(
+                id = 1L, profileId = profile.id, providerId = targetProvider.id, priority = 0,
+                enabled = true, providerName = targetProvider.name
+            )
+        ))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(flowOf(emptyList()))
+        whenever(channelDao.getByProviderSync(targetProvider.id)).thenReturn(listOf(
+            ChannelEntity(id = 405L, streamId = 7401L, name = "One", providerId = targetProvider.id)
+        ))
+        whenever(favoriteDao.getAllByTypeForProviders(listOf(targetProvider.id), ContentType.LIVE.name)).thenReturn(
+            flowOf(listOf(com.streamvault.data.local.entity.FavoriteEntity(
+                id = 1L, providerId = targetProvider.id, contentId = 405L,
+                contentType = ContentType.LIVE, position = 0
+            )))
+        )
+        whenever(orders.observe(any())).thenReturn(flowOf(LiveChannelOrder(revision = 3L)))
+        whenever(orders.save(any(), any(), any())).thenAnswer { invocation ->
+            LiveChannelOrderSaveResult.Saved(invocation.getArgument<LiveChannelOrder>(2))
+        }
+        whenever(contentResolver.openInputStream(Uri.parse("content://portable-combined-favorites-order"))).thenReturn(
+            ByteArrayInputStream(Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray())
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            favoriteDao = favoriteDao,
+            channelDao = channelDao,
+            categoryRepository = categoryRepository,
+            storedProviders = listOf(targetProvider),
+            combinedM3uProfileDao = profileDao,
+            combinedM3uProfileMemberDao = memberDao,
+            liveChannelOrderRepository = orders
+        ).importConfig("content://portable-combined-favorites-order", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.unresolvedReferences).isEmpty()
+        val orderCaptor = argumentCaptor<LiveChannelOrder>()
+        verify(orders).save(
+            eq(com.streamvault.domain.model.LiveChannelOrderScope("combined:$profileIdentity", "live:favorites")),
+            eq(3L),
+            orderCaptor.capture()
+        )
+        assertThat(orderCaptor.firstValue.mode).isEqualTo(LiveChannelOrderMode.MANUAL)
+        assertThat(orderCaptor.firstValue.manualKeys).hasSize(1)
+        assertThat(orderCaptor.firstValue.manualKeys.single().substringBefore("|stream:"))
+            // M3U's typed snapshot projects playlistUrl into both legacy endpoint fields.
+            .isEqualTo(com.streamvault.domain.policy.liveProviderOrderIdentity(
+                targetProvider.copy(m3uUrl = targetProvider.serverUrl)
+            ))
+        assertThat(orderCaptor.firstValue.manualKeys.single()).endsWith("|stream:7401")
+    }
+
+    @Test
+    fun `portable guide favorite group remaps its local id on import`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val virtualGroupDao: VirtualGroupDao = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source",
+            type = ProviderType.XTREAM_CODES,
+            serverUrl = "https://example.com",
+            username = "user"
+        )
+        val sourceGroup = VirtualGroupEntity(
+            id = 24L,
+            providerId = sourceProvider.id,
+            name = "My Guide Group",
+            contentType = ContentType.LIVE,
+            identityKey = "portable-guide-group"
+        )
+        stubGuidePreferenceExport(preferencesRepository, -sourceGroup.id)
+        whenever(virtualGroupDao.getById(sourceGroup.id)).thenReturn(sourceGroup)
+        whenever(categoryRepository.getCategories(sourceProvider.id)).thenReturn(flowOf(emptyList()))
+
+        val portable = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            categoryRepository = categoryRepository,
+            virtualGroupDao = virtualGroupDao
+        ).buildPortableProviderPreferences(listOf(sourceProvider))
+
+        assertThat(portable.guideDefaultVirtualGroup).isEqualTo(
+            com.streamvault.domain.manager.PortableVirtualGroupReference(
+                BackupProviderReference(
+                    sourceProvider.serverUrl,
+                    sourceProvider.username,
+                    providerType = sourceProvider.type
+                ),
+                sourceGroup.name,
+                ContentType.LIVE,
+                "portable-guide-group"
+            )
+        )
+        assertThat(portable.unresolvedReferences).isEmpty()
+
+        val targetProvider = sourceProvider.copy(id = 9L, name = "Target")
+        val targetGroup = sourceGroup.copy(id = 88L, providerId = targetProvider.id)
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(targetProvider.toEntity()))
+        whenever(virtualGroupDao.getByType(targetProvider.id, ContentType.LIVE.name))
+            .thenReturn(flowOf(listOf(targetGroup)))
+        whenever(categoryRepository.getCategories(targetProvider.id)).thenReturn(flowOf(emptyList()))
+        whenever(contentResolver.openInputStream(anyOrNull())).thenReturn(
+            ByteArrayInputStream(
+                Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray()
+            )
+        )
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            categoryRepository = categoryRepository,
+            virtualGroupDao = virtualGroupDao,
+            channelDao = mock<ChannelDao>().also { dao ->
+                whenever(dao.getByProviderSync(targetProvider.id)).thenReturn(emptyList())
+            },
+            storedProviders = listOf(targetProvider)
+        ).importConfig("content://guide-default-group", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        val imported = (result as Result.Success).data
+        assertThat(imported.unresolvedReferences).isEmpty()
+        assertThat(imported.outcome).isEqualTo(BackupRestoreOutcome.COMPLETE)
+        verify(virtualGroupDao).getByType(targetProvider.id, ContentType.LIVE.name)
+        verify(preferencesRepository).setGuideDefaultCategoryId(-targetGroup.id)
+    }
+
+    @Test
+    fun `portable guide combined category restores from its stable name`() = runBlocking {
+        val context: Context = mock()
+        val contentResolver: ContentResolver = mock()
+        val providerDao: ProviderDao = mock()
+        val categoryRepository: CategoryRepository = mock()
+        val preferencesRepository: PreferencesRepository = mock()
+        val memberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao = mock()
+        val sourceProvider = Provider(
+            id = 2L,
+            name = "Source",
+            type = ProviderType.XTREAM_CODES,
+            serverUrl = "https://example.com",
+            username = "user"
+        )
+        val category = Category(id = 50L, name = "Sports", type = ContentType.LIVE)
+        val categoryId = com.streamvault.domain.model.CombinedCategoryIdentity.idForName(category.name)
+        stubGuidePreferenceExport(preferencesRepository, categoryId)
+        whenever(preferencesRepository.activeLiveSource).thenReturn(
+            flowOf(com.streamvault.domain.model.ActiveLiveSource.CombinedM3uSource(31L))
+        )
+        whenever(categoryRepository.getCategories(sourceProvider.id)).thenReturn(flowOf(listOf(category)))
+        whenever(memberDao.getForProfileSync(31L)).thenReturn(
+            listOf(
+                com.streamvault.data.local.entity.CombinedM3uProfileMemberWithProvider(
+                    id = 1L,
+                    profileId = 31L,
+                    providerId = sourceProvider.id,
+                    priority = 0,
+                    enabled = true,
+                    providerName = sourceProvider.name
+                )
+            )
+        )
+
+        val portable = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            categoryRepository = categoryRepository,
+            combinedM3uProfileMemberDao = memberDao
+        ).buildPortableProviderPreferences(listOf(sourceProvider))
+
+        assertThat(portable.guideDefaultCombinedCategoryName).isEqualTo("Sports")
+        assertThat(portable.guideDefaultCategory).isNull()
+        assertThat(portable.unresolvedReferences).isEmpty()
+
+        whenever(context.contentResolver).thenReturn(contentResolver)
+        whenever(providerDao.getAllSync()).thenReturn(listOf(sourceProvider.toEntity()))
+        whenever(categoryRepository.getCategories(sourceProvider.id)).thenReturn(flowOf(listOf(category)))
+        whenever(contentResolver.openInputStream(anyOrNull())).thenReturn(
+            ByteArrayInputStream(
+                Gson().toJson(BackupData(portableProviderPreferences = portable)).toByteArray()
+            )
+        )
+        val channelDao: ChannelDao = mock()
+        whenever(channelDao.getByProviderSync(sourceProvider.id)).thenReturn(emptyList())
+
+        val result = backupManagerForValidation(
+            context = context,
+            preferencesRepository = preferencesRepository,
+            providerDao = providerDao,
+            categoryRepository = categoryRepository,
+            channelDao = channelDao,
+            storedProviders = listOf(sourceProvider)
+        ).importConfig("content://guide-default-combined", preferencesOnlyPlan())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.outcome).isEqualTo(BackupRestoreOutcome.COMPLETE)
+        assertThat((result as Result.Success).data.unresolvedReferences).isEmpty()
+        verify(preferencesRepository).setGuideDefaultCategoryId(categoryId)
     }
 
     @Test
@@ -3652,6 +4697,43 @@ class BackupManagerImplTest {
     private fun Provider.backupIdentityForTest(): Triple<String, String, String> =
         Triple(serverUrl, username, stalkerMacAddress)
 
+    @Test
+    fun `automatic sync backup uses portable identities instead of local provider ids`() = runBlocking {
+        val preferences: PreferencesRepository = mock()
+        val settings = com.streamvault.domain.sync.AutomaticSyncSettings(catalogHours = 48, unmeteredOnly = true)
+        whenever(preferences.automaticSyncConfiguration).thenReturn(flowOf(
+            com.streamvault.domain.sync.AutomaticSyncConfiguration(providers = mapOf(7L to settings))))
+        val manager = backupManagerForValidation(mock(), preferencesRepository = preferences)
+        val provider = ProviderEntity(id = 7L, name = "Portal", type = ProviderType.STALKER_PORTAL,
+            serverUrl = "https://portal.example.test", stalkerMacAddress = "00:11:22:33:44:55")
+        val first = manager.automaticSyncPreferenceBackup(listOf(provider))
+        whenever(preferences.automaticSyncConfiguration).thenReturn(flowOf(
+            com.streamvault.domain.sync.AutomaticSyncConfiguration(providers = mapOf(99L to settings))))
+        val remapped = manager.automaticSyncPreferenceBackup(listOf(provider.copy(id = 99L)))
+        assertThat(first).isEqualTo(remapped)
+        assertThat(first.keys).contains("automaticSyncDefaults")
+        assertThat(first.values.any { it.contains("\"catalogHours\":48") }).isTrue()
+    }
+
+    private fun stubGuidePreferenceExport(
+        preferencesRepository: PreferencesRepository,
+        guideCategoryId: Long
+    ) {
+        whenever(preferencesRepository.lastActiveProviderId).thenReturn(flowOf(null))
+        whenever(preferencesRepository.guideDefaultCategoryId).thenReturn(flowOf(guideCategoryId))
+        whenever(preferencesRepository.promotedLiveGroupIds).thenReturn(flowOf(emptySet()))
+        whenever(preferencesRepository.getHiddenChannelIds(any())).thenReturn(flowOf(emptySet()))
+        whenever(preferencesRepository.getHiddenCategoryIds(any(), any())).thenReturn(flowOf(emptySet()))
+        whenever(preferencesRepository.getPinnedCategoryIds(any(), any())).thenReturn(flowOf(emptySet()))
+        whenever(preferencesRepository.getCategorySortMode(any(), any())).thenReturn(
+            flowOf(com.streamvault.domain.model.CategorySortMode.DEFAULT)
+        )
+        whenever(preferencesRepository.epgTimeShiftsByProvider).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.liveVariantSelections).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.vodVariantSelections).thenReturn(flowOf(emptyMap()))
+        whenever(preferencesRepository.vodTrackPreferencesByScope).thenReturn(flowOf(emptyMap()))
+    }
+
     private fun backupManagerForValidation(
         context: Context,
         preferencesRepository: PreferencesRepository = mock(),
@@ -3665,10 +4747,15 @@ class BackupManagerImplTest {
         virtualGroupDao: VirtualGroupDao = mock(),
         credentialCrypto: CredentialCrypto = mock(),
         epgSourceDao: EpgSourceDao? = null,
+        combinedM3uProfileMemberDao: com.streamvault.data.local.dao.CombinedM3uProfileMemberDao? = null,
+        combinedM3uProfileDao: com.streamvault.data.local.dao.CombinedM3uProfileDao? = null,
         recordingManager: RecordingManager = mock(),
         storedProviders: List<Provider> = emptyList(),
+        categoryDao: CategoryDao? = null,
+        liveChannelOrderRepository: LiveChannelOrderRepository? = null,
     ): BackupManagerImpl {
         whenever(preferencesRepository.defaultCategoryId).thenReturn(flowOf(null))
+        whenever(preferencesRepository.hideStremioAddons).thenReturn(flowOf(false))
         whenever(recordingManager.observeRecordingItems()).thenReturn(flowOf(emptyList()))
         whenever(recordingManager.observeStorageState()).thenReturn(flowOf(RecordingStorageState()))
         return BackupManagerImpl(
@@ -3709,7 +4796,11 @@ class BackupManagerImplTest {
             backupRestoreLedgerDao = restoreLedgerDao,
             channelDao = channelDao,
             seriesDao = mock(),
-            epgSourceDao = epgSourceDao
+            categoryDao = categoryDao,
+            epgSourceDao = epgSourceDao,
+            combinedM3uProfileDao = combinedM3uProfileDao,
+            combinedM3uProfileMemberDao = combinedM3uProfileMemberDao,
+            liveChannelOrderRepository = liveChannelOrderRepository
         )
     }
 

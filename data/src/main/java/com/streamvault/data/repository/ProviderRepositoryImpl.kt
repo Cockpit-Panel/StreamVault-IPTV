@@ -14,6 +14,7 @@ import com.streamvault.data.local.dao.*
 import com.streamvault.data.local.entity.ProviderEntity
 import com.streamvault.data.local.entity.ProviderConfigEntity
 import com.streamvault.data.local.entity.ProviderAccountRuntimeEntity
+import com.streamvault.data.local.entity.ChannelEntity
 import com.streamvault.data.local.entity.StalkerDiscoveryStageEntity
 import com.streamvault.data.local.entity.StalkerPortalStateEntity
 import com.streamvault.data.local.entity.StalkerIndexJobEntity
@@ -24,24 +25,28 @@ import com.streamvault.data.preferences.PreferencesRepository
 import com.streamvault.data.provider.ProviderConfigurationCodec
 import com.streamvault.data.provider.ProviderConfigRevisionCodec
 import com.streamvault.data.provider.ProviderCapabilityResolver
+import com.streamvault.data.provider.DefaultProviderPublicProjection
+import com.streamvault.data.provider.ProviderObservationStreams
 import com.streamvault.data.provider.StalkerClientOptions
 import com.streamvault.data.provider.TypedProviderClientFactory
 import com.streamvault.data.provider.toAccountRuntime
 import com.streamvault.data.provider.toTypedConfiguration
 import com.streamvault.data.provider.toLegacyProvider
-import com.streamvault.data.provider.toGenerationValidLearning
 import com.streamvault.data.provider.guidePolicy
 import com.streamvault.data.provider.logoPolicy
 import com.streamvault.data.remote.jellyfin.JellyfinProvider
 import com.streamvault.data.remote.stalker.StalkerApiService
+import com.streamvault.data.remote.stalker.StalkerResolvedCategoryHandoff
 import com.streamvault.data.remote.stalker.StalkerPlaybackMode
 import com.streamvault.data.remote.stalker.StalkerProvider
 import com.streamvault.data.remote.stalker.StalkerPortalStateStore
-import com.streamvault.data.remote.stalker.StalkerCompatibilityRegistry
+import com.streamvault.domain.model.StalkerCompatibilityRegistry
+import com.streamvault.domain.model.StalkerIdentityStrategy
 import com.streamvault.data.remote.stalker.StalkerApiError
 import com.streamvault.data.remote.xtream.XtreamProvider
 import com.streamvault.data.security.CredentialCrypto
 import com.streamvault.data.security.CredentialDecryptionException
+import com.streamvault.data.util.ProviderUrlProtocolResolver
 import com.streamvault.data.sync.ProviderSyncCommands
 import com.streamvault.data.sync.ProviderSyncWorker
 import com.streamvault.data.sync.ProviderWorkflowDisposition
@@ -51,11 +56,14 @@ import com.streamvault.data.sync.ProviderWorkflowCommitFence
 import com.streamvault.data.sync.hasUsableLiveCatalogForActivation
 import com.streamvault.data.local.entity.ProviderWorkflowPhase
 import com.streamvault.data.local.entity.ProviderWorkflowReason
-import com.streamvault.data.util.ProviderInputSanitizer
+import com.streamvault.domain.util.ProviderInputSanitizer
 import com.streamvault.data.util.UrlSecurityPolicy
 import com.streamvault.domain.manager.ProviderCredentials
 import com.streamvault.domain.model.*
 import com.streamvault.domain.model.LegacyProvider as Provider
+import com.streamvault.domain.policy.liveChannelOrderScope
+import com.streamvault.domain.repository.LiveChannelOrderRepository
+import com.streamvault.domain.repository.ChannelRepository
 import com.streamvault.domain.repository.LiveStreamProgramRequest
 import com.streamvault.domain.repository.ProviderDeleteOutcome
 import com.streamvault.domain.repository.ProviderDeleteProgress
@@ -76,7 +84,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -123,6 +130,9 @@ class ProviderRepositoryImpl @Inject constructor(
     private val providerWorkflowCommitFence: ProviderWorkflowCommitFence,
     private val providerCapabilityResolver: ProviderCapabilityResolver,
     private val typedProviderClientFactory: TypedProviderClientFactory,
+    private val liveChannelOrderRepository: LiveChannelOrderRepository,
+    private val combinedProfileDao: CombinedM3uProfileDao? = null,
+    private val combinedMemberDao: CombinedM3uProfileMemberDao? = null,
     @param:ApplicationContext private val appContext: Context
 ) : ProviderRepository {
     private companion object {
@@ -141,6 +151,14 @@ class ProviderRepositoryImpl @Inject constructor(
 
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val observationStreams by lazy {
+        ProviderObservationStreams(
+            providerDao = providerDao,
+            providerSnapshotDao = providerSnapshotDao,
+            projection = DefaultProviderPublicProjection(providerConfigurationCodec, gson)
+        )
+    }
+
     private data class PendingProviderEdit(
         val revision: Long,
         val candidate: Provider,
@@ -153,58 +171,14 @@ class ProviderRepositoryImpl @Inject constructor(
         val pendingEdit: PendingProviderEdit? = null
     )
 
-    override fun getProviders(): Flow<List<Provider>> = combine(
-        providerDao.getAll(),
-        providerSnapshotDao.observeConfigs(),
-        providerSnapshotDao.observeRuntimes(),
-        providerSnapshotDao.observeStalkerPortalStates()
-    ) { identities, configs, runtimes, portalStates ->
-        val configsByProvider = configs.associateBy { it.providerId }
-        val runtimesByProvider = runtimes.associateBy { it.providerId }
-        val portalStatesByProvider = portalStates.associateBy { it.providerId }
-        identities.map { identity ->
-            val stored = configsByProvider[identity.id]
-            if (stored == null) {
-                identity.toPublicDomain()
-            } else {
-                val stableIdentity = StableProvider(
-                    id = identity.id,
-                    name = identity.name,
-                    type = identity.type,
-                    isActive = identity.isActive,
-                    status = identity.status,
-                    lastSyncedAt = identity.lastSyncedAt,
-                    createdAt = identity.createdAt
-                )
-                val runtime = runtimesByProvider[identity.id]?.toDomainRuntime()
-                    ?: ProviderAccountRuntime()
-                val learning = if (identity.type == ProviderType.STALKER_PORTAL) {
-                    portalStatesByProvider[identity.id]?.toGenerationValidLearning(
-                        gson,
-                        stored.configurationGeneration
-                    )
-                } else {
-                    null
-                }
-                ProviderSnapshot(
-                    provider = stableIdentity,
-                    configuration = providerConfigurationCodec.decode(
-                        stored.type,
-                        stored.encryptedConfigJson
-                    ),
-                    configurationGeneration = stored.configurationGeneration,
-                    accountRuntime = runtime,
-                    stalkerLearning = learning
-                ).toLegacyProvider().redactedCredentials()
-            }
-        }
+    override fun getProviders(): Flow<List<Provider>> = observationStreams.providers
+
+    override fun getActiveProvider(): Flow<Provider?> = observationStreams.activeProvider
+
+    override suspend fun getProvider(id: Long): Provider? {
+        if (providerSnapshotDao.getConfig(id) == null) return null
+        return observationStreams.providers.first().firstOrNull { it.id == id }
     }
-
-    override fun getActiveProvider(): Flow<Provider?> =
-        getProviders().map { providers -> providers.firstOrNull { it.isActive } }
-
-    override suspend fun getProvider(id: Long): Provider? =
-        loadLegacyProvider(id)?.redactedCredentials()
 
     override suspend fun addProvider(provider: Provider): Result<Long> = try {
         val id = transactionRunner.inTransaction {
@@ -249,13 +223,20 @@ class ProviderRepositoryImpl @Inject constructor(
                 return Result.error("Complete search indexing is only available for Stalker providers")
             }
             val now = System.currentTimeMillis()
+            val sections = if (
+                providerSnapshotDao.getRuntime(providerId)?.catalogLayout == CatalogLayout.UNIFIED_VOD
+            ) {
+                listOf(ContentType.MOVIE)
+            } else {
+                listOf(ContentType.MOVIE, ContentType.SERIES)
+            }
             transactionRunner.inTransaction {
                 // A manual rebuild is an explicit retry of every category, including rows
                 // previously marked COMPLETE, TRUNCATED, or terminally failed. Keep the
                 // current searchable content visible while resetting only crawl progress.
                 movieCategoryHydrationDao.deleteByProvider(providerId)
                 seriesCategoryHydrationDao.deleteByProvider(providerId)
-                listOf(ContentType.MOVIE, ContentType.SERIES).forEach { section ->
+                sections.forEach { section ->
                     stalkerIndexJobDao.upsert(
                         StalkerIndexJobEntity(
                             providerId = providerId,
@@ -373,7 +354,8 @@ class ProviderRepositoryImpl @Inject constructor(
             providerDeletionCleanupDao.insertAll(
                 recordingRunIds.map { ProviderDeletionCleanupEntity(id = 0, providerId = id, action = ProviderDeletionCleanupWorker.RECORDING_ALARM, targetId = it) } +
                     reminderIds.map { ProviderDeletionCleanupEntity(id = 0, providerId = id, action = ProviderDeletionCleanupWorker.REMINDER_ALARM, targetId = it.toString()) } +
-                    ProviderDeletionCleanupEntity(id = 0, providerId = id, action = ProviderDeletionCleanupWorker.SYNC_RUNTIME)
+                    ProviderDeletionCleanupEntity(id = 0, providerId = id, action = ProviderDeletionCleanupWorker.SYNC_RUNTIME) +
+                    ProviderDeletionCleanupEntity(id = 0, providerId = id, action = ProviderDeletionCleanupWorker.LIVE_USAGE)
             )
             // ProgramEntity still has no provider FK, so it requires explicit cleanup.
             if (programCount > 0) reportProgress("Removing $programCount guide entries...")
@@ -396,6 +378,17 @@ class ProviderRepositoryImpl @Inject constructor(
             providerDao.delete(id)
             completedWeight += PROVIDER_ROW_STEP_WEIGHT
             pendingCleanupActions = providerDeletionCleanupDao.countByProvider(id)
+        }
+        try {
+            if (preferencesRepository.activeLiveSource.first() == ActiveLiveSource.ProviderSource(id)) {
+                preferencesRepository.setActiveLiveSource(null)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The provider is already deleted. Keep deletion successful; the live-source
+            // repository also filters out references to missing providers.
+            logger.warning("Could not clear the saved live source for deleted provider $id")
         }
         stalkerApiService.invalidateSessionScopes(id)
         reportProgress("Provider library removed.")
@@ -437,6 +430,7 @@ class ProviderRepositoryImpl @Inject constructor(
                 return Result.error("Provider is saved but no content has been committed yet. Sync will resume in background.")
             }
             providerDao.setActive(id)
+            syncManager.scheduleAutomaticSyncCheck()
             Result.success(Unit)
         } catch (e: Exception) {
             Result.error("Failed to set active provider: ${e.message}", e)
@@ -461,6 +455,7 @@ class ProviderRepositoryImpl @Inject constructor(
                 xtreamLiveSyncMode = config.liveSyncMode,
                 guideSourcePolicy = config.guideSourcePolicy,
                 channelLogoSourcePolicy = config.channelLogoSourcePolicy,
+                preferredLiveStreamFormat = config.preferredLiveStreamFormat,
                 onProgress = onProgress,
                 id = request.existingProviderId
             )
@@ -535,13 +530,14 @@ class ProviderRepositoryImpl @Inject constructor(
         xtreamLiveSyncMode: com.streamvault.domain.model.ProviderXtreamLiveSyncMode = ProviderXtreamLiveSyncMode.AUTO,
         guideSourcePolicy: GuideSourcePolicy = GuideSourcePolicy.AUTO,
         channelLogoSourcePolicy: ChannelLogoSourcePolicy = ChannelLogoSourcePolicy.SUPPLIER_PREFERRED,
+        preferredLiveStreamFormat: LiveStreamFormatMode? = null,
         onProgress: ((String) -> Unit)? = null,
         id: Long? = null
-    ): Result<Provider> {
+    ): Result<Provider> = try {
         val normalizedServerUrl = ProviderInputSanitizer.normalizeUrl(serverUrl)
         val normalizedUsername = ProviderInputSanitizer.normalizeUsername(username)
         val normalizedName = ProviderInputSanitizer.normalizeProviderName(name)
-        val resolvedServerUrl = ProviderInputSanitizer.resolveUrlProtocol(normalizedServerUrl)
+        val resolvedServerUrl = ProviderUrlProtocolResolver.resolve(normalizedServerUrl)
 
         ProviderInputSanitizer.validateUrl(resolvedServerUrl)?.let { message ->
             return Result.error(message)
@@ -592,7 +588,8 @@ class ProviderRepositoryImpl @Inject constructor(
                     guideSourcePolicy = guideSourcePolicy,
                     channelLogoSourcePolicy = channelLogoSourcePolicy,
                     fastSyncEnabled = xtreamFastSyncEnabled,
-                    liveSyncMode = xtreamLiveSyncMode
+                    liveSyncMode = xtreamLiveSyncMode,
+                    preferredLiveStreamFormat = preferredLiveStreamFormat
                 ),
                 configurationGeneration = candidateGeneration
             )
@@ -602,7 +599,7 @@ class ProviderRepositoryImpl @Inject constructor(
             is CapabilityResolution.Restricted -> return Result.error(resolution.reason)
             is CapabilityResolution.Unsupported -> return Result.error(resolution.reason)
         }
-        return when (val authResult = provider.authenticate()) {
+        when (val authResult = provider.authenticate()) {
             is Result.Success -> {
                 onProgress?.invoke("Profile accepted; catalog validated")
                 val onboardingTarget = if (existingProvider != null) {
@@ -619,6 +616,7 @@ class ProviderRepositoryImpl @Inject constructor(
                         xtreamLiveSyncMode = xtreamLiveSyncMode,
                         guideSourcePolicy = guideSourcePolicy,
                         channelLogoSourcePolicy = channelLogoSourcePolicy,
+                        preferredLiveStreamFormat = preferredLiveStreamFormat,
                         xtreamFastSyncEnabled = false,
                         isActive = false,
                         status = ProviderStatus.PARTIAL,
@@ -639,6 +637,7 @@ class ProviderRepositoryImpl @Inject constructor(
                         xtreamLiveSyncMode = xtreamLiveSyncMode,
                         guideSourcePolicy = guideSourcePolicy,
                         channelLogoSourcePolicy = channelLogoSourcePolicy,
+                        preferredLiveStreamFormat = preferredLiveStreamFormat,
                         xtreamFastSyncEnabled = false,
                         isActive = false,
                         status = ProviderStatus.PARTIAL
@@ -669,6 +668,8 @@ class ProviderRepositoryImpl @Inject constructor(
             is Result.Error -> Result.error(authResult.message, authResult.exception)
             is Result.Loading -> Result.error("Unexpected loading state")
         }
+    } catch (e: Exception) {
+        Result.error("Failed to add Xtream provider: ${e.message}", e)
     }
 
     internal suspend fun validateM3u(
@@ -683,7 +684,7 @@ class ProviderRepositoryImpl @Inject constructor(
         onProgress: ((String) -> Unit)? = null,
         id: Long? = null
     ): Result<Provider> = try {
-        val normalizedUrl = ProviderInputSanitizer.resolveUrlProtocol(
+        val normalizedUrl = ProviderUrlProtocolResolver.resolve(
             ProviderInputSanitizer.normalizeUrl(url)
         )
         val normalizedName = ProviderInputSanitizer.normalizeProviderName(name)
@@ -773,7 +774,7 @@ class ProviderRepositoryImpl @Inject constructor(
         id: Long? = null
     ): Result<Provider> {
         return try {
-            val normalizedServerUrl = ProviderInputSanitizer.resolveUrlProtocol(
+            val normalizedServerUrl = ProviderUrlProtocolResolver.resolve(
                 ProviderInputSanitizer.normalizeUrl(serverUrl)
             )
             val normalizedUsername = ProviderInputSanitizer.normalizeUsername(username)
@@ -849,7 +850,7 @@ class ProviderRepositoryImpl @Inject constructor(
         id: Long? = null
     ): Result<Provider> {
         return try {
-            val normalizedServerUrl = ProviderInputSanitizer.resolveUrlProtocol(
+            val normalizedServerUrl = ProviderUrlProtocolResolver.resolve(
                 ProviderInputSanitizer.normalizeUrl(serverUrl)
             )
             val normalizedName = ProviderInputSanitizer.normalizeProviderName(name)
@@ -931,7 +932,7 @@ class ProviderRepositoryImpl @Inject constructor(
         repairConnection: Boolean = false,
         requestedProfileId: String = StalkerCompatibilityProfileIds.AUTO,
         epgSyncMode: ProviderEpgSyncMode = ProviderEpgSyncMode.BACKGROUND,
-        catalogMode: StalkerCatalogMode = StalkerCatalogMode.ON_DEMAND,
+        catalogMode: StalkerCatalogMode = StalkerCatalogMode.BACKGROUND_INDEX,
         guideSourcePolicy: GuideSourcePolicy = GuideSourcePolicy.AUTO,
         channelLogoSourcePolicy: ChannelLogoSourcePolicy = ChannelLogoSourcePolicy.SUPPLIER_PREFERRED,
         onProgress: ((String) -> Unit)? = null,
@@ -964,7 +965,7 @@ class ProviderRepositoryImpl @Inject constructor(
         }
         val requestedCompatibility = StalkerCompatibilityRegistry.find(requestedProfileId)
         if (requestedCompatibility?.identityStrategy ==
-            com.streamvault.data.remote.stalker.StalkerIdentityStrategy.MANUAL_FIELDS_REQUIRED &&
+            StalkerIdentityStrategy.MANUAL_FIELDS_REQUIRED &&
             normalizedSerialNumber.isBlank() && normalizedDeviceId.isBlank() && normalizedSignature.isBlank()
         ) {
             return Result.error(
@@ -1236,6 +1237,16 @@ class ProviderRepositoryImpl @Inject constructor(
                     )
                 }
 
+                if (!acceptedWithoutVerification) {
+                    val handoffProvider = onboardingTarget.providerForSync
+                    authenticatedProvider.handoffResolvedCategories(
+                        StalkerResolvedCategoryHandoff.key(
+                            handoffProvider.id,
+                            handoffProvider.stalkerConfigurationGeneration,
+                            handoffProvider.toTypedConfiguration() as StalkerConfig
+                        )
+                    )
+                }
                 val onboardingResult = try {
                     if (acceptedWithoutVerification) {
                         syncManager.scheduleProviderSyncResume(
@@ -1326,7 +1337,11 @@ class ProviderRepositoryImpl @Inject constructor(
                         cause = inconclusive
                     )
                     Result.error(required.message.orEmpty(), required)
-                } else if (!inputHasScheme && finalAuthResult.exception.isNonTlsTransportFailure()) {
+                } else if (
+                    !inputHasScheme &&
+                    transportGrant?.mode != StalkerTransportMode.USER_ACCEPTED_HTTP &&
+                    finalAuthResult.exception.isNonTlsTransportFailure()
+                ) {
                     val httpOrigin = "http://$normalizedPortalUrl".toStalkerOrigin()
                     if (httpOrigin != null) {
                         val challenge = StalkerTransportChallenge(
@@ -1405,7 +1420,8 @@ class ProviderRepositoryImpl @Inject constructor(
                 providerId = target.providerData.id,
                 force = false,
                 onProgress = onProgress,
-                trackInitialLiveOnboarding = trackInitialLiveOnboarding
+                trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+                bootstrap = true
             )
         } else {
             syncManager.syncWithProviderOverride(
@@ -1494,18 +1510,6 @@ class ProviderRepositoryImpl @Inject constructor(
 
     private suspend fun loadLegacyProvider(providerId: Long): Provider? =
         providerCapabilityResolver.snapshot(providerId)?.toLegacyProvider()
-
-    private fun ProviderAccountRuntimeEntity.toDomainRuntime() = ProviderAccountRuntime(
-        maxConnections = maxConnections,
-        expirationDate = expirationDate,
-        apiVersion = apiVersion,
-        allowedOutputFormats = runCatching {
-            gson.fromJson(allowedOutputFormatsJson, Array<String>::class.java).toList()
-        }.getOrDefault(emptyList()),
-        catalogLayout = catalogLayout,
-        catalogLayoutDetectionVersion = catalogLayoutDetectionVersion,
-        observedAt = observedAt
-    )
 
     private suspend fun restoreStalkerEditIfStillPending(
         existingProvider: Provider?,
@@ -1762,9 +1766,80 @@ class ProviderRepositoryImpl @Inject constructor(
         }
 
         return when (terminalResult) {
-            is Result.Success -> terminalResult
+            is Result.Success -> {
+                if (disposition == ProviderWorkflowDisposition.SUCCEEDED &&
+                    syncManager.currentSyncState(providerId) !is SyncState.Partial
+                ) {
+                    runCatching { reconcileLiveChannelOrders(providerId) }
+                        .onFailure { error ->
+                            logger.warning("Live ordering refresh reconciliation failed for provider $providerId: ${error::class.java.simpleName}")
+                        }
+                }
+                terminalResult
+            }
             is Result.Error -> terminalResult
             is Result.Loading -> Result.error("Unexpected loading state")
+        }
+    }
+
+    /**
+     * Reconcile only after the full sync committed and reported no partial sections. Read the raw
+     * Room catalog so categories and channels hidden by parental controls keep their saved slots.
+     */
+    override suspend fun reconcileLiveOrderingAfterRefresh(providerId: Long) = reconcileLiveChannelOrders(providerId)
+
+    private suspend fun reconcileLiveChannelOrders(providerId: Long) {
+        val provider = loadLegacyProvider(providerId) ?: return
+        val categories = categoryDao.getByProviderAndTypeSync(providerId, ContentType.LIVE.name)
+        val channels = channelDao.getByProviderSync(providerId)
+        fun keys(rows: List<ChannelEntity>): List<String> = rows.asSequence()
+            .mapNotNull { row -> row.streamId.takeIf { it != 0L }?.let { "stream:$it" } }
+            .distinct()
+            .toList()
+
+        val allCategory = Category(id = ChannelRepository.ALL_CHANNELS_ID, name = "", type = ContentType.LIVE)
+        val sourceKey = liveChannelOrderScope(provider, allCategory).sourceKey
+        val completeMembership = linkedMapOf(
+            liveChannelOrderScope(provider, allCategory).categoryKey to keys(channels)
+        )
+        categories.forEach { category ->
+            val orderCategory = Category(id = category.categoryId, name = category.name, type = ContentType.LIVE)
+            completeMembership[liveChannelOrderScope(provider, orderCategory).categoryKey] =
+                keys(channels.filter { it.categoryId == category.categoryId })
+        }
+        liveChannelOrderRepository.reconcileCompleteCatalog(sourceKey, completeMembership)
+        reconcileCombinedLiveChannelOrders(providerId)
+    }
+
+    /** Combined scopes are reconciled from raw member catalogs, retaining hidden categories. */
+    private suspend fun reconcileCombinedLiveChannelOrders(changedProviderId: Long) {
+        val profiles = combinedProfileDao ?: return
+        val membersDao = combinedMemberDao ?: return
+        profiles.getAll().first().forEach { profile ->
+            val members = membersDao.getForProfileSync(profile.id).filter { it.enabled }
+            if (members.none { it.providerId == changedProviderId } || members.any { member ->
+                    member.providerId != changedProviderId && when (syncManager.currentSyncState(member.providerId)) {
+                        is SyncState.Syncing, is SyncState.Partial, is SyncState.Error -> true
+                        else -> false
+                    }
+                }) return@forEach
+            val membership = linkedMapOf<String, MutableList<String>>()
+            val all = membership.getOrPut("live:all") { mutableListOf() }
+            for (member in members) {
+                val provider = loadLegacyProvider(member.providerId) ?: return@forEach
+                val identity = com.streamvault.domain.policy.liveProviderOrderIdentity(provider)
+                val rows = channelDao.getByProviderSync(member.providerId)
+                fun keys(channels: List<ChannelEntity>) = channels.mapNotNull { channel ->
+                    channel.streamId.takeIf { it != 0L }?.let { "$identity|stream:$it" }
+                }
+                all += keys(rows)
+                categoryDao.getByProviderAndTypeSync(member.providerId, ContentType.LIVE.name).forEach { category ->
+                    val key = "live:category:${CombinedCategoryIdentity.keyForName(category.name)}"
+                    membership.getOrPut(key) { mutableListOf() } += keys(rows.filter { it.categoryId == category.categoryId })
+                }
+            }
+            liveChannelOrderRepository.reconcileCompleteCatalog("combined:${profile.identityKey}",
+                membership.mapValues { it.value.distinct() })
         }
     }
 
@@ -1797,7 +1872,15 @@ class ProviderRepositoryImpl @Inject constructor(
                 )
                 shouldResume = true
             } else {
-                updateProviderSyncStatus(providerId, finalStatus, System.currentTimeMillis())
+                if (provider != null) {
+                    providerDao.setActive(providerId)
+                }
+                updateProviderSyncStatus(
+                    providerId,
+                    finalStatus,
+                    lastSyncedAt = System.currentTimeMillis(),
+                    isActive = true
+                )
                 shouldScheduleEpg = true
             }
         }
@@ -1814,23 +1897,32 @@ class ProviderRepositoryImpl @Inject constructor(
         epgChannelId: String?,
         limit: Int
     ): Result<List<Program>> {
-        val providerEntity = loadLegacyProvider(providerId)
+        val providerEntity = try {
+            loadLegacyProvider(providerId)
+        } catch (error: CredentialDecryptionException) {
+            return Result.error(error.message ?: CredentialDecryptionException.MESSAGE, error)
+        }
             ?: return Result.error("Provider $providerId not found")
         if (!allowsOnDemandGuide(providerEntity)) {
             return Result.error("On-demand guide lookup is disabled for this provider.")
         }
-        val guide = when (val resolution = resolveGuideCapability(providerId)) {
-            is CapabilityResolution.Available -> resolution.capability
-            is CapabilityResolution.ConfigurationError -> return Result.error(resolution.reason)
-            is CapabilityResolution.Restricted -> return Result.error(resolution.reason)
-            is CapabilityResolution.Unsupported -> return Result.error(resolution.reason)
+        val guide = try {
+            when (val resolution = resolveGuideCapability(providerId)) {
+                is CapabilityResolution.Available -> resolution.capability
+                is CapabilityResolution.ConfigurationError -> return Result.error(resolution.reason)
+                is CapabilityResolution.Restricted -> return Result.error(resolution.reason)
+                is CapabilityResolution.Unsupported -> return Result.error(resolution.reason)
+            }
+        } catch (error: CredentialDecryptionException) {
+            return Result.error(error.message ?: CredentialDecryptionException.MESSAGE, error)
         }
         val result = fetchProgramsForLiveStream(
             providerId = providerId,
             streamId = streamId,
             epgChannelId = epgChannelId,
             limit = limit,
-            guide = guide
+            guide = guide,
+            shortEpgOnly = providerEntity.type == ProviderType.STALKER_PORTAL
         )
         if (result is Result.Success && result.data.isNotEmpty()) {
             cacheProgramsForChannel(providerId, result.data)
@@ -1851,7 +1943,13 @@ class ProviderRepositoryImpl @Inject constructor(
             return emptyMap()
         }
 
-        val providerEntity = loadLegacyProvider(providerId)
+        val providerEntity = try {
+            loadLegacyProvider(providerId)
+        } catch (error: CredentialDecryptionException) {
+            return normalizedRequests.associateWith {
+                Result.error(error.message ?: CredentialDecryptionException.MESSAGE, error)
+            }
+        }
             ?: return normalizedRequests.associateWith { Result.error("Provider $providerId not found") }
         if (!allowsOnDemandGuide(providerEntity)) {
             return normalizedRequests.associateWith {
@@ -1859,11 +1957,17 @@ class ProviderRepositoryImpl @Inject constructor(
             }
         }
 
-        val guide = when (val resolution = resolveGuideCapability(providerId)) {
-            is CapabilityResolution.Available -> resolution.capability
-            is CapabilityResolution.ConfigurationError -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
-            is CapabilityResolution.Restricted -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
-            is CapabilityResolution.Unsupported -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
+        val guide = try {
+            when (val resolution = resolveGuideCapability(providerId)) {
+                is CapabilityResolution.Available -> resolution.capability
+                is CapabilityResolution.ConfigurationError -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
+                is CapabilityResolution.Restricted -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
+                is CapabilityResolution.Unsupported -> return normalizedRequests.associateWith { Result.error(resolution.reason) }
+            }
+        } catch (error: CredentialDecryptionException) {
+            return normalizedRequests.associateWith {
+                Result.error(error.message ?: CredentialDecryptionException.MESSAGE, error)
+            }
         }
         return coroutineScope {
             val requestDispatcher = Dispatchers.IO.limitedParallelism(XTREAM_GUIDE_BATCH_CONCURRENCY)
@@ -1875,7 +1979,8 @@ class ProviderRepositoryImpl @Inject constructor(
                             streamId = request.streamId,
                             epgChannelId = request.epgChannelId,
                             limit = limit,
-                            guide = guide
+                            guide = guide,
+                            shortEpgOnly = providerEntity.type == ProviderType.STALKER_PORTAL
                         )
                     }
                 }
@@ -1915,7 +2020,10 @@ class ProviderRepositoryImpl @Inject constructor(
                 start = start,
                 end = end,
                 sourceStreamUrl = channel?.streamUrl,
-                sourceCatchUpTemplate = channel?.catchUpSource
+                sourceCatchUpTemplate = channel?.catchUpSource,
+                sourceCatchUpType = channel?.catchUpType,
+                catchUpCorrectionSeconds = channel?.catchUpCorrectionSeconds ?: 0,
+                fallbackCatchUpTemplate = preferencesRepository.m3uCatchUpQueryFormat.first()
             )
         )
     }
@@ -2043,13 +2151,6 @@ class ProviderRepositoryImpl @Inject constructor(
         }
     }
 
-    private fun ProviderEntity.toPublicDomain(): Provider {
-        return toDomain().copy(password = "")
-    }
-
-    /** Public provider projections must never expose decrypted account credentials. */
-    private fun Provider.redactedCredentials(): Provider = copy(password = "")
-
     /**
      * Settings edit a redacted public projection. Do not turn those non-secret edits into a
      * credential deletion; explicit setup/password changes still pass a nonblank value through.
@@ -2080,7 +2181,8 @@ class ProviderRepositoryImpl @Inject constructor(
         streamId: Long,
         epgChannelId: String?,
         limit: Int,
-        guide: GuideSource
+        guide: GuideSource,
+        shortEpgOnly: Boolean = false
     ): Result<List<Program>> {
         if (providerId <= 0L || streamId <= 0L) {
             return Result.error("Live stream context is unavailable.")
@@ -2098,6 +2200,13 @@ class ProviderRepositoryImpl @Inject constructor(
             return Result.success(
                 normalizeXtreamPrograms(providerId, epgChannelId ?: streamId.toString(), shortPrograms)
             )
+        }
+        if (shortEpgOnly) {
+            return when (shortResult) {
+                is Result.Success -> Result.success(emptyList())
+                is Result.Error -> Result.error(shortResult.message, shortResult.exception)
+                is Result.Loading -> Result.error("Unexpected loading state")
+            }
         }
         return when (val fullResult = guide.getEpg(request)) {
             is Result.Success -> Result.success(
@@ -2344,41 +2453,12 @@ private fun com.streamvault.data.remote.stalker.StalkerProviderProfile
 }
 
 internal fun buildM3uCatchUpUrls(source: String, start: Long, end: Long): List<String> {
-    val trimmedSource = source.trim()
-    if (trimmedSource.isBlank()) return emptyList()
-
-    val durationSeconds = (end - start).coerceAtLeast(0L)
-    val durationMinutes = (durationSeconds / 60L).coerceAtLeast(1L)
-    val startDate = java.time.Instant.ofEpochSecond(start).atZone(java.time.ZoneOffset.UTC)
-    val endDate = java.time.Instant.ofEpochSecond(end).atZone(java.time.ZoneOffset.UTC)
-    val compactStart = startDate.format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-    val compactEnd = endDate.format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss"))
-
-    val replacements = linkedMapOf(
-        "{start}" to start.toString(),
-        "{end}" to end.toString(),
-        "{duration}" to durationSeconds.toString(),
-        "{duration_seconds}" to durationSeconds.toString(),
-        "{duration_minutes}" to durationMinutes.toString(),
-        "{utc}" to start.toString(),
-        "{utcend}" to end.toString(),
-        "{lutc}" to end.toString(),
-        "{timestamp}" to start.toString(),
-        "{Y}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("yyyy")),
-        "{m}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("MM")),
-        "{d}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("dd")),
-        "{H}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("HH")),
-        "{M}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("mm")),
-        "{S}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("ss")),
-        "{Ymd}" to startDate.format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd")),
-        "{YmdHis}" to compactStart,
-        "{utc:yyyyMMddHHmmss}" to compactStart,
-        "{utcend:yyyyMMddHHmmss}" to compactEnd
+    return buildM3uCatchUpUrls(
+        source = source,
+        streamUrl = null,
+        catchUpType = "default",
+        start = start,
+        end = end,
+        correctionSeconds = 0
     )
-
-    val expanded = replacements.entries.fold(trimmedSource) { current, (placeholder, value) ->
-        current.replace(placeholder, value)
-    }
-
-    return listOf(expanded).distinct()
 }

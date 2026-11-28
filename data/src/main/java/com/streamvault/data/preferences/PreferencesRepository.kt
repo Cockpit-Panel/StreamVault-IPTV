@@ -1,5 +1,6 @@
 package com.streamvault.data.preferences
 
+import com.streamvault.domain.model.AppTextSize
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
@@ -15,10 +16,24 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import com.streamvault.data.local.dao.ChannelPreferenceDao
+import com.streamvault.data.local.dao.PlaybackQualityPreferenceDao
 import com.streamvault.data.local.dao.SearchHistoryDao
+import com.streamvault.data.local.entity.PlaybackQualityPreferenceEntity
+import com.streamvault.domain.settings.DatabaseMaintenanceSnapshot
+import com.streamvault.domain.settings.PlayerPreferences
+import com.streamvault.domain.settings.PlaybackQualityLimit
+import com.streamvault.domain.settings.PlaybackQualityPreferences
+import com.streamvault.domain.settings.PlaybackQualityProfile
+import com.streamvault.domain.settings.PlaybackQualityPreferenceScope
+import com.streamvault.domain.settings.PlaybackQualityPreferenceScopeType
+import com.streamvault.domain.settings.QualityLimitOverride
+import com.streamvault.domain.settings.ScopedPlaybackQualityPreference
+import com.streamvault.domain.settings.SettingsPreferences
+import com.streamvault.domain.settings.SubtitleLanguageOrdering
 import com.streamvault.domain.model.GroupedChannelLabelMode
 import com.streamvault.domain.model.AudioOutputPreference
 import com.streamvault.domain.model.ChannelNumberingMode
@@ -29,8 +44,12 @@ import com.streamvault.domain.model.ActiveLiveSource
 import com.streamvault.domain.model.AppHomeDashboardShelf
 import com.streamvault.domain.model.AppLandingDestination
 import com.streamvault.domain.model.AppTimeFormat
+import com.streamvault.domain.model.AppTheme
 import com.streamvault.domain.model.LiveChannelGroupingMode
 import com.streamvault.domain.model.LiveChannelObservedQuality
+import com.streamvault.domain.model.LiveClockFont
+import com.streamvault.domain.model.LiveClockPosition
+import com.streamvault.domain.model.LiveClockSize
 import com.streamvault.domain.model.LiveStreamFormatMode
 import com.streamvault.domain.model.LiveVariantPreferenceMode
 import com.streamvault.domain.model.AppTopLevelDestination
@@ -40,6 +59,22 @@ import com.streamvault.domain.model.VodHttpProtocolMode
 import com.streamvault.domain.model.VodVariantObservation
 import com.streamvault.domain.model.VodVariantPreferenceMode
 import com.streamvault.domain.model.PlayerSurfaceMode
+import com.streamvault.domain.model.PlayerBackButtonVisibility
+import com.streamvault.domain.provider.DEFAULT_M3U_CATCH_UP_QUERY_FORMAT
+import com.streamvault.domain.settings.VodTrackPreferenceScope
+import com.streamvault.domain.settings.VodTrackPreferences
+import com.streamvault.domain.sports.provider.SportsEventSourceMode
+import com.streamvault.domain.sports.provider.SportsEventSourcePreference
+import com.streamvault.domain.sports.provider.SportsEventSourceSettings
+import com.streamvault.domain.sports.provider.SportsScoreSourceMode
+import com.streamvault.domain.sports.provider.SportsScoreSourcePreference
+import com.streamvault.domain.sports.provider.SportsScoreSourceSettings
+import com.streamvault.domain.sports.provider.SportsStandingsSourceMode
+import com.streamvault.domain.sports.provider.SportsStandingsSourcePreference
+import com.streamvault.domain.sports.provider.SportsStandingsSourceSettings
+import com.streamvault.domain.sports.provider.SportsMetadataSourceMode
+import com.streamvault.domain.sports.provider.SportsMetadataSourcePreference
+import com.streamvault.domain.sports.provider.SportsMetadataSourceSettings
 import com.streamvault.domain.model.RemoteColorButton
 import com.streamvault.domain.model.RemoteShortcutPreferences
 import com.streamvault.domain.model.RemoteShortcutProfile
@@ -49,6 +84,7 @@ import com.streamvault.domain.model.TimeshiftBackendPreference
 import com.streamvault.domain.manager.ParentalPinVerifier
 import com.streamvault.domain.manager.ParentalControlSessionState
 import com.streamvault.domain.manager.ParentalControlSessionStore
+import com.streamvault.domain.trakt.TraktFeaturePreferences
 import java.security.SecureRandom
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
@@ -58,13 +94,40 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import javax.inject.Inject
 import javax.inject.Singleton
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 
 private const val PREFERENCES_DATASTORE_NAME = "user_preferences"
+private const val SPORTS_EVENT_CHANNEL_PICK_PREFIX = "sports_event_channel_pick_"
+
+private fun sportsEventChannelPickKeyName(eventId: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(eventId.toByteArray(Charsets.UTF_8))
+    val hexDigits = "0123456789abcdef"
+    val suffix = buildString(digest.size * 2) {
+        digest.forEach { byte ->
+            val value = byte.toInt() and 0xff
+            append(hexDigits[value ushr 4])
+            append(hexDigits[value and 0x0f])
+        }
+    }
+    return SPORTS_EVENT_CHANNEL_PICK_PREFIX + suffix
+}
+
+data class SportsEventChannelPick(
+    val providerId: Long,
+    val channelId: Long,
+    val expiresAtMillis: Long,
+)
+
+private fun VodTrackPreferenceScope.storageKey(): String = when (this) {
+    is VodTrackPreferenceScope.Movie -> "$providerId|movie|$contentId"
+    is VodTrackPreferenceScope.Series -> "$providerId|series|$contentId"
+}
 
 @Singleton
 class PreferencesCorruptionRecovery @Inject constructor(
@@ -144,13 +207,17 @@ internal fun parseTimeshiftBackendPreference(saved: String?): TimeshiftBackendPr
     saved?.let { value -> TimeshiftBackendPreference.entries.firstOrNull { it.name == value } }
         ?: TimeshiftBackendPreference.AUTOMATIC
 
+internal fun parseAppThemePreference(saved: String?): AppTheme = AppTheme.fromStorage(saved)
+
 @Singleton
 class PreferencesRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val channelPreferenceDao: ChannelPreferenceDao,
+    private val playbackQualityPreferenceDao: PlaybackQualityPreferenceDao,
     private val searchHistoryDao: SearchHistoryDao,
     private val corruptionRecovery: PreferencesCorruptionRecovery
-) : ParentalControlSessionStore, ParentalPinVerifier {
+) : ParentalControlSessionStore, ParentalPinVerifier, PlayerPreferences, TraktFeaturePreferences,
+    SportsEventSourceSettings, SportsScoreSourceSettings, SportsStandingsSourceSettings, SportsMetadataSourceSettings {
     private val preferencesDataStore: DataStore<Preferences> by lazy {
         PreferenceDataStoreFactory.create(
             corruptionHandler = ReplaceFileCorruptionHandler { cause ->
@@ -158,6 +225,194 @@ class PreferencesRepository @Inject constructor(
             },
             produceFile = { context.preferencesDataStoreFile(PREFERENCES_DATASTORE_NAME) }
         )
+    }
+
+    override val automaticSyncConfiguration: Flow<com.streamvault.domain.sync.AutomaticSyncConfiguration> = preferencesDataStore.data.map { values ->
+        val defaults = readAutomaticSyncSettings(values[stringPreferencesKey("automatic_sync_defaults")])
+        val providers = values.asMap().mapNotNull { (key, value) ->
+            key.name.removePrefix("automatic_sync_provider_").toLongOrNull()
+                ?.takeIf { key.name.startsWith("automatic_sync_provider_") }
+                ?.let { it to readAutomaticSyncSettings(value as? String) }
+        }.toMap()
+        com.streamvault.domain.sync.AutomaticSyncConfiguration(defaults, providers)
+    }
+
+    override val automaticSyncStatuses: Flow<Map<Long, com.streamvault.domain.sync.AutomaticSyncStatus>> = preferencesDataStore.data.map { values ->
+        values.asMap().mapNotNull { (key, value) ->
+            val id = key.name.takeIf { it.startsWith("automatic_sync_status_") }
+                ?.removePrefix("automatic_sync_status_")?.toLongOrNull() ?: return@mapNotNull null
+            runCatching { id to com.google.gson.Gson().fromJson(value as String, com.streamvault.domain.sync.AutomaticSyncStatus::class.java) }.getOrNull()
+        }.toMap()
+    }
+
+    fun getExcludedSports(): Flow<Set<String>> = preferencesDataStore.data.map {
+        it[stringSetPreferencesKey("sports_excluded_sports")].orEmpty()
+    }
+
+    fun getExcludedSportsLeagues(): Flow<Set<String>> = preferencesDataStore.data.map {
+        it[stringSetPreferencesKey("sports_excluded_leagues")].orEmpty()
+    }
+
+    suspend fun setSportsSportIncluded(sport: String, included: Boolean) {
+        preferencesDataStore.edit { values ->
+            val key = stringSetPreferencesKey("sports_excluded_sports")
+            values[key] = if (included) values[key].orEmpty() - sport else values[key].orEmpty() + sport
+        }
+    }
+
+    suspend fun setSportsLeagueIncluded(league: String, included: Boolean) {
+        preferencesDataStore.edit { values ->
+            val key = stringSetPreferencesKey("sports_excluded_leagues")
+            values[key] = if (included) values[key].orEmpty() - league else values[key].orEmpty() + league
+        }
+    }
+
+    suspend fun resetSportsInclusions() {
+        preferencesDataStore.edit { values ->
+            values.remove(stringSetPreferencesKey("sports_excluded_sports"))
+            values.remove(stringSetPreferencesKey("sports_excluded_leagues"))
+        }
+    }
+
+    override val eventSourcePreference: Flow<SportsEventSourcePreference> = preferencesDataStore.data.map { values ->
+        val mode = values[PreferencesKeys.SPORTS_EVENT_SOURCE_MODE]
+            ?.let { saved -> SportsEventSourceMode.entries.firstOrNull { it.name == saved } }
+            ?: SportsEventSourceMode.AUTOMATIC
+        val instanceId = values[PreferencesKeys.SPORTS_EVENT_SOURCE_INSTANCE_ID]
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) }
+        when {
+            mode == SportsEventSourceMode.PROVIDER && instanceId != null ->
+                SportsEventSourcePreference.provider(instanceId)
+            mode == SportsEventSourceMode.EPG -> SportsEventSourcePreference.EPG
+            else -> SportsEventSourcePreference.AUTOMATIC
+        }
+    }
+
+    override suspend fun setEventSourcePreference(preference: SportsEventSourcePreference) {
+        preferencesDataStore.edit { values ->
+            values[PreferencesKeys.SPORTS_EVENT_SOURCE_MODE] = preference.mode.name
+            if (preference.mode == SportsEventSourceMode.PROVIDER) {
+                values[PreferencesKeys.SPORTS_EVENT_SOURCE_INSTANCE_ID] = requireNotNull(preference.providerInstanceId)
+            } else {
+                values.remove(PreferencesKeys.SPORTS_EVENT_SOURCE_INSTANCE_ID)
+            }
+        }
+    }
+
+    override val scoreSourcePreference: Flow<SportsScoreSourcePreference> = preferencesDataStore.data.map { values ->
+        val mode = values[PreferencesKeys.SPORTS_SCORE_SOURCE_MODE]
+            ?.let { saved -> SportsScoreSourceMode.entries.firstOrNull { it.name == saved } }
+            ?: SportsScoreSourceMode.AUTOMATIC
+        val instanceId = values[PreferencesKeys.SPORTS_SCORE_SOURCE_INSTANCE_ID]
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) }
+        when {
+            mode == SportsScoreSourceMode.PROVIDER && instanceId != null ->
+                SportsScoreSourcePreference.provider(instanceId)
+            mode == SportsScoreSourceMode.OFF -> SportsScoreSourcePreference.OFF
+            else -> SportsScoreSourcePreference.AUTOMATIC
+        }
+    }
+
+    override suspend fun setScoreSourcePreference(preference: SportsScoreSourcePreference) {
+        preferencesDataStore.edit { values ->
+            values[PreferencesKeys.SPORTS_SCORE_SOURCE_MODE] = preference.mode.name
+            if (preference.mode == SportsScoreSourceMode.PROVIDER) {
+                values[PreferencesKeys.SPORTS_SCORE_SOURCE_INSTANCE_ID] = requireNotNull(preference.providerInstanceId)
+            } else {
+                values.remove(PreferencesKeys.SPORTS_SCORE_SOURCE_INSTANCE_ID)
+            }
+        }
+    }
+
+    override val standingsSourcePreference: Flow<SportsStandingsSourcePreference> = preferencesDataStore.data.map { values ->
+        val mode = values[PreferencesKeys.SPORTS_STANDINGS_SOURCE_MODE]
+            ?.let { saved -> SportsStandingsSourceMode.entries.firstOrNull { it.name == saved } }
+            ?: SportsStandingsSourceMode.AUTOMATIC
+        val instanceId = values[PreferencesKeys.SPORTS_STANDINGS_SOURCE_INSTANCE_ID]
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) }
+        when {
+            mode == SportsStandingsSourceMode.PROVIDER && instanceId != null ->
+                SportsStandingsSourcePreference.provider(instanceId)
+            mode == SportsStandingsSourceMode.OFF -> SportsStandingsSourcePreference.OFF
+            else -> SportsStandingsSourcePreference.AUTOMATIC
+        }
+    }
+
+    override suspend fun setStandingsSourcePreference(preference: SportsStandingsSourcePreference) {
+        preferencesDataStore.edit { values ->
+            values[PreferencesKeys.SPORTS_STANDINGS_SOURCE_MODE] = preference.mode.name
+            if (preference.mode == SportsStandingsSourceMode.PROVIDER) {
+                values[PreferencesKeys.SPORTS_STANDINGS_SOURCE_INSTANCE_ID] = requireNotNull(preference.providerInstanceId)
+            } else {
+                values.remove(PreferencesKeys.SPORTS_STANDINGS_SOURCE_INSTANCE_ID)
+            }
+        }
+    }
+
+    override val metadataSourcePreference: Flow<SportsMetadataSourcePreference> = preferencesDataStore.data.map { values ->
+        val mode = values[PreferencesKeys.SPORTS_METADATA_SOURCE_MODE]
+            ?.let { saved -> SportsMetadataSourceMode.entries.firstOrNull { it.name == saved } }
+            ?: SportsMetadataSourceMode.AUTOMATIC
+        val instanceId = values[PreferencesKeys.SPORTS_METADATA_SOURCE_INSTANCE_ID]
+            ?.takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) }
+        when {
+            mode == SportsMetadataSourceMode.PROVIDER && instanceId != null ->
+                SportsMetadataSourcePreference.provider(instanceId)
+            mode == SportsMetadataSourceMode.OFF -> SportsMetadataSourcePreference.OFF
+            else -> SportsMetadataSourcePreference.AUTOMATIC
+        }
+    }
+
+    override suspend fun setMetadataSourcePreference(preference: SportsMetadataSourcePreference) {
+        preferencesDataStore.edit { values ->
+            values[PreferencesKeys.SPORTS_METADATA_SOURCE_MODE] = preference.mode.name
+            if (preference.mode == SportsMetadataSourceMode.PROVIDER) {
+                values[PreferencesKeys.SPORTS_METADATA_SOURCE_INSTANCE_ID] = requireNotNull(preference.providerInstanceId)
+            } else {
+                values.remove(PreferencesKeys.SPORTS_METADATA_SOURCE_INSTANCE_ID)
+            }
+        }
+    }
+
+    private fun readAutomaticSyncSettings(json: String?): com.streamvault.domain.sync.AutomaticSyncSettings =
+        runCatching { com.google.gson.Gson().fromJson(json, com.streamvault.domain.sync.AutomaticSyncSettings::class.java)?.normalized() }.getOrNull()
+            ?: com.streamvault.domain.sync.AutomaticSyncSettings()
+
+    override suspend fun setAutomaticSyncSettings(providerId: Long?, settings: com.streamvault.domain.sync.AutomaticSyncSettings?) {
+        val key = if (providerId == null) stringPreferencesKey("automatic_sync_defaults") else stringPreferencesKey("automatic_sync_provider_$providerId")
+        preferencesDataStore.edit { values ->
+            if (settings == null) values.remove(key)
+            else values[key] = com.google.gson.Gson().toJson(settings.normalized())
+        }
+        // Update durable work immediately; the worker re-reads policy before each section.
+        com.streamvault.data.sync.ProviderSyncWorker.enqueuePeriodic(context)
+        com.streamvault.data.sync.ProviderSyncWorker.enqueueForegroundCheck(context)
+    }
+
+    /** Runtime-only upgrade catch-up; completion is recorded only after successful sections. */
+    suspend fun catalogSyncUpgradeStartedAt(providerId: Long): Long? {
+        val applied = intPreferencesKey("catalog_sync_engine_$providerId")
+        val started = longPreferencesKey("catalog_sync_upgrade_started_$providerId")
+        val values = preferencesDataStore.edit { values ->
+            val now = System.currentTimeMillis()
+            if ((values[applied] ?: 0) < 1 && ((values[started] ?: 0L) <= 0L || (values[started] ?: 0L) > now)) {
+                values[started] = now
+            }
+        }
+        return if ((values[applied] ?: 0) >= 1) null else values[started]
+    }
+
+    suspend fun completeCatalogSyncUpgrade(providerId: Long) {
+        preferencesDataStore.edit { values ->
+            values[intPreferencesKey("catalog_sync_engine_$providerId")] = 1
+            values.remove(longPreferencesKey("catalog_sync_upgrade_started_$providerId"))
+        }
+    }
+
+    suspend fun recordAutomaticSyncStatus(providerId: Long, status: com.streamvault.domain.sync.AutomaticSyncStatus) {
+        preferencesDataStore.edit { values ->
+            values[stringPreferencesKey("automatic_sync_status_$providerId")] = com.google.gson.Gson().toJson(status)
+        }
     }
 
     private val Context.dataStore: DataStore<Preferences>
@@ -178,6 +433,7 @@ class PreferencesRepository @Inject constructor(
         val ACTIVE_LIVE_SOURCE_TYPE = stringPreferencesKey("active_live_source_type")
         val ACTIVE_LIVE_SOURCE_ID = longPreferencesKey("active_live_source_id")
         val DEFAULT_VIEW_MODE = stringPreferencesKey("default_view_mode")
+        val HIDE_STREMIO_ADDONS = booleanPreferencesKey("hide_stremio_addons")
         val PARENTAL_CONTROL_LEVEL = intPreferencesKey("parental_control_level")
         val PARENTAL_V2_MIGRATED = booleanPreferencesKey("parental_v2_migrated")
         val LEGACY_PARENTAL_PIN = stringPreferencesKey("parental_pin")
@@ -186,10 +442,22 @@ class PreferencesRepository @Inject constructor(
         val DEFAULT_CATEGORY_ID = longPreferencesKey("default_category_id")
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val APP_LANDING_DESTINATION = stringPreferencesKey("app_landing_destination")
+        val DONT_ASK_PROVIDER_SETUP_AGAIN = booleanPreferencesKey("dont_ask_provider_setup_again")
         val APP_TOP_LEVEL_DESTINATIONS = stringPreferencesKey("app_top_level_destinations")
         val APP_HOME_DASHBOARD_SHELVES = stringPreferencesKey("app_home_dashboard_shelves")
         val APP_TIME_FORMAT = stringPreferencesKey("app_time_format")
+        val APP_TEXT_SIZE = stringPreferencesKey("app_text_size")
+        val APP_THEME = stringPreferencesKey("app_theme")
+        val SPORTS_EVENT_SOURCE_MODE = stringPreferencesKey("sports_event_source_mode")
+        val SPORTS_EVENT_SOURCE_INSTANCE_ID = stringPreferencesKey("sports_event_source_instance_id")
+        val SPORTS_SCORE_SOURCE_MODE = stringPreferencesKey("sports_score_source_mode")
+        val SPORTS_SCORE_SOURCE_INSTANCE_ID = stringPreferencesKey("sports_score_source_instance_id")
+        val SPORTS_STANDINGS_SOURCE_MODE = stringPreferencesKey("sports_standings_source_mode")
+        val SPORTS_STANDINGS_SOURCE_INSTANCE_ID = stringPreferencesKey("sports_standings_source_instance_id")
+        val SPORTS_METADATA_SOURCE_MODE = stringPreferencesKey("sports_metadata_source_mode")
+        val SPORTS_METADATA_SOURCE_INSTANCE_ID = stringPreferencesKey("sports_metadata_source_instance_id")
         val LIVE_TV_CHANNEL_MODE = stringPreferencesKey("live_tv_channel_mode")
+        val LIVE_TV_AUTO_HIDE_CATEGORIES = booleanPreferencesKey("live_tv_auto_hide_categories")
         val SHOW_LIVE_SOURCE_SWITCHER = booleanPreferencesKey("show_live_source_switcher")
         val SHOW_FAVORITES_CATEGORY = booleanPreferencesKey("show_favorites_category")
         val SHOW_ALL_CHANNELS_CATEGORY = booleanPreferencesKey("show_all_channels_category")
@@ -204,7 +472,15 @@ class PreferencesRepository @Inject constructor(
         val LIVE_VARIANT_SELECTIONS = stringPreferencesKey("live_variant_selections")
         val LIVE_VARIANT_OBSERVATIONS = stringPreferencesKey("live_variant_observations")
         val VOD_VIEW_MODE = stringPreferencesKey("vod_view_mode")
+        val VOD_TYPE_BADGE_AS_ICON = booleanPreferencesKey("vod_type_badge_as_icon")
         val VOD_INFINITE_SCROLL = booleanPreferencesKey("vod_infinite_scroll")
+        val VOD_PORTAL_SEARCH = booleanPreferencesKey("vod_portal_search")
+        val SHOW_TRAKT_TRENDING_MOVIES = booleanPreferencesKey("show_trakt_trending_movies")
+        val SHOW_TRAKT_POPULAR_MOVIES = booleanPreferencesKey("show_trakt_popular_movies")
+        val SHOW_TRAKT_TRENDING_SERIES = booleanPreferencesKey("show_trakt_trending_series")
+        val SHOW_TRAKT_POPULAR_SERIES = booleanPreferencesKey("show_trakt_popular_series")
+        val TRAKT_SCROBBLING_ENABLED = booleanPreferencesKey("trakt_scrobbling_enabled")
+        val TRAKT_HISTORY_SYNC_ENABLED = booleanPreferencesKey("trakt_history_sync_enabled")
         val VOD_CATEGORY_LOAD_MODE = stringPreferencesKey("vod_category_load_mode")
         val VOD_DUPLICATE_HANDLING_MODE = stringPreferencesKey("vod_duplicate_handling_mode")
         val VOD_VARIANT_PREFERENCE_MODE = stringPreferencesKey("vod_variant_preference_mode")
@@ -227,6 +503,8 @@ class PreferencesRepository @Inject constructor(
         val IS_INCOGNITO_MODE = booleanPreferencesKey("is_incognito_mode")
         val PLAYER_MUTED = booleanPreferencesKey("player_muted")
         val PLAYER_MEDIA_SESSION_ENABLED = booleanPreferencesKey("player_media_session_enabled")
+        val PLAYER_BACK_BUTTON_VISIBILITY = stringPreferencesKey("player_back_button_visibility")
+        val PLAYER_CONFIRM_CLOSE_PLAYBACK = booleanPreferencesKey("player_confirm_close_playback")
         val PLAYER_FAST_RETRY_ON_TRANSIENT_FAILURES =
             booleanPreferencesKey("player_fast_retry_on_transient_failures")
         val PLAYER_DECODER_MODE = stringPreferencesKey("player_decoder_mode")
@@ -244,20 +522,33 @@ class PreferencesRepository @Inject constructor(
         val PLAYER_AUDIO_VIDEO_SYNC_ENABLED = booleanPreferencesKey("player_av_sync_enabled")
         val PLAYER_AUDIO_VIDEO_OFFSET_MS = intPreferencesKey("player_av_offset_ms")
         val PREFERRED_AUDIO_LANGUAGE = stringPreferencesKey("preferred_audio_language")
+        val PLAYER_VOD_TRACK_GLOBAL_PREFERENCES = stringPreferencesKey("player_vod_track_global_preferences")
+        val PLAYER_VOD_TRACK_PREFERENCES = stringPreferencesKey("player_vod_track_preferences")
         val PLAYER_SUBTITLE_TEXT_SCALE = stringPreferencesKey("player_subtitle_text_scale")
         val PLAYER_SUBTITLE_TEXT_COLOR = intPreferencesKey("player_subtitle_text_color")
         val PLAYER_SUBTITLE_BACKGROUND_COLOR = intPreferencesKey("player_subtitle_background_color")
+        val PINNED_SUBTITLE_LANGUAGES = stringPreferencesKey("pinned_subtitle_languages")
         val PLAYER_LIVE_TRANSLATION_ENABLED = booleanPreferencesKey("player_live_translation_enabled")
         val PLAYER_LIVE_TRANSLATION_ENDPOINT = stringPreferencesKey("player_live_translation_endpoint")
         val PLAYER_CONTROLS_TIMEOUT_SECONDS = intPreferencesKey("player_controls_timeout_seconds")
         val PLAYER_LIVE_OVERLAY_TIMEOUT_SECONDS = intPreferencesKey("player_live_overlay_timeout_seconds")
+        val PLAYER_LIVE_CLOCK_ENABLED = booleanPreferencesKey("player_live_clock_enabled")
+        val PLAYER_LIVE_CLOCK_POSITION = stringPreferencesKey("player_live_clock_position")
+        val PLAYER_LIVE_CLOCK_SIZE = stringPreferencesKey("player_live_clock_size")
+        val PLAYER_LIVE_CLOCK_FONT = stringPreferencesKey("player_live_clock_font")
         val PLAYER_NOTICE_TIMEOUT_SECONDS = intPreferencesKey("player_notice_timeout_seconds")
         val PLAYER_DIAGNOSTICS_TIMEOUT_SECONDS = intPreferencesKey("player_diagnostics_timeout_seconds")
         val PLAYER_WIFI_MAX_VIDEO_HEIGHT = intPreferencesKey("player_wifi_max_video_height")
         val PLAYER_ETHERNET_MAX_VIDEO_HEIGHT = intPreferencesKey("player_ethernet_max_video_height")
+        val PLAYER_QUALITY_PROFILE = stringPreferencesKey("player_quality_profile")
+        val PLAYER_QUALITY_CUSTOM_MAX_VIDEO_HEIGHT = intPreferencesKey("player_quality_custom_max_video_height")
+        val PLAYER_QUALITY_CUSTOM_MAX_VIDEO_BITRATE_BPS = longPreferencesKey("player_quality_custom_max_video_bitrate_bps")
+        val PLAYER_WIFI_MAX_VIDEO_BITRATE_BPS = longPreferencesKey("player_wifi_max_video_bitrate_bps")
+        val PLAYER_ETHERNET_MAX_VIDEO_BITRATE_BPS = longPreferencesKey("player_ethernet_max_video_bitrate_bps")
         val PLAYER_TIMESHIFT_ENABLED = booleanPreferencesKey("player_timeshift_enabled")
         val PLAYER_TIMESHIFT_DEPTH_MINUTES = intPreferencesKey("player_timeshift_depth_minutes")
         val PLAYER_TIMESHIFT_BACKEND = stringPreferencesKey("player_timeshift_backend")
+        val M3U_CATCH_UP_QUERY_FORMAT = stringPreferencesKey("m3u_catch_up_query_format")
         val DEFAULT_STOP_PLAYBACK_TIMER_MINUTES = intPreferencesKey("default_stop_playback_timer_minutes")
         val DEFAULT_IDLE_STANDBY_TIMER_MINUTES = intPreferencesKey("default_idle_standby_timer_minutes")
         val LAST_SPEED_TEST_MEGABITS = stringPreferencesKey("last_speed_test_megabits")
@@ -271,6 +562,7 @@ class PreferencesRepository @Inject constructor(
         val XTREAM_BASE64_TEXT_COMPATIBILITY = booleanPreferencesKey("xtream_base64_text_compatibility")
         val XTREAM_TEXT_IMPORT_GENERATION = longPreferencesKey("xtream_text_import_generation")
         val ZAP_AUTO_REVERT = booleanPreferencesKey("zap_auto_revert")
+        val PLAYER_REFRESH_RATE_MATCHING_ENABLED = booleanPreferencesKey("player_refresh_rate_matching_enabled")
         val PREVENT_STANDBY_DURING_PLAYBACK = booleanPreferencesKey("prevent_standby_during_playback")
         val AUTO_PLAY_NEXT_EPISODE = booleanPreferencesKey("auto_play_next_episode")
         val AUTO_CHECK_APP_UPDATES = booleanPreferencesKey("auto_check_app_updates")
@@ -311,6 +603,9 @@ class PreferencesRepository @Inject constructor(
         val LAST_MAINTENANCE_EPG_PROGRAMME_ROWS = longPreferencesKey("last_maintenance_epg_programme_rows")
         val LAST_MAINTENANCE_PLAYBACK_HISTORY_ROWS = longPreferencesKey("last_maintenance_playback_history_rows")
         val LAST_MAINTENANCE_FAVORITE_ROWS = longPreferencesKey("last_maintenance_favorite_rows")
+
+        fun emptyGuideKeys(providerId: Long) =
+            stringPreferencesKey("guide_empty_keys_v1_$providerId")
     }
 
     private object ParentalSessionKeys {
@@ -352,7 +647,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val lastActiveProviderId: Flow<Long?> = context.dataStore.data.map { preferences ->
+    override val lastActiveProviderId: Flow<Long?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_ACTIVE_PROVIDER_ID]
     }
 
@@ -365,19 +660,74 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
+    suspend fun getEmptyGuideKeys(providerId: Long): Map<String, Long> {
+        if (providerId <= 0L) return emptyMap()
+        val key = PreferencesKeys.emptyGuideKeys(providerId)
+        val now = System.currentTimeMillis()
+        val preferences = context.dataStore.data.first()
+        val raw = preferences[key]
+        val decoded = decodeEmptyGuideKeys(raw, now)
+        val normalized = encodeEmptyGuideKeys(decoded)
+        if (raw != normalized) {
+            context.dataStore.edit { mutablePreferences ->
+                if (normalized.isBlank()) {
+                    mutablePreferences.remove(key)
+                } else {
+                    mutablePreferences[key] = normalized
+                }
+            }
+        }
+        return decoded
+    }
+
+    suspend fun addEmptyGuideKeys(providerId: Long, lookupKeys: Set<String>) {
+        if (providerId <= 0L || lookupKeys.isEmpty()) return
+        val key = PreferencesKeys.emptyGuideKeys(providerId)
+        val now = System.currentTimeMillis()
+        context.dataStore.edit { preferences ->
+            val merged = decodeEmptyGuideKeys(preferences[key], now).toMutableMap()
+            lookupKeys
+                .map(String::trim)
+                .filter(String::isNotBlank)
+                .forEach { lookupKey -> merged[lookupKey] = now }
+            val encoded = encodeEmptyGuideKeys(merged)
+            if (encoded.isBlank()) {
+                preferences.remove(key)
+            } else {
+                preferences[key] = encoded
+            }
+        }
+    }
+
+    suspend fun removeEmptyGuideKeys(providerId: Long, lookupKeys: Set<String>) {
+        if (providerId <= 0L) return
+        val key = PreferencesKeys.emptyGuideKeys(providerId)
+        val now = System.currentTimeMillis()
+        context.dataStore.edit { preferences ->
+            val remaining = decodeEmptyGuideKeys(preferences[key], now)
+                .filterKeys { it !in lookupKeys }
+            val encoded = encodeEmptyGuideKeys(remaining)
+            if (encoded.isBlank()) {
+                preferences.remove(key)
+            } else {
+                preferences[key] = encoded
+            }
+        }
+    }
+
     val defaultViewMode: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.DEFAULT_VIEW_MODE]
     }
 
-    val isIncognitoMode: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val isIncognitoMode: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.IS_INCOGNITO_MODE] ?: false
     }
 
-    val useXtreamTextClassification: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val useXtreamTextClassification: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.XTREAM_TEXT_CLASSIFICATION] ?: true // default ON
     }
 
-    val xtreamBase64TextCompatibility: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val xtreamBase64TextCompatibility: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.XTREAM_BASE64_TEXT_COMPATIBILITY] ?: false
     }
 
@@ -385,49 +735,57 @@ class PreferencesRepository @Inject constructor(
         preferences[PreferencesKeys.XTREAM_TEXT_IMPORT_GENERATION] ?: 0L
     }
 
-    val playerMuted: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerMuted: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_MUTED] ?: false
     }
 
-    val playerMediaSessionEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerMediaSessionEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_MEDIA_SESSION_ENABLED] ?: true
     }
 
-    val playerFastRetryOnTransientFailures: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerBackButtonVisibility: Flow<PlayerBackButtonVisibility> = context.dataStore.data.map { preferences ->
+        PlayerBackButtonVisibility.fromStorage(preferences[PreferencesKeys.PLAYER_BACK_BUTTON_VISIBILITY])
+    }
+
+    override val playerConfirmClosePlayback: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.PLAYER_CONFIRM_CLOSE_PLAYBACK] ?: false
+    }
+
+    override val playerFastRetryOnTransientFailures: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_FAST_RETRY_ON_TRANSIENT_FAILURES] ?: false
     }
 
-    val playerAudioDecoderMode: Flow<DecoderMode> = context.dataStore.data.map { preferences ->
+    override val playerAudioDecoderMode: Flow<DecoderMode> = context.dataStore.data.map { preferences ->
         parseDecoderModePreference(
             saved = preferences[PreferencesKeys.PLAYER_AUDIO_DECODER_MODE],
             legacySaved = preferences[PreferencesKeys.PLAYER_DECODER_MODE]
         )
     }
 
-    val playerVideoDecoderMode: Flow<DecoderMode> = context.dataStore.data.map { preferences ->
+    override val playerVideoDecoderMode: Flow<DecoderMode> = context.dataStore.data.map { preferences ->
         parseDecoderModePreference(
             saved = preferences[PreferencesKeys.PLAYER_VIDEO_DECODER_MODE],
             legacySaved = preferences[PreferencesKeys.PLAYER_DECODER_MODE]
         )
     }
 
-    val playerPlaybackBufferMode: Flow<PlaybackBufferMode> = context.dataStore.data.map { preferences ->
+    override val playerPlaybackBufferMode: Flow<PlaybackBufferMode> = context.dataStore.data.map { preferences ->
         parsePlaybackBufferModePreference(preferences[PreferencesKeys.PLAYER_PLAYBACK_BUFFER_MODE])
     }
 
-    val playerSurfaceMode: Flow<PlayerSurfaceMode> = context.dataStore.data.map { preferences ->
+    override val playerSurfaceMode: Flow<PlayerSurfaceMode> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_SURFACE_MODE]
             ?.let { saved -> PlayerSurfaceMode.entries.firstOrNull { it.name == saved } }
             ?: PlayerSurfaceMode.AUTO
     }
 
-    val playerLiveStreamFormatMode: Flow<LiveStreamFormatMode> = context.dataStore.data.map { preferences ->
+    override val playerLiveStreamFormatMode: Flow<LiveStreamFormatMode> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_LIVE_STREAM_FORMAT_MODE]
             ?.let { saved -> LiveStreamFormatMode.entries.firstOrNull { it.name == saved } }
             ?: LiveStreamFormatMode.AUTO
     }
 
-    val playerVodHttpProtocolMode: Flow<VodHttpProtocolMode> = context.dataStore.data.map { preferences ->
+    override val playerVodHttpProtocolMode: Flow<VodHttpProtocolMode> = context.dataStore.data.map { preferences ->
         (
             preferences[PreferencesKeys.PLAYER_VOD_HTTP_PROTOCOL_MODE]
                 ?: preferences[PreferencesKeys.LEGACY_PLAYER_MOVIE_HTTP_PROTOCOL_MODE]
@@ -436,100 +794,186 @@ class PreferencesRepository @Inject constructor(
             ?: VodHttpProtocolMode.COMPATIBILITY_HTTP1
     }
 
-    val playerAudioOutputPreference: Flow<AudioOutputPreference> = context.dataStore.data.map { preferences ->
+    override val playerAudioOutputPreference: Flow<AudioOutputPreference> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_AUDIO_OUTPUT_PREFERENCE]
             ?.let { saved -> AudioOutputPreference.entries.firstOrNull { it.name == saved } }
             ?: AudioOutputPreference.AUTO
     }
 
-    val playerCompatibilityMemoryEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerCompatibilityMemoryEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_COMPATIBILITY_MEMORY_ENABLED] ?: true
     }
 
-    val playerPlaybackSpeed: Flow<Float> = context.dataStore.data.map { preferences ->
+    override val playerPlaybackSpeed: Flow<Float> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_PLAYBACK_SPEED]
             ?.toFloatOrNull()
             ?.coerceIn(0.5f, 2f)
             ?: 1f
     }
 
-    val playerExternalPlaybackMode: Flow<com.streamvault.domain.model.ExternalPlaybackMode> = context.dataStore.data.map { preferences ->
+    override val playerExternalPlaybackMode: Flow<com.streamvault.domain.model.ExternalPlaybackMode> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_EXTERNAL_PLAYBACK_MODE]
             ?.let { saved -> com.streamvault.domain.model.ExternalPlaybackMode.fromStorageValue(saved) }
             ?: com.streamvault.domain.model.ExternalPlaybackMode.INTERNAL_PLAYER
     }
 
-    val playerAudioVideoOffsetMs: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerAudioVideoOffsetMs: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.PLAYER_AUDIO_VIDEO_OFFSET_MS] ?: 0)
             .coerceIn(AUDIO_VIDEO_OFFSET_MIN_MS, AUDIO_VIDEO_OFFSET_MAX_MS)
     }
 
-    val playerAudioVideoSyncEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerAudioVideoSyncEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_AUDIO_VIDEO_SYNC_ENABLED] ?: false
     }
 
-    val preferredAudioLanguage: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val preferredAudioLanguage: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PREFERRED_AUDIO_LANGUAGE]
             ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: "auto"
     }
 
-    val playerSubtitleTextScale: Flow<Float> = context.dataStore.data.map { preferences ->
+    override val globalVodTrackPreferences: Flow<VodTrackPreferences?> = context.dataStore.data.map { preferences ->
+        decodeVodTrackPreferences(preferences[PreferencesKeys.PLAYER_VOD_TRACK_GLOBAL_PREFERENCES])
+    }
+
+    val vodTrackPreferencesByScope: Flow<Map<VodTrackPreferenceScope, VodTrackPreferences>> =
+        context.dataStore.data.map { preferences ->
+            decodeVodTrackPreferenceEntries(preferences[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES])
+                .mapNotNull { (storageKey, trackPreferences) ->
+                    val parts = storageKey.split('|', limit = 3)
+                    if (parts.size != 3) return@mapNotNull null
+                    val providerId = parts[0].toLongOrNull()?.takeIf { it > 0L } ?: return@mapNotNull null
+                    val contentId = parts[2].toLongOrNull()?.takeIf { it > 0L } ?: return@mapNotNull null
+                    val scope = when (parts[1]) {
+                        "movie" -> VodTrackPreferenceScope.Movie(providerId, contentId)
+                        "series" -> VodTrackPreferenceScope.Series(providerId, contentId)
+                        else -> return@mapNotNull null
+                    }
+                    scope to trackPreferences
+                }
+                .toMap()
+        }
+
+    override fun getVodTrackPreferences(scope: VodTrackPreferenceScope): Flow<VodTrackPreferences?> =
+        context.dataStore.data.map { preferences ->
+            decodeVodTrackPreferenceEntries(preferences[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES])[
+                scope.storageKey()
+            ]
+        }
+
+    override val playerSubtitleTextScale: Flow<Float> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_SUBTITLE_TEXT_SCALE]
             ?.toFloatOrNull()
             ?.coerceIn(0.75f, 1.75f)
             ?: 1f
     }
 
-    val playerSubtitleTextColor: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerSubtitleTextColor: Flow<Int> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_SUBTITLE_TEXT_COLOR] ?: 0xFFFFFFFF.toInt()
     }
 
-    val playerSubtitleBackgroundColor: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerSubtitleBackgroundColor: Flow<Int> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_SUBTITLE_BACKGROUND_COLOR] ?: 0x80000000.toInt()
     }
 
-    val playerLiveTranslationEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val pinnedSubtitleLanguages: Flow<List<String>> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.PINNED_SUBTITLE_LANGUAGES]
+            ?.split('\n')
+            .orEmpty()
+            .let(SubtitleLanguageOrdering::normalizePinned)
+    }
+
+    override val playerLiveTranslationEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_LIVE_TRANSLATION_ENABLED] ?: false
     }
 
-    val playerLiveTranslationEndpoint: Flow<String> = context.dataStore.data.map { preferences ->
+    override val playerLiveTranslationEndpoint: Flow<String> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_LIVE_TRANSLATION_ENDPOINT]
             ?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: "http://10.0.2.2:8765"
     }
 
-    val playerControlsTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerControlsTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.PLAYER_CONTROLS_TIMEOUT_SECONDS] ?: 5).coerceIn(2, 60)
     }
 
-    val playerLiveOverlayTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
-        (preferences[PreferencesKeys.PLAYER_LIVE_OVERLAY_TIMEOUT_SECONDS] ?: 4).coerceIn(2, 60)
+    override val playerLiveOverlayTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
+        (preferences[PreferencesKeys.PLAYER_LIVE_OVERLAY_TIMEOUT_SECONDS] ?: 6).coerceIn(2, 60)
     }
 
-    val playerNoticeTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerLiveClockEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_ENABLED] ?: false
+    }
+
+    override val playerLiveClockPosition: Flow<LiveClockPosition> = context.dataStore.data.map { preferences ->
+        LiveClockPosition.fromStorage(preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_POSITION])
+    }
+
+    override val playerLiveClockSize: Flow<LiveClockSize> = context.dataStore.data.map { preferences ->
+        LiveClockSize.fromStorage(preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_SIZE])
+    }
+
+    override val playerLiveClockFont: Flow<LiveClockFont> = context.dataStore.data.map { preferences ->
+        LiveClockFont.fromStorage(preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_FONT])
+    }
+
+    override val playerNoticeTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.PLAYER_NOTICE_TIMEOUT_SECONDS] ?: 6).coerceIn(2, 60)
     }
 
-    val playerDiagnosticsTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerDiagnosticsTimeoutSeconds: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.PLAYER_DIAGNOSTICS_TIMEOUT_SECONDS] ?: 15).coerceIn(2, 60)
     }
 
-    val playerWifiMaxVideoHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
+    override val playerWifiMaxVideoHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_HEIGHT]?.takeIf { it > 0 }
     }
 
-    val playerEthernetMaxVideoHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
+    override val playerEthernetMaxVideoHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_HEIGHT]?.takeIf { it > 0 }
     }
 
-    val playerTimeshiftEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playbackQualityPreferences: Flow<PlaybackQualityPreferences> = context.dataStore.data.map { preferences ->
+        val profile = preferences[PreferencesKeys.PLAYER_QUALITY_PROFILE]
+            ?.let { saved -> PlaybackQualityProfile.entries.firstOrNull { it.name == saved } }
+            ?: PlaybackQualityProfile.AUTO
+        PlaybackQualityPreferences(
+            profile = profile,
+            customLimit = PlaybackQualityLimit(
+                maxVideoHeight = preferences[PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_HEIGHT],
+                maxVideoBitrateBps = preferences[PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_BITRATE_BPS]
+            ),
+            wifiLimit = PlaybackQualityLimit(
+                maxVideoHeight = preferences[PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_HEIGHT],
+                maxVideoBitrateBps = preferences[PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_BITRATE_BPS]
+            ),
+            ethernetLimit = PlaybackQualityLimit(
+                maxVideoHeight = preferences[PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_HEIGHT],
+                maxVideoBitrateBps = preferences[PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_BITRATE_BPS]
+            )
+        ).normalized()
+    }.distinctUntilChanged()
+
+    override fun getPlaybackQualityPreference(
+        scope: PlaybackQualityPreferenceScope
+    ): Flow<ScopedPlaybackQualityPreference?> {
+        if (!scope.isValid()) return flowOf(null)
+        return playbackQualityPreferenceDao.observe(
+            providerId = scope.providerId,
+            scopeType = scope.type.storageValue,
+            scopeKey = scope.key
+        ).map { entity ->
+            entity?.takeIf { it.identityVersion == scope.identityVersion }?.toDomainPreference()
+        }.distinctUntilChanged()
+    }
+
+    override val playerTimeshiftEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PLAYER_TIMESHIFT_ENABLED] ?: false
     }
 
-    val playerTimeshiftDepthMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val playerTimeshiftDepthMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
         when (preferences[PreferencesKeys.PLAYER_TIMESHIFT_DEPTH_MINUTES] ?: 30) {
             15, 30, 60 -> preferences[PreferencesKeys.PLAYER_TIMESHIFT_DEPTH_MINUTES] ?: 30
             in Int.MIN_VALUE..22 -> 15
@@ -538,53 +982,71 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val playerTimeshiftBackend: Flow<TimeshiftBackendPreference> = context.dataStore.data.map { preferences ->
+    override val playerTimeshiftBackend: Flow<TimeshiftBackendPreference> = context.dataStore.data.map { preferences ->
         parseTimeshiftBackendPreference(preferences[PreferencesKeys.PLAYER_TIMESHIFT_BACKEND])
     }
 
-    val defaultStopPlaybackTimerMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val m3uCatchUpQueryFormat: Flow<String> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.M3U_CATCH_UP_QUERY_FORMAT] ?: DEFAULT_M3U_CATCH_UP_QUERY_FORMAT
+    }
+
+    override val defaultStopPlaybackTimerMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
         sanitizePlaybackTimerMinutes(preferences[PreferencesKeys.DEFAULT_STOP_PLAYBACK_TIMER_MINUTES] ?: 0)
     }
 
-    val defaultIdleStandbyTimerMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val defaultIdleStandbyTimerMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
         sanitizePlaybackTimerMinutes(preferences[PreferencesKeys.DEFAULT_IDLE_STANDBY_TIMER_MINUTES] ?: 0)
     }
 
-    val lastSpeedTestMegabits: Flow<Double?> = context.dataStore.data.map { preferences ->
+    override val lastSpeedTestMegabits: Flow<Double?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_SPEED_TEST_MEGABITS]?.toDoubleOrNull()
     }
 
-    val lastSpeedTestTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
+    override val lastSpeedTestTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_SPEED_TEST_TIMESTAMP]?.takeIf { it > 0L }
     }
 
-    val lastSpeedTestTransport: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val lastSpeedTestTransport: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_SPEED_TEST_TRANSPORT]?.takeIf { it.isNotBlank() }
     }
 
-    val lastSpeedTestRecommendedHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
+    override val lastSpeedTestRecommendedHeight: Flow<Int?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_SPEED_TEST_RECOMMENDED_HEIGHT]?.takeIf { it > 0 }
     }
 
-    val lastSpeedTestEstimated: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val lastSpeedTestEstimated: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_SPEED_TEST_ESTIMATED] ?: false
     }
 
     val recentSearchQueries: Flow<List<String>> = getRecentSearchQueries(SearchHistoryScope.ALL, null)
 
-    val parentalControlLevel: Flow<Int> = context.dataStore.data
+    override val hideStremioAddons: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.HIDE_STREMIO_ADDONS] ?: false
+    }
+
+    override suspend fun setHideStremioAddons(hidden: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.HIDE_STREMIO_ADDONS] = hidden
+        }
+    }
+
+    override val parentalControlLevel: Flow<Int> = context.dataStore.data
         .map { preferences ->
-            val stored = preferences[PreferencesKeys.PARENTAL_CONTROL_LEVEL] ?: 2 // Default to 2 = PRIVATE
+            val stored = preferences[PreferencesKeys.PARENTAL_CONTROL_LEVEL]
             // Migration: users who had the old HIDDEN level (stored as 2) are promoted to the new
             // HIDDEN level (3). The v2-migrated flag prevents re-mapping after the user explicitly
             // sets level 2 (PRIVATE) in the new scheme.
             val migrated = preferences[PreferencesKeys.PARENTAL_V2_MIGRATED] ?: false
-            if (!migrated && stored == 2) 3 else stored
+            when {
+                stored == null -> 1 // Default to 1 = LOCKED
+                !migrated && stored == 2 -> 3
+                else -> stored
+            }
         }
 
-    val hasParentalPin: Flow<Boolean> = context.dataStore.data.map(::hasStoredParentalPin)
+    override val hasParentalPin: Flow<Boolean> = context.dataStore.data.map(::hasStoredParentalPin)
 
-    suspend fun setLastActiveProviderId(id: Long) {
+    override suspend fun setLastActiveProviderId(id: Long) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LAST_ACTIVE_PROVIDER_ID] = id
         }
@@ -616,32 +1078,32 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setParentalControlLevel(level: Int) {
+    override suspend fun setParentalControlLevel(level: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PARENTAL_CONTROL_LEVEL] = level
             preferences[PreferencesKeys.PARENTAL_V2_MIGRATED] = true
         }
     }
 
-    suspend fun setIncognitoMode(enabled: Boolean) {
+    override suspend fun setIncognitoMode(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.IS_INCOGNITO_MODE] = enabled
         }
     }
 
-    suspend fun setUseXtreamTextClassification(enabled: Boolean) {
+    override suspend fun setUseXtreamTextClassification(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.XTREAM_TEXT_CLASSIFICATION] = enabled
         }
     }
 
-    suspend fun setXtreamBase64TextCompatibility(enabled: Boolean) {
+    override suspend fun setXtreamBase64TextCompatibility(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.XTREAM_BASE64_TEXT_COMPATIBILITY] = enabled
         }
     }
 
-    suspend fun bumpXtreamTextImportGeneration(): Long {
+    override suspend fun bumpXtreamTextImportGeneration(): Long {
         var nextGeneration = 0L
         context.dataStore.edit { preferences ->
             nextGeneration = (preferences[PreferencesKeys.XTREAM_TEXT_IMPORT_GENERATION] ?: 0L) + 1L
@@ -650,16 +1112,16 @@ class PreferencesRepository @Inject constructor(
         return nextGeneration
     }
 
-    suspend fun getXtreamTextImportGeneration(): Long {
+    override suspend fun getXtreamTextImportGeneration(): Long {
         return xtreamTextImportGeneration.first()
     }
 
-    suspend fun getXtreamTextImportAppliedGeneration(providerId: Long): Long {
+    override suspend fun getXtreamTextImportAppliedGeneration(providerId: Long): Long {
         val key = longPreferencesKey(xtreamTextImportAppliedGenerationKey(providerId))
         return context.dataStore.data.first()[key] ?: 0L
     }
 
-    suspend fun markXtreamTextImportApplied(providerId: Long, generation: Long) {
+    override suspend fun markXtreamTextImportApplied(providerId: Long, generation: Long) {
         val key = longPreferencesKey(xtreamTextImportAppliedGenerationKey(providerId))
         context.dataStore.edit { preferences ->
             if (generation <= 0L) {
@@ -670,23 +1132,27 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val preventStandbyDuringPlayback: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val playerRefreshRateMatchingEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.PLAYER_REFRESH_RATE_MATCHING_ENABLED] ?: true
+    }
+
+    override val preventStandbyDuringPlayback: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.PREVENT_STANDBY_DURING_PLAYBACK] ?: true
     }
 
-    val autoPlayNextEpisode: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val autoPlayNextEpisode: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.AUTO_PLAY_NEXT_EPISODE] ?: true
     }
 
-    val autoCheckAppUpdates: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val autoCheckAppUpdates: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.AUTO_CHECK_APP_UPDATES] ?: true
     }
 
-    val autoDownloadAppUpdates: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val autoDownloadAppUpdates: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.AUTO_DOWNLOAD_APP_UPDATES] ?: false
     }
 
-    val lastAppUpdateCheckTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
+    override val lastAppUpdateCheckTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_APP_UPDATE_CHECK_TIMESTAMP]?.takeIf { it > 0L }
     }
 
@@ -694,7 +1160,7 @@ class PreferencesRepository @Inject constructor(
         preferences[PreferencesKeys.LAST_APP_UPDATE_ATTEMPT_TIMESTAMP]?.takeIf { it > 0L }
     }
 
-    val lastAppUpdateFailureTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
+    override val lastAppUpdateFailureTimestamp: Flow<Long?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LAST_APP_UPDATE_FAILURE_TIMESTAMP]?.takeIf { it > 0L }
     }
 
@@ -714,35 +1180,35 @@ class PreferencesRepository @Inject constructor(
         preferences[PreferencesKeys.APP_UPDATE_DOWNLOADED_VERSION_NAME]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedAppUpdateVersionName: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateVersionName: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_LATEST_VERSION_NAME]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedAppUpdateVersionCode: Flow<Int?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateVersionCode: Flow<Int?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_LATEST_VERSION_CODE]
     }
 
-    val cachedAppUpdateReleaseUrl: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateReleaseUrl: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_RELEASE_URL]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedAppUpdateDownloadUrl: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateDownloadUrl: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_DOWNLOAD_URL]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedAppUpdateDownloadSha256: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateDownloadSha256: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_DOWNLOAD_SHA256]?.takeIf { it.isNotBlank() }
     }
 
-    val cachedAppUpdateReleaseNotes: Flow<String> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdateReleaseNotes: Flow<String> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_RELEASE_NOTES].orEmpty()
     }
 
-    val cachedAppUpdatePublishedAt: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val cachedAppUpdatePublishedAt: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_UPDATE_PUBLISHED_AT]?.takeIf { it.isNotBlank() }
     }
 
-    val lastMaintenanceSnapshot: Flow<DatabaseMaintenanceSnapshot?> = context.dataStore.data.map { preferences ->
+    override val lastMaintenanceSnapshot: Flow<DatabaseMaintenanceSnapshot?> = context.dataStore.data.map { preferences ->
         val ranAt = preferences[PreferencesKeys.LAST_MAINTENANCE_AT] ?: return@map null
         DatabaseMaintenanceSnapshot(
             ranAt = ranAt,
@@ -765,19 +1231,19 @@ class PreferencesRepository @Inject constructor(
         )
     }
 
-    val zapAutoRevert: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val zapAutoRevert: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.ZAP_AUTO_REVERT] ?: true
     }
 
-    val recordingWifiOnly: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val recordingWifiOnly: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.RECORDING_WIFI_ONLY] ?: false
     }
 
-    val recordingPaddingBeforeMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val recordingPaddingBeforeMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.RECORDING_PADDING_BEFORE_MINUTES] ?: 0).coerceIn(0, 30)
     }
 
-    val recordingPaddingAfterMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
+    override val recordingPaddingAfterMinutes: Flow<Int> = context.dataStore.data.map { preferences ->
         (preferences[PreferencesKeys.RECORDING_PADDING_AFTER_MINUTES] ?: 0).coerceIn(0, 30)
     }
 
@@ -791,25 +1257,25 @@ class PreferencesRepository @Inject constructor(
         (preferences[PreferencesKeys.MAX_CONCURRENT_STREAMS] ?: 2).coerceIn(1, 4)
     }
 
-    suspend fun setZapAutoRevert(enabled: Boolean) {
+    override suspend fun setZapAutoRevert(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.ZAP_AUTO_REVERT] = enabled
         }
     }
 
-    suspend fun setRecordingWifiOnly(enabled: Boolean) {
+    override suspend fun setRecordingWifiOnly(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.RECORDING_WIFI_ONLY] = enabled
         }
     }
 
-    suspend fun setRecordingPaddingBeforeMinutes(minutes: Int) {
+    override suspend fun setRecordingPaddingBeforeMinutes(minutes: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.RECORDING_PADDING_BEFORE_MINUTES] = minutes.coerceIn(0, 30)
         }
     }
 
-    suspend fun setRecordingPaddingAfterMinutes(minutes: Int) {
+    override suspend fun setRecordingPaddingAfterMinutes(minutes: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.RECORDING_PADDING_AFTER_MINUTES] = minutes.coerceIn(0, 30)
         }
@@ -832,31 +1298,37 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPreventStandbyDuringPlayback(prevent: Boolean) {
+    override suspend fun setPlayerRefreshRateMatchingEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_REFRESH_RATE_MATCHING_ENABLED] = enabled
+        }
+    }
+
+    override suspend fun setPreventStandbyDuringPlayback(prevent: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PREVENT_STANDBY_DURING_PLAYBACK] = prevent
         }
     }
 
-    suspend fun setAutoPlayNextEpisode(enabled: Boolean) {
+    override suspend fun setAutoPlayNextEpisode(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.AUTO_PLAY_NEXT_EPISODE] = enabled
         }
     }
 
-    suspend fun setAutoCheckAppUpdates(enabled: Boolean) {
+    override suspend fun setAutoCheckAppUpdates(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.AUTO_CHECK_APP_UPDATES] = enabled
         }
     }
 
-    suspend fun setAutoDownloadAppUpdates(enabled: Boolean) {
+    override suspend fun setAutoDownloadAppUpdates(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.AUTO_DOWNLOAD_APP_UPDATES] = enabled
         }
     }
 
-    suspend fun setLastAppUpdateCheckTimestamp(timestampMs: Long?) {
+    override suspend fun setLastAppUpdateCheckTimestamp(timestampMs: Long?) {
         context.dataStore.edit { preferences ->
             if (timestampMs == null || timestampMs <= 0L) {
                 preferences.remove(PreferencesKeys.LAST_APP_UPDATE_CHECK_TIMESTAMP)
@@ -866,7 +1338,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setLastAppUpdateFailureTimestamp(timestampMs: Long?) {
+    override suspend fun setLastAppUpdateFailureTimestamp(timestampMs: Long?) {
         context.dataStore.edit { preferences ->
             if (timestampMs == null || timestampMs <= 0L) {
                 preferences.remove(PreferencesKeys.LAST_APP_UPDATE_FAILURE_TIMESTAMP)
@@ -876,7 +1348,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setLastAppUpdateAttemptTimestamp(timestampMs: Long?) {
+    override suspend fun setLastAppUpdateAttemptTimestamp(timestampMs: Long?) {
         context.dataStore.edit { preferences ->
             if (timestampMs == null || timestampMs <= 0L) {
                 preferences.remove(PreferencesKeys.LAST_APP_UPDATE_ATTEMPT_TIMESTAMP)
@@ -886,7 +1358,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setLastAppUpdateOutcome(outcome: String?) {
+    override suspend fun setLastAppUpdateOutcome(outcome: String?) {
         context.dataStore.edit { preferences ->
             if (outcome.isNullOrBlank()) {
                 preferences.remove(PreferencesKeys.LAST_APP_UPDATE_OUTCOME)
@@ -926,7 +1398,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setCachedAppUpdateRelease(
+    override suspend fun setCachedAppUpdateRelease(
         versionName: String?,
         versionCode: Int?,
         releaseUrl: String?,
@@ -1018,99 +1490,111 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerMuted(muted: Boolean) {
+    override suspend fun setPlayerMuted(muted: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_MUTED] = muted
         }
     }
 
-    suspend fun setPlayerMediaSessionEnabled(enabled: Boolean) {
+    override suspend fun setPlayerMediaSessionEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_MEDIA_SESSION_ENABLED] = enabled
         }
     }
 
-    suspend fun setPlayerFastRetryOnTransientFailures(enabled: Boolean) {
+    override suspend fun setPlayerBackButtonVisibility(visibility: PlayerBackButtonVisibility) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_BACK_BUTTON_VISIBILITY] = visibility.storageValue
+        }
+    }
+
+    override suspend fun setPlayerConfirmClosePlayback(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_CONFIRM_CLOSE_PLAYBACK] = enabled
+        }
+    }
+
+    override suspend fun setPlayerFastRetryOnTransientFailures(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_FAST_RETRY_ON_TRANSIENT_FAILURES] = enabled
         }
     }
 
-    suspend fun setPlayerAudioDecoderMode(mode: DecoderMode) {
+    override suspend fun setPlayerAudioDecoderMode(mode: DecoderMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_AUDIO_DECODER_MODE] = mode.name
         }
     }
 
-    suspend fun setPlayerVideoDecoderMode(mode: DecoderMode) {
+    override suspend fun setPlayerVideoDecoderMode(mode: DecoderMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_VIDEO_DECODER_MODE] = mode.name
         }
     }
 
-    suspend fun setPlayerPlaybackBufferMode(mode: PlaybackBufferMode) {
+    override suspend fun setPlayerPlaybackBufferMode(mode: PlaybackBufferMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_PLAYBACK_BUFFER_MODE] = mode.name
         }
     }
 
-    suspend fun setPlayerAudioOutputPreference(preference: AudioOutputPreference) {
+    override suspend fun setPlayerAudioOutputPreference(preference: AudioOutputPreference) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_AUDIO_OUTPUT_PREFERENCE] = preference.name
         }
     }
 
-    suspend fun setPlayerCompatibilityMemoryEnabled(enabled: Boolean) {
+    override suspend fun setPlayerCompatibilityMemoryEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_COMPATIBILITY_MEMORY_ENABLED] = enabled
         }
     }
 
-    suspend fun setPlayerSurfaceMode(mode: PlayerSurfaceMode) {
+    override suspend fun setPlayerSurfaceMode(mode: PlayerSurfaceMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_SURFACE_MODE] = mode.name
         }
     }
 
-    suspend fun setPlayerLiveStreamFormatMode(mode: LiveStreamFormatMode) {
+    override suspend fun setPlayerLiveStreamFormatMode(mode: LiveStreamFormatMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_LIVE_STREAM_FORMAT_MODE] = mode.name
         }
     }
 
-    suspend fun setPlayerVodHttpProtocolMode(mode: VodHttpProtocolMode) {
+    override suspend fun setPlayerVodHttpProtocolMode(mode: VodHttpProtocolMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_VOD_HTTP_PROTOCOL_MODE] = mode.name
             preferences.remove(PreferencesKeys.LEGACY_PLAYER_MOVIE_HTTP_PROTOCOL_MODE)
         }
     }
 
-    suspend fun setPlayerPlaybackSpeed(speed: Float) {
+    override suspend fun setPlayerPlaybackSpeed(speed: Float) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_PLAYBACK_SPEED] = speed.coerceIn(0.5f, 2f).toString()
         }
     }
 
-    suspend fun setPlayerExternalPlaybackMode(mode: com.streamvault.domain.model.ExternalPlaybackMode) {
+    override suspend fun setPlayerExternalPlaybackMode(mode: com.streamvault.domain.model.ExternalPlaybackMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_EXTERNAL_PLAYBACK_MODE] = mode.storageValue
         }
     }
 
-    suspend fun setPlayerAudioVideoOffsetMs(offsetMs: Int) {
+    override suspend fun setPlayerAudioVideoOffsetMs(offsetMs: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_AUDIO_VIDEO_OFFSET_MS] =
                 offsetMs.coerceIn(AUDIO_VIDEO_OFFSET_MIN_MS, AUDIO_VIDEO_OFFSET_MAX_MS)
         }
     }
 
-    suspend fun setPlayerAudioVideoSyncEnabled(enabled: Boolean) {
+    override suspend fun setPlayerAudioVideoSyncEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_AUDIO_VIDEO_SYNC_ENABLED] = enabled
         }
     }
 
-    suspend fun setPreferredAudioLanguage(languageTag: String?) {
+    override suspend fun setPreferredAudioLanguage(languageTag: String?) {
         context.dataStore.edit { preferences ->
             val normalized = languageTag
                 ?.trim()
@@ -1123,31 +1607,81 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerSubtitleTextScale(scale: Float) {
+    override suspend fun setGlobalVodTrackPreferences(preferences: VodTrackPreferences) {
+        context.dataStore.edit { values ->
+            val encoded = encodeVodTrackPreferences(preferences)
+            if (encoded.isBlank()) {
+                values.remove(PreferencesKeys.PLAYER_VOD_TRACK_GLOBAL_PREFERENCES)
+            } else {
+                values[PreferencesKeys.PLAYER_VOD_TRACK_GLOBAL_PREFERENCES] = encoded
+            }
+        }
+    }
+
+    override suspend fun setVodTrackPreferences(
+        scope: VodTrackPreferenceScope,
+        preferences: VodTrackPreferences
+    ) {
+        if (scope.providerId <= 0L || scope.contentId <= 0L) return
+        context.dataStore.edit { values ->
+            val updated = decodeVodTrackPreferenceEntries(
+                values[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES]
+            ).toMutableMap()
+            updated[scope.storageKey()] = preferences
+            values[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES] = encodeVodTrackPreferenceEntries(updated)
+        }
+    }
+
+    suspend fun clearVodTrackPreferencesForProvider(providerId: Long) {
+        if (providerId <= 0L) return
+        context.dataStore.edit { values ->
+            val updated = decodeVodTrackPreferenceEntries(
+                values[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES]
+            ).filterKeys { key -> key.substringBefore('|').toLongOrNull() != providerId }
+            if (updated.isEmpty()) {
+                values.remove(PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES)
+            } else {
+                values[PreferencesKeys.PLAYER_VOD_TRACK_PREFERENCES] = encodeVodTrackPreferenceEntries(updated)
+            }
+        }
+    }
+
+    override suspend fun setPlayerSubtitleTextScale(scale: Float) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_SUBTITLE_TEXT_SCALE] = scale.coerceIn(0.75f, 1.75f).toString()
         }
     }
 
-    suspend fun setPlayerSubtitleTextColor(colorArgb: Int) {
+    override suspend fun setPlayerSubtitleTextColor(colorArgb: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_SUBTITLE_TEXT_COLOR] = colorArgb
         }
     }
 
-    suspend fun setPlayerSubtitleBackgroundColor(colorArgb: Int) {
+    override suspend fun setPlayerSubtitleBackgroundColor(colorArgb: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_SUBTITLE_BACKGROUND_COLOR] = colorArgb
         }
     }
 
-    suspend fun setPlayerLiveTranslationEnabled(enabled: Boolean) {
+    override suspend fun setPinnedSubtitleLanguages(languages: List<String>) {
+        context.dataStore.edit { preferences ->
+            val normalized = SubtitleLanguageOrdering.normalizePinned(languages)
+            if (normalized.isEmpty()) {
+                preferences.remove(PreferencesKeys.PINNED_SUBTITLE_LANGUAGES)
+            } else {
+                preferences[PreferencesKeys.PINNED_SUBTITLE_LANGUAGES] = normalized.joinToString("\n")
+            }
+        }
+    }
+
+    override suspend fun setPlayerLiveTranslationEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_LIVE_TRANSLATION_ENABLED] = enabled
         }
     }
 
-    suspend fun setPlayerLiveTranslationEndpoint(endpoint: String) {
+    override suspend fun setPlayerLiveTranslationEndpoint(endpoint: String) {
         context.dataStore.edit { preferences ->
             val normalized = endpoint.trim()
             if (normalized.isBlank()) {
@@ -1158,31 +1692,113 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerControlsTimeoutSeconds(seconds: Int) {
+    override suspend fun setPlayerControlsTimeoutSeconds(seconds: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_CONTROLS_TIMEOUT_SECONDS] = seconds.coerceIn(2, 60)
         }
     }
 
-    suspend fun setPlayerLiveOverlayTimeoutSeconds(seconds: Int) {
+    override suspend fun setPlayerLiveOverlayTimeoutSeconds(seconds: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_LIVE_OVERLAY_TIMEOUT_SECONDS] = seconds.coerceIn(2, 60)
         }
     }
 
-    suspend fun setPlayerNoticeTimeoutSeconds(seconds: Int) {
+    override suspend fun setPlayerLiveClockEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_ENABLED] = enabled
+        }
+    }
+
+    override suspend fun setPlayerLiveClockPosition(position: LiveClockPosition) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_POSITION] = position.storageValue
+        }
+    }
+
+    override suspend fun setPlayerLiveClockSize(size: LiveClockSize) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_SIZE] = size.storageValue
+        }
+    }
+
+    override suspend fun setPlayerLiveClockFont(font: LiveClockFont) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.PLAYER_LIVE_CLOCK_FONT] = font.storageValue
+        }
+    }
+
+    override suspend fun setPlayerNoticeTimeoutSeconds(seconds: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_NOTICE_TIMEOUT_SECONDS] = seconds.coerceIn(2, 60)
         }
     }
 
-    suspend fun setPlayerDiagnosticsTimeoutSeconds(seconds: Int) {
+    override suspend fun setPlayerDiagnosticsTimeoutSeconds(seconds: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_DIAGNOSTICS_TIMEOUT_SECONDS] = seconds.coerceIn(2, 60)
         }
     }
 
-    suspend fun setPlayerWifiMaxVideoHeight(maxHeight: Int?) {
+    override suspend fun setPlaybackQualityPreferences(preferences: PlaybackQualityPreferences) {
+        val normalized = preferences.normalized()
+        context.dataStore.edit { values ->
+            values[PreferencesKeys.PLAYER_QUALITY_PROFILE] = normalized.profile.name
+            normalized.customLimit.maxVideoHeight?.let {
+                values[PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_HEIGHT] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_HEIGHT)
+            normalized.customLimit.maxVideoBitrateBps?.let {
+                values[PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_BITRATE_BPS] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_QUALITY_CUSTOM_MAX_VIDEO_BITRATE_BPS)
+            normalized.wifiLimit.maxVideoHeight?.let {
+                values[PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_HEIGHT] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_HEIGHT)
+            normalized.wifiLimit.maxVideoBitrateBps?.let {
+                values[PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_BITRATE_BPS] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_WIFI_MAX_VIDEO_BITRATE_BPS)
+            normalized.ethernetLimit.maxVideoHeight?.let {
+                values[PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_HEIGHT] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_HEIGHT)
+            normalized.ethernetLimit.maxVideoBitrateBps?.let {
+                values[PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_BITRATE_BPS] = it
+            } ?: values.remove(PreferencesKeys.PLAYER_ETHERNET_MAX_VIDEO_BITRATE_BPS)
+        }
+    }
+
+    override suspend fun setPlaybackQualityPreference(
+        scope: PlaybackQualityPreferenceScope,
+        preference: ScopedPlaybackQualityPreference
+    ) {
+        if (!scope.isValid()) return
+        val normalized = preference.normalizedForStorage()
+        if (normalized == null) {
+            clearPlaybackQualityPreference(scope)
+            return
+        }
+        playbackQualityPreferenceDao.upsert(
+            PlaybackQualityPreferenceEntity(
+                providerId = scope.providerId,
+                scopeType = scope.type.storageValue,
+                scopeKey = scope.key,
+                identityVersion = scope.identityVersion,
+                heightOverride = normalized.heightOverride,
+                maxVideoHeight = normalized.maxVideoHeight,
+                bitrateOverride = normalized.bitrateOverride,
+                maxVideoBitrateBps = normalized.maxVideoBitrateBps
+            )
+        )
+    }
+
+    override suspend fun clearPlaybackQualityPreference(scope: PlaybackQualityPreferenceScope) {
+        if (!scope.isValid()) return
+        playbackQualityPreferenceDao.delete(
+            providerId = scope.providerId,
+            scopeType = scope.type.storageValue,
+            scopeKey = scope.key
+        )
+    }
+
+    override suspend fun setPlayerWifiMaxVideoHeight(maxHeight: Int?) {
         context.dataStore.edit { preferences ->
             val normalized = maxHeight?.takeIf { it > 0 }
             if (normalized == null) {
@@ -1193,7 +1809,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerEthernetMaxVideoHeight(maxHeight: Int?) {
+    override suspend fun setPlayerEthernetMaxVideoHeight(maxHeight: Int?) {
         context.dataStore.edit { preferences ->
             val normalized = maxHeight?.takeIf { it > 0 }
             if (normalized == null) {
@@ -1204,13 +1820,13 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerTimeshiftEnabled(enabled: Boolean) {
+    override suspend fun setPlayerTimeshiftEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_TIMESHIFT_ENABLED] = enabled
         }
     }
 
-    suspend fun setPlayerTimeshiftDepthMinutes(minutes: Int) {
+    override suspend fun setPlayerTimeshiftDepthMinutes(minutes: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_TIMESHIFT_DEPTH_MINUTES] = when (minutes) {
                 15, 30, 60 -> minutes
@@ -1221,25 +1837,37 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setPlayerTimeshiftBackend(preference: TimeshiftBackendPreference) {
+    override suspend fun setPlayerTimeshiftBackend(preference: TimeshiftBackendPreference) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.PLAYER_TIMESHIFT_BACKEND] = preference.name
         }
     }
 
-    suspend fun setDefaultStopPlaybackTimerMinutes(minutes: Int) {
+    override suspend fun setM3uCatchUpQueryFormat(format: String) {
+        val normalized = format.trim().filterNot { it == '\r' || it == '\n' || it == '\t' }
+            .take(8_192)
+        context.dataStore.edit { preferences ->
+            if (normalized.isBlank()) {
+                preferences.remove(PreferencesKeys.M3U_CATCH_UP_QUERY_FORMAT)
+            } else {
+                preferences[PreferencesKeys.M3U_CATCH_UP_QUERY_FORMAT] = normalized
+            }
+        }
+    }
+
+    override suspend fun setDefaultStopPlaybackTimerMinutes(minutes: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.DEFAULT_STOP_PLAYBACK_TIMER_MINUTES] = sanitizePlaybackTimerMinutes(minutes)
         }
     }
 
-    suspend fun setDefaultIdleStandbyTimerMinutes(minutes: Int) {
+    override suspend fun setDefaultIdleStandbyTimerMinutes(minutes: Int) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.DEFAULT_IDLE_STANDBY_TIMER_MINUTES] = sanitizePlaybackTimerMinutes(minutes)
         }
     }
 
-    suspend fun setLastSpeedTestResult(
+    override suspend fun setLastSpeedTestResult(
         megabitsPerSecond: Double?,
         measuredAtMs: Long?,
         transport: String?,
@@ -1324,7 +1952,7 @@ class PreferencesRepository @Inject constructor(
         clearLegacyRecentSearchQueries()
     }
 
-    suspend fun setParentalPin(pin: String) {
+    override suspend fun setParentalPin(pin: String) {
         val salt = ByteArray(PIN_SALT_BYTES).also { secureRandom.nextBytes(it) }
         val hash = hashPin(pin, salt)
         val saltBase64 = java.util.Base64.getEncoder().encodeToString(salt)
@@ -1421,7 +2049,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    fun getLastLiveCategoryId(providerId: Long): Flow<Long?> {
+    override fun getLastLiveCategoryId(providerId: Long): Flow<Long?> {
         val key = longPreferencesKey("last_live_category_id_$providerId")
         return context.dataStore.data.map { preferences ->
             preferences[key]
@@ -1453,23 +2081,23 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val appLanguage: Flow<String> = context.dataStore.data.map { preferences ->
+    override val appLanguage: Flow<String> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.APP_LANGUAGE] ?: "system"
     }
 
-    val remoteShortcutPreferences: Flow<RemoteShortcutPreferences> = context.dataStore.data.map { preferences ->
+    override val remoteShortcutPreferences: Flow<RemoteShortcutPreferences> = context.dataStore.data.map { preferences ->
         decodeRemoteShortcutPreferences { profile, button ->
             preferences[stringPreferencesKey(remoteShortcutKey(profile, button))]
         }
     }
 
-    suspend fun setAppLanguage(language: String) {
+    override suspend fun setAppLanguage(language: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.APP_LANGUAGE] = language
         }
     }
 
-    suspend fun setRemoteShortcutSelection(
+    override suspend fun setRemoteShortcutSelection(
         profile: RemoteShortcutProfile,
         button: RemoteColorButton,
         selection: RemoteShortcutSelection
@@ -1485,109 +2113,147 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val appLandingDestination: Flow<AppLandingDestination> = context.dataStore.data.map { preferences ->
+    override val appLandingDestination: Flow<AppLandingDestination> = context.dataStore.data.map { preferences ->
         AppLandingDestination.fromStorage(preferences[PreferencesKeys.APP_LANDING_DESTINATION])
     }
 
-    val appTopLevelDestinations: Flow<List<AppTopLevelDestination>> = context.dataStore.data.map { preferences ->
+    val dontAskProviderSetupAgain: Flow<Boolean> = context.dataStore.data
+        .map { preferences -> preferences[PreferencesKeys.DONT_ASK_PROVIDER_SETUP_AGAIN] ?: false }
+        .distinctUntilChanged()
+
+    override val appTopLevelDestinations: Flow<List<AppTopLevelDestination>> = context.dataStore.data.map { preferences ->
         decodeAppTopLevelDestinations(preferences[PreferencesKeys.APP_TOP_LEVEL_DESTINATIONS])
     }
 
-    val appHomeDashboardShelves: Flow<List<AppHomeDashboardShelf>> = context.dataStore.data.map { preferences ->
+    override val appHomeDashboardShelves: Flow<List<AppHomeDashboardShelf>> = context.dataStore.data.map { preferences ->
         decodeAppHomeDashboardShelves(preferences[PreferencesKeys.APP_HOME_DASHBOARD_SHELVES])
     }
 
-    suspend fun setAppLandingDestination(destination: AppLandingDestination) {
+    override suspend fun setAppLandingDestination(destination: AppLandingDestination) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.APP_LANDING_DESTINATION] = destination.storageValue
         }
     }
 
-    suspend fun setAppTopLevelDestinations(destinations: List<AppTopLevelDestination>) {
+    suspend fun setDontAskProviderSetupAgain(dontAskAgain: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.DONT_ASK_PROVIDER_SETUP_AGAIN] = dontAskAgain
+        }
+    }
+
+    override suspend fun setAppTopLevelDestinations(destinations: List<AppTopLevelDestination>) {
         val normalized = AppTopLevelDestination.normalizeForStorage(destinations)
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.APP_TOP_LEVEL_DESTINATIONS] = encodeAppTopLevelDestinations(normalized)
         }
     }
 
-    suspend fun setAppHomeDashboardShelves(shelves: List<AppHomeDashboardShelf>) {
+    override suspend fun setAppHomeDashboardShelves(shelves: List<AppHomeDashboardShelf>) {
         val normalized = AppHomeDashboardShelf.normalizeForStorage(shelves)
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.APP_HOME_DASHBOARD_SHELVES] = encodeAppHomeDashboardShelves(normalized)
         }
     }
 
-    val appTimeFormat: Flow<AppTimeFormat> = context.dataStore.data.map { preferences ->
+    override val appTimeFormat: Flow<AppTimeFormat> = context.dataStore.data.map { preferences ->
         AppTimeFormat.fromStorage(preferences[PreferencesKeys.APP_TIME_FORMAT])
     }
 
-    suspend fun setAppTimeFormat(format: AppTimeFormat) {
+    override suspend fun setAppTimeFormat(format: AppTimeFormat) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.APP_TIME_FORMAT] = format.storageValue
         }
     }
 
-    val liveTvChannelMode: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val appTextSize: Flow<AppTextSize> = context.dataStore.data.map {
+        AppTextSize.fromStorage(it[PreferencesKeys.APP_TEXT_SIZE])
+    }
+
+    override suspend fun setAppTextSize(value: AppTextSize) {
+        context.dataStore.edit { it[PreferencesKeys.APP_TEXT_SIZE] = value.toStorage() }
+    }
+
+    override val appTheme: Flow<AppTheme> = context.dataStore.data.map { preferences ->
+        parseAppThemePreference(preferences[PreferencesKeys.APP_THEME]?.trim())
+    }
+
+    override suspend fun setAppTheme(theme: AppTheme) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.APP_THEME] = theme.storageValue
+        }
+    }
+
+    override val liveTvChannelMode: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LIVE_TV_CHANNEL_MODE]
     }
 
-    suspend fun setLiveTvChannelMode(mode: String) {
+    override suspend fun setLiveTvChannelMode(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LIVE_TV_CHANNEL_MODE] = mode
         }
     }
 
-    val showLiveSourceSwitcher: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val liveTvAutoHideCategories: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.LIVE_TV_AUTO_HIDE_CATEGORIES] ?: false
+    }
+
+    override suspend fun setLiveTvAutoHideCategories(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.LIVE_TV_AUTO_HIDE_CATEGORIES] = enabled
+        }
+    }
+
+    override val showLiveSourceSwitcher: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.SHOW_LIVE_SOURCE_SWITCHER] ?: false
     }
 
-    suspend fun setShowLiveSourceSwitcher(enabled: Boolean) {
+    override suspend fun setShowLiveSourceSwitcher(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SHOW_LIVE_SOURCE_SWITCHER] = enabled
         }
     }
 
-    val showFavoritesCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val showFavoritesCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.SHOW_FAVORITES_CATEGORY] ?: true
     }
 
-    suspend fun setShowFavoritesCategory(enabled: Boolean) {
+    override suspend fun setShowFavoritesCategory(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SHOW_FAVORITES_CATEGORY] = enabled
         }
     }
 
-    val showAllChannelsCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val showAllChannelsCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.SHOW_ALL_CHANNELS_CATEGORY] ?: true
     }
 
-    suspend fun setShowAllChannelsCategory(enabled: Boolean) {
+    override suspend fun setShowAllChannelsCategory(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SHOW_ALL_CHANNELS_CATEGORY] = enabled
         }
     }
 
-    val showRecentChannelsCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val showRecentChannelsCategory: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.SHOW_RECENT_CHANNELS_CATEGORY] ?: true
     }
 
-    suspend fun setShowRecentChannelsCategory(enabled: Boolean) {
+    override suspend fun setShowRecentChannelsCategory(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.SHOW_RECENT_CHANNELS_CATEGORY] = enabled
         }
     }
 
-    val liveTvQuickFilterVisibility: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val liveTvQuickFilterVisibility: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LIVE_TV_QUICK_FILTER_VISIBILITY]
     }
 
-    suspend fun setLiveTvQuickFilterVisibility(mode: String) {
+    override suspend fun setLiveTvQuickFilterVisibility(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LIVE_TV_QUICK_FILTER_VISIBILITY] = mode
         }
     }
 
-    val liveTvCategoryFilters: Flow<List<String>> = context.dataStore.data.map { preferences ->
+    override val liveTvCategoryFilters: Flow<List<String>> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.LIVE_TV_CATEGORY_FILTERS]
             ?.split('\n')
             .orEmpty()
@@ -1605,7 +2271,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun addLiveTvCategoryFilter(filter: String): Boolean {
+    override suspend fun addLiveTvCategoryFilter(filter: String): Boolean {
         val normalized = filter.trim()
         if (normalized.isBlank()) return false
         val current = liveTvCategoryFilters.first()
@@ -1616,7 +2282,7 @@ class PreferencesRepository @Inject constructor(
         return true
     }
 
-    suspend fun removeLiveTvCategoryFilter(filter: String): Boolean {
+    override suspend fun removeLiveTvCategoryFilter(filter: String): Boolean {
         val current = liveTvCategoryFilters.first()
         val updated = current.filterNot { it.equals(filter, ignoreCase = true) }
         if (updated.size == current.size) {
@@ -1626,51 +2292,51 @@ class PreferencesRepository @Inject constructor(
         return true
     }
 
-    val hideDecorativeLiveRows: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val hideDecorativeLiveRows: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.HIDE_DECORATIVE_LIVE_ROWS] ?: true
     }
 
-    suspend fun setHideDecorativeLiveRows(hide: Boolean) {
+    override suspend fun setHideDecorativeLiveRows(hide: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.HIDE_DECORATIVE_LIVE_ROWS] = hide
         }
     }
 
-    val liveChannelNumberingMode: Flow<ChannelNumberingMode> = context.dataStore.data.map { preferences ->
+    override val liveChannelNumberingMode: Flow<ChannelNumberingMode> = context.dataStore.data.map { preferences ->
         ChannelNumberingMode.fromStorage(preferences[PreferencesKeys.LIVE_CHANNEL_NUMBERING_MODE])
     }
 
-    suspend fun setLiveChannelNumberingMode(mode: ChannelNumberingMode) {
+    override suspend fun setLiveChannelNumberingMode(mode: ChannelNumberingMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LIVE_CHANNEL_NUMBERING_MODE] = mode.storageValue
         }
     }
 
-    val liveChannelGroupingMode: Flow<LiveChannelGroupingMode> = context.dataStore.data.map { preferences ->
+    override val liveChannelGroupingMode: Flow<LiveChannelGroupingMode> = context.dataStore.data.map { preferences ->
         LiveChannelGroupingMode.fromStorage(preferences[PreferencesKeys.LIVE_CHANNEL_GROUPING_MODE])
     }
 
-    suspend fun setLiveChannelGroupingMode(mode: LiveChannelGroupingMode) {
+    override suspend fun setLiveChannelGroupingMode(mode: LiveChannelGroupingMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LIVE_CHANNEL_GROUPING_MODE] = mode.storageValue
         }
     }
 
-    val groupedChannelLabelMode: Flow<GroupedChannelLabelMode> = context.dataStore.data.map { preferences ->
+    override val groupedChannelLabelMode: Flow<GroupedChannelLabelMode> = context.dataStore.data.map { preferences ->
         GroupedChannelLabelMode.fromStorage(preferences[PreferencesKeys.GROUPED_CHANNEL_LABEL_MODE])
     }
 
-    suspend fun setGroupedChannelLabelMode(mode: GroupedChannelLabelMode) {
+    override suspend fun setGroupedChannelLabelMode(mode: GroupedChannelLabelMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.GROUPED_CHANNEL_LABEL_MODE] = mode.storageValue
         }
     }
 
-    val liveVariantPreferenceMode: Flow<LiveVariantPreferenceMode> = context.dataStore.data.map { preferences ->
+    override val liveVariantPreferenceMode: Flow<LiveVariantPreferenceMode> = context.dataStore.data.map { preferences ->
         LiveVariantPreferenceMode.fromStorage(preferences[PreferencesKeys.LIVE_VARIANT_PREFERENCE_MODE])
     }
 
-    suspend fun setLiveVariantPreferenceMode(mode: LiveVariantPreferenceMode) {
+    override suspend fun setLiveVariantPreferenceMode(mode: LiveVariantPreferenceMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.LIVE_VARIANT_PREFERENCE_MODE] = mode.storageValue
         }
@@ -1680,7 +2346,7 @@ class PreferencesRepository @Inject constructor(
         decodeLiveVariantSelections(preferences[PreferencesKeys.LIVE_VARIANT_SELECTIONS])
     }
 
-    suspend fun setPreferredLiveVariant(providerId: Long, logicalGroupId: String, rawChannelId: Long) {
+    override suspend fun setPreferredLiveVariant(providerId: Long, logicalGroupId: String, rawChannelId: Long) {
         if (providerId <= 0L || logicalGroupId.isBlank() || rawChannelId <= 0L) return
         context.dataStore.edit { preferences ->
             val updated = decodeLiveVariantSelections(preferences[PreferencesKeys.LIVE_VARIANT_SELECTIONS]).toMutableMap()
@@ -1712,11 +2378,11 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val liveVariantObservations: Flow<Map<Long, LiveChannelObservedQuality>> = context.dataStore.data.map { preferences ->
+    override val liveVariantObservations: Flow<Map<Long, LiveChannelObservedQuality>> = context.dataStore.data.map { preferences ->
         decodeLiveVariantObservations(preferences[PreferencesKeys.LIVE_VARIANT_OBSERVATIONS])
     }
 
-    suspend fun recordLiveVariantObservation(rawChannelId: Long, observedQuality: LiveChannelObservedQuality) {
+    override suspend fun recordLiveVariantObservation(rawChannelId: Long, observedQuality: LiveChannelObservedQuality) {
         if (rawChannelId <= 0L) return
         context.dataStore.edit { preferences ->
             val updated = decodeLiveVariantObservations(preferences[PreferencesKeys.LIVE_VARIANT_OBSERVATIONS]).toMutableMap()
@@ -1725,21 +2391,21 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val vodDuplicateHandlingMode: Flow<VodDuplicateHandlingMode> = context.dataStore.data.map { preferences ->
+    override val vodDuplicateHandlingMode: Flow<VodDuplicateHandlingMode> = context.dataStore.data.map { preferences ->
         VodDuplicateHandlingMode.fromStorage(preferences[PreferencesKeys.VOD_DUPLICATE_HANDLING_MODE])
     }
 
-    suspend fun setVodDuplicateHandlingMode(mode: VodDuplicateHandlingMode) {
+    override suspend fun setVodDuplicateHandlingMode(mode: VodDuplicateHandlingMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.VOD_DUPLICATE_HANDLING_MODE] = mode.storageValue
         }
     }
 
-    val vodVariantPreferenceMode: Flow<VodVariantPreferenceMode> = context.dataStore.data.map { preferences ->
+    override val vodVariantPreferenceMode: Flow<VodVariantPreferenceMode> = context.dataStore.data.map { preferences ->
         VodVariantPreferenceMode.fromStorage(preferences[PreferencesKeys.VOD_VARIANT_PREFERENCE_MODE])
     }
 
-    suspend fun setVodVariantPreferenceMode(mode: VodVariantPreferenceMode) {
+    override suspend fun setVodVariantPreferenceMode(mode: VodVariantPreferenceMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.VOD_VARIANT_PREFERENCE_MODE] = mode.storageValue
         }
@@ -1781,11 +2447,11 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val vodVariantObservations: Flow<Map<Long, VodVariantObservation>> = context.dataStore.data.map { preferences ->
+    override val vodVariantObservations: Flow<Map<Long, VodVariantObservation>> = context.dataStore.data.map { preferences ->
         decodeVodVariantObservations(preferences[PreferencesKeys.VOD_VARIANT_OBSERVATIONS])
     }
 
-    suspend fun recordVodVariantObservation(rawItemId: Long, observation: VodVariantObservation) {
+    override suspend fun recordVodVariantObservation(rawItemId: Long, observation: VodVariantObservation) {
         if (rawItemId <= 0L) return
         context.dataStore.edit { preferences ->
             val updated = decodeVodVariantObservations(preferences[PreferencesKeys.VOD_VARIANT_OBSERVATIONS]).toMutableMap()
@@ -1794,34 +2460,128 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val vodViewMode: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val movieFeaturedMode: Flow<String?> = context.dataStore.data.map {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("movie_featured_mode")]
+    }
+    override val seriesFeaturedMode: Flow<String?> = context.dataStore.data.map {
+        it[androidx.datastore.preferences.core.stringPreferencesKey("series_featured_mode")]
+    }
+    override suspend fun setVodFeaturedMode(series: Boolean, mode: String) {
+        context.dataStore.edit {
+            it[androidx.datastore.preferences.core.stringPreferencesKey(
+                if (series) "series_featured_mode" else "movie_featured_mode"
+            )] = mode
+        }
+    }
+
+    override val vodViewMode: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.VOD_VIEW_MODE]
     }
 
-    suspend fun setVodViewMode(mode: String) {
+    override suspend fun setVodViewMode(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.VOD_VIEW_MODE] = mode
         }
     }
 
-    val vodInfiniteScroll: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val vodTypeBadgeAsIcon: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.VOD_TYPE_BADGE_AS_ICON] ?: false
+    }
+
+    override suspend fun setVodTypeBadgeAsIcon(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.VOD_TYPE_BADGE_AS_ICON] = enabled
+        }
+    }
+
+    override val vodInfiniteScroll: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.VOD_INFINITE_SCROLL] ?: true
     }
 
-    suspend fun setVodInfiniteScroll(enabled: Boolean) {
+    override suspend fun setVodInfiniteScroll(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.VOD_INFINITE_SCROLL] = enabled
         }
     }
 
-    val vodCategoryLoadMode: Flow<com.streamvault.domain.model.VodCategoryLoadMode> =
+    override val vodPortalSearch: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.VOD_PORTAL_SEARCH] ?: true
+    }
+
+    override suspend fun setVodPortalSearch(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.VOD_PORTAL_SEARCH] = enabled
+        }
+    }
+
+    override val showTraktTrendingMovies: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SHOW_TRAKT_TRENDING_MOVIES] ?: true
+    }
+
+    override suspend fun setShowTraktTrendingMovies(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SHOW_TRAKT_TRENDING_MOVIES] = enabled
+        }
+    }
+
+    override val showTraktPopularMovies: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SHOW_TRAKT_POPULAR_MOVIES] ?: true
+    }
+
+    override suspend fun setShowTraktPopularMovies(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SHOW_TRAKT_POPULAR_MOVIES] = enabled
+        }
+    }
+
+    override val showTraktTrendingSeries: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SHOW_TRAKT_TRENDING_SERIES] ?: true
+    }
+
+    override suspend fun setShowTraktTrendingSeries(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SHOW_TRAKT_TRENDING_SERIES] = enabled
+        }
+    }
+
+    override val showTraktPopularSeries: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.SHOW_TRAKT_POPULAR_SERIES] ?: true
+    }
+
+    override suspend fun setShowTraktPopularSeries(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.SHOW_TRAKT_POPULAR_SERIES] = enabled
+        }
+    }
+
+    override val scrobblingEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.TRAKT_SCROBBLING_ENABLED] ?: true
+    }
+
+    override suspend fun setScrobblingEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.TRAKT_SCROBBLING_ENABLED] = enabled
+        }
+    }
+
+    override val historySyncEnabled: Flow<Boolean> = context.dataStore.data.map { preferences ->
+        preferences[PreferencesKeys.TRAKT_HISTORY_SYNC_ENABLED] ?: true
+    }
+
+    override suspend fun setHistorySyncEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[PreferencesKeys.TRAKT_HISTORY_SYNC_ENABLED] = enabled
+        }
+    }
+
+    override val vodCategoryLoadMode: Flow<com.streamvault.domain.model.VodCategoryLoadMode> =
         context.dataStore.data.map { preferences ->
             com.streamvault.domain.model.VodCategoryLoadMode.fromStorage(
                 preferences[PreferencesKeys.VOD_CATEGORY_LOAD_MODE]
             )
         }
 
-    suspend fun setVodCategoryLoadMode(mode: com.streamvault.domain.model.VodCategoryLoadMode) {
+    override suspend fun setVodCategoryLoadMode(mode: com.streamvault.domain.model.VodCategoryLoadMode) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.VOD_CATEGORY_LOAD_MODE] = mode.storageValue
         }
@@ -1847,11 +2607,11 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val guideDefaultCategoryId: Flow<Long?> = context.dataStore.data.map { preferences ->
+    override val guideDefaultCategoryId: Flow<Long?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.GUIDE_DEFAULT_CATEGORY_ID]
     }
 
-    suspend fun setGuideDefaultCategoryId(categoryId: Long) {
+    override suspend fun setGuideDefaultCategoryId(categoryId: Long) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.GUIDE_DEFAULT_CATEGORY_ID] = categoryId
         }
@@ -1915,7 +2675,7 @@ class PreferencesRepository @Inject constructor(
             .filter { it.value != 0 }
             .joinToString(",") { "${it.key}:${it.value}" }
 
-    val epgTimeShiftsByProvider: Flow<Map<Long, Int>> = context.dataStore.data.map { prefs ->
+    override val epgTimeShiftsByProvider: Flow<Map<Long, Int>> = context.dataStore.data.map { prefs ->
         decodeEpgTimeShifts(prefs[PreferencesKeys.EPG_TIME_SHIFT_BY_PROVIDER])
     }
 
@@ -1925,7 +2685,7 @@ class PreferencesRepository @Inject constructor(
     suspend fun getEpgTimeShiftMinutes(providerId: Long): Int =
         epgTimeShiftsByProvider.first()[providerId] ?: 0
 
-    suspend fun setEpgTimeShiftMinutes(providerId: Long, minutes: Int) {
+    override suspend fun setEpgTimeShiftMinutes(providerId: Long, minutes: Int) {
         context.dataStore.edit { prefs ->
             val current = decodeEpgTimeShifts(prefs[PreferencesKeys.EPG_TIME_SHIFT_BY_PROVIDER]).toMutableMap()
             if (minutes == 0) current.remove(providerId) else current[providerId] = minutes
@@ -1956,7 +2716,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    fun getHiddenCategoryIds(providerId: Long, type: ContentType): Flow<Set<Long>> {
+    override fun getHiddenCategoryIds(providerId: Long, type: ContentType): Flow<Set<Long>> {
         val key = stringPreferencesKey(hiddenCategoriesKey(providerId, type))
         return context.dataStore.data.map { preferences ->
             preferences[key]
@@ -1967,7 +2727,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setCategoryHidden(
+    override suspend fun setCategoryHidden(
         providerId: Long,
         type: ContentType,
         categoryId: Long,
@@ -1993,7 +2753,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setHiddenCategoryIds(
+    override suspend fun setHiddenCategoryIds(
         providerId: Long,
         type: ContentType,
         categoryIds: Set<Long>
@@ -2058,6 +2818,67 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
+    suspend fun getSportsEventChannelPicks(
+        eventIds: Set<String>,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): Map<String, SportsEventChannelPick> {
+        if (eventIds.isEmpty()) return emptyMap()
+        val eventIdByKeyName = eventIds.associateBy(::sportsEventChannelPickKeyName)
+        val values = context.dataStore.data.first()
+        val picks = linkedMapOf<String, SportsEventChannelPick>()
+        val keysToRemove = mutableSetOf<String>()
+        values.asMap().forEach { (key, value) ->
+            if (!key.name.startsWith(SPORTS_EVENT_CHANNEL_PICK_PREFIX)) return@forEach
+            val encoded = value as? String
+            val pick = encoded?.split('|')?.takeIf { it.size == 3 }?.let { parts ->
+                val providerId = parts[0].toLongOrNull()
+                val channelId = parts[1].toLongOrNull()
+                val expiresAtMillis = parts[2].toLongOrNull()
+                if (providerId != null && channelId != null && expiresAtMillis != null) {
+                    SportsEventChannelPick(providerId, channelId, expiresAtMillis)
+                } else {
+                    null
+                }
+            }
+            if (pick == null || pick.expiresAtMillis <= nowMillis) {
+                keysToRemove += key.name
+                return@forEach
+            }
+            eventIdByKeyName[key.name]?.let { eventId -> picks[eventId] = pick }
+        }
+        if (keysToRemove.isNotEmpty()) {
+            context.dataStore.edit { preferences ->
+                keysToRemove.forEach { keyName ->
+                    preferences.remove(stringPreferencesKey(keyName))
+                }
+            }
+        }
+        return picks
+    }
+
+    suspend fun saveSportsEventChannelPick(
+        eventId: String,
+        providerId: Long,
+        channelId: Long,
+        expiresAtMillis: Long,
+    ) {
+        require(eventId.isNotBlank())
+        require(providerId > 0L)
+        require(channelId > 0L)
+        require(expiresAtMillis > 0L)
+        context.dataStore.edit { preferences ->
+            preferences[stringPreferencesKey(sportsEventChannelPickKeyName(eventId))] =
+                "$providerId|$channelId|$expiresAtMillis"
+        }
+    }
+
+    suspend fun forgetSportsEventChannelPick(eventId: String) {
+        if (eventId.isBlank()) return
+        context.dataStore.edit { preferences ->
+            preferences.remove(stringPreferencesKey(sportsEventChannelPickKeyName(eventId)))
+        }
+    }
+
     fun getPinnedCategoryIds(providerId: Long, type: ContentType): Flow<Set<Long>> {
         val key = stringPreferencesKey(pinnedCategoriesKey(providerId, type))
         return context.dataStore.data.map { preferences ->
@@ -2082,6 +2903,7 @@ class PreferencesRepository @Inject constructor(
                 ?.mapNotNull { token -> token.toLongOrNull() }
                 ?.toMutableSet()
                 ?: mutableSetOf()
+            if (type == ContentType.LIVE && (categoryId in current) != pinned) LiveCategoryOrderStore.bumpRevision(preferences, providerId)
             if (pinned) {
                 current += categoryId
             } else {
@@ -2148,6 +2970,7 @@ class PreferencesRepository @Inject constructor(
     ) {
         val key = stringPreferencesKey(pinnedCategoriesKey(providerId, type))
         context.dataStore.edit { preferences ->
+            if (type == ContentType.LIVE) LiveCategoryOrderStore.bumpRevision(preferences, providerId)
             if (categoryIds.isEmpty()) {
                 preferences.remove(key)
             } else {
@@ -2156,7 +2979,44 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    fun getCategorySortMode(providerId: Long, type: ContentType): Flow<CategorySortMode> {
+    private val liveCategoryOrderStore by lazy { LiveCategoryOrderStore(preferencesDataStore) }
+
+    internal suspend fun prepareDuplicateCombinedIdentityMigration(oldIdentity: String, profileId: Long): String =
+        liveCategoryOrderStore.prepareDuplicateCombinedIdentityMigration(oldIdentity, profileId)
+
+    internal suspend fun prepareCombinedIdentityMigration(oldIdentity: String): String =
+        liveCategoryOrderStore.prepareCombinedIdentityMigration(oldIdentity)
+
+    override val defaultLiveChannelOrder: Flow<com.streamvault.domain.model.LiveChannelOrderMode> =
+        preferencesDataStore.data.map { values ->
+            val mode = runCatching { com.streamvault.domain.model.LiveChannelOrderMode.valueOf(
+                values[stringPreferencesKey("default_live_channel_order")] ?: "PROVIDER") }.getOrNull()
+            mode?.takeIf { it in com.streamvault.domain.policy.liveChannelPresetModes }
+                ?: com.streamvault.domain.model.LiveChannelOrderMode.PROVIDER
+        }.distinctUntilChanged()
+
+    override suspend fun setDefaultLiveChannelOrder(mode: com.streamvault.domain.model.LiveChannelOrderMode) {
+        require(mode in com.streamvault.domain.policy.liveChannelPresetModes)
+        preferencesDataStore.edit { it[stringPreferencesKey("default_live_channel_order")] = mode.name }
+    }
+
+    override fun getLiveCategoryOrder(providerId: Long) = liveCategoryOrderStore.observe(providerId)
+
+    override suspend fun saveLiveCategoryOrder(providerId: Long, expectedRevision: Long, order: com.streamvault.domain.model.LiveCategoryOrder) =
+        liveCategoryOrderStore.save(providerId, expectedRevision, order)
+
+    override suspend fun saveLiveCategoryOrderWithPins(providerId: Long, expectedRevision: Long, order: com.streamvault.domain.model.LiveCategoryOrder) =
+        liveCategoryOrderStore.save(providerId, expectedRevision, order, includePins = true)
+
+    override fun getCombinedLiveCategoryOrder(profileIdentity: String) = liveCategoryOrderStore.observeCombined(profileIdentity)
+
+    override suspend fun saveCombinedLiveCategoryOrder(
+        profileIdentity: String,
+        expectedRevision: Long,
+        order: com.streamvault.domain.model.LiveCategoryOrder
+    ) = liveCategoryOrderStore.saveCombined(profileIdentity, expectedRevision, order)
+
+    override fun getCategorySortMode(providerId: Long, type: ContentType): Flow<CategorySortMode> {
         val key = stringPreferencesKey(categorySortModeKey(providerId, type))
         return context.dataStore.data.map { preferences ->
             preferences[key]
@@ -2165,14 +3025,15 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setCategorySortMode(providerId: Long, type: ContentType, mode: CategorySortMode) {
+    override suspend fun setCategorySortMode(providerId: Long, type: ContentType, mode: CategorySortMode) {
         val key = stringPreferencesKey(categorySortModeKey(providerId, type))
         context.dataStore.edit { preferences ->
+            if (type == ContentType.LIVE && preferences[key] != mode.name) LiveCategoryOrderStore.bumpRevision(preferences, providerId)
             preferences[key] = mode.name
         }
     }
 
-    fun getMultiViewPreset(presetIndex: Int): Flow<List<Long>> {
+    override fun getMultiViewPreset(presetIndex: Int): Flow<List<Long>> {
         val key = when (presetIndex) {
             0 -> PreferencesKeys.MULTIVIEW_PRESET_1
             1 -> PreferencesKeys.MULTIVIEW_PRESET_2
@@ -2186,7 +3047,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setMultiViewPreset(presetIndex: Int, channelIds: List<Long>) {
+    override suspend fun setMultiViewPreset(presetIndex: Int, channelIds: List<Long>) {
         val key = when (presetIndex) {
             0 -> PreferencesKeys.MULTIVIEW_PRESET_1
             1 -> PreferencesKeys.MULTIVIEW_PRESET_2
@@ -2201,38 +3062,38 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    val multiViewPerformanceMode: Flow<String?> = context.dataStore.data.map { preferences ->
+    override val multiViewPerformanceMode: Flow<String?> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.MULTIVIEW_PERFORMANCE_MODE]
     }
 
-    suspend fun setMultiViewPerformanceMode(mode: String) {
+    override suspend fun setMultiViewPerformanceMode(mode: String) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.MULTIVIEW_PERFORMANCE_MODE] = mode
         }
     }
 
-    val multiViewCenterTwoSlotLayout: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val multiViewCenterTwoSlotLayout: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.MULTIVIEW_CENTER_TWO_SLOT_LAYOUT] ?: false
     }
 
-    suspend fun setMultiViewCenterTwoSlotLayout(enabled: Boolean) {
+    override suspend fun setMultiViewCenterTwoSlotLayout(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.MULTIVIEW_CENTER_TWO_SLOT_LAYOUT] = enabled
         }
     }
 
-    val multiViewRespectProviderConnectionLimit: Flow<Boolean> = context.dataStore.data.map { preferences ->
+    override val multiViewRespectProviderConnectionLimit: Flow<Boolean> = context.dataStore.data.map { preferences ->
         preferences[PreferencesKeys.MULTIVIEW_RESPECT_PROVIDER_CONNECTION_LIMIT] ?: true
     }
 
-    suspend fun setMultiViewRespectProviderConnectionLimit(enabled: Boolean) {
+    override suspend fun setMultiViewRespectProviderConnectionLimit(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[PreferencesKeys.MULTIVIEW_RESPECT_PROVIDER_CONNECTION_LIMIT] = enabled
         }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun getAspectRatioForChannel(channelId: Long): Flow<String?> {
+    override fun getAspectRatioForChannel(channelId: Long): Flow<String?> {
         return channelPreferenceDao.observeAspectRatio(channelId).flatMapLatest { persistedRatio ->
             if (persistedRatio != null) {
                 flowOf(persistedRatio)
@@ -2245,7 +3106,7 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    suspend fun setAspectRatioForChannel(channelId: Long, ratio: String) {
+    override suspend fun setAspectRatioForChannel(channelId: Long, ratio: String) {
         channelPreferenceDao.setAspectRatio(channelId, ratio)
         val key = stringPreferencesKey("aspect_ratio_$channelId")
         context.dataStore.edit { preferences ->
@@ -2253,22 +3114,22 @@ class PreferencesRepository @Inject constructor(
         }
     }
 
-    fun observeAudioVideoOffsetForChannel(channelId: Long): Flow<Int?> =
+    override fun observeAudioVideoOffsetForChannel(channelId: Long): Flow<Int?> =
         channelPreferenceDao.observeAudioVideoOffset(channelId)
             .map { offset -> offset?.coerceIn(AUDIO_VIDEO_OFFSET_MIN_MS, AUDIO_VIDEO_OFFSET_MAX_MS) }
 
-    suspend fun setAudioVideoOffsetForChannel(channelId: Long, offsetMs: Int) {
+    override suspend fun setAudioVideoOffsetForChannel(channelId: Long, offsetMs: Int) {
         channelPreferenceDao.setAudioVideoOffset(
             channelId = channelId,
             offsetMs = offsetMs.coerceIn(AUDIO_VIDEO_OFFSET_MIN_MS, AUDIO_VIDEO_OFFSET_MAX_MS)
         )
     }
 
-    suspend fun clearAudioVideoOffsetForChannel(channelId: Long) {
+    override suspend fun clearAudioVideoOffsetForChannel(channelId: Long) {
         channelPreferenceDao.setAudioVideoOffset(channelId = channelId, offsetMs = null)
     }
 
-    suspend fun clearAllRecentData() {
+    override suspend fun clearAllRecentData() {
         channelPreferenceDao.deleteAll()
         searchHistoryDao.deleteAll()
         context.dataStore.edit { preferences ->
@@ -2538,27 +3399,55 @@ class PreferencesRepository @Inject constructor(
         "xtream_text_import_applied_generation_$providerId"
 }
 
+private data class StoredPlaybackQualityPreference(
+    val heightOverride: String,
+    val maxVideoHeight: Int?,
+    val bitrateOverride: String,
+    val maxVideoBitrateBps: Long?
+)
+
+private fun ScopedPlaybackQualityPreference.normalizedForStorage(): StoredPlaybackQualityPreference? {
+    fun height(value: QualityLimitOverride<Int>): Pair<String, Int?> = when (value) {
+        QualityLimitOverride.Inherit -> "INHERIT" to null
+        QualityLimitOverride.NoAdditionalLimit -> "NO_ADDITIONAL_LIMIT" to null
+        is QualityLimitOverride.Maximum -> value.value.takeIf { it > 0 }
+            ?.let { "MAXIMUM" to it }
+            ?: ("INHERIT" to null)
+    }
+
+    fun bitrate(value: QualityLimitOverride<Long>): Pair<String, Long?> = when (value) {
+        QualityLimitOverride.Inherit -> "INHERIT" to null
+        QualityLimitOverride.NoAdditionalLimit -> "NO_ADDITIONAL_LIMIT" to null
+        is QualityLimitOverride.Maximum -> value.value.takeIf { it > 0L }
+            ?.let { "MAXIMUM" to it }
+            ?: ("INHERIT" to null)
+    }
+
+    val (heightMode, heightValue) = height(maxVideoHeight)
+    val (bitrateMode, bitrateValue) = bitrate(maxVideoBitrateBps)
+    if (heightMode == "INHERIT" && bitrateMode == "INHERIT") return null
+    return StoredPlaybackQualityPreference(heightMode, heightValue, bitrateMode, bitrateValue)
+}
+
+internal fun PlaybackQualityPreferenceEntity.toDomainPreference(): ScopedPlaybackQualityPreference {
+    val height = when (heightOverride) {
+        "NO_ADDITIONAL_LIMIT" -> QualityLimitOverride.NoAdditionalLimit
+        "MAXIMUM" -> maxVideoHeight?.takeIf { it > 0 }
+            ?.let { QualityLimitOverride.Maximum(it) }
+            ?: QualityLimitOverride.Inherit
+        else -> QualityLimitOverride.Inherit
+    }
+    val bitrate = when (bitrateOverride) {
+        "NO_ADDITIONAL_LIMIT" -> QualityLimitOverride.NoAdditionalLimit
+        "MAXIMUM" -> maxVideoBitrateBps?.takeIf { it > 0L }
+            ?.let { QualityLimitOverride.Maximum(it) }
+            ?: QualityLimitOverride.Inherit
+        else -> QualityLimitOverride.Inherit
+    }
+    return ScopedPlaybackQualityPreference(height, bitrate)
+}
+
 data class ParentalPinBackupData(
     val hash: String,
     val saltBase64: String
-)
-
-data class DatabaseMaintenanceSnapshot(
-    val ranAt: Long,
-    val deletedPrograms: Int,
-    val deletedExternalProgrammes: Int,
-    val deletedOrphanEpisodes: Int,
-    val deletedStaleFavorites: Int,
-    val vacuumRan: Boolean,
-    val mainDbBytes: Long,
-    val walBytes: Long,
-    val reclaimableBytes: Long,
-    val channelRows: Long,
-    val movieRows: Long,
-    val seriesRows: Long,
-    val episodeRows: Long,
-    val programRows: Long,
-    val epgProgrammeRows: Long,
-    val playbackHistoryRows: Long,
-    val favoriteRows: Long
 )

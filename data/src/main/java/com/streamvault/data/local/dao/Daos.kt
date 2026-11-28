@@ -90,6 +90,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -109,6 +110,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -128,6 +130,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -148,6 +151,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -168,6 +172,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -191,6 +196,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -210,6 +216,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -229,6 +236,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -253,6 +261,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -273,6 +282,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -293,6 +303,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -313,6 +324,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -336,6 +348,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -358,6 +371,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -383,6 +397,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -406,6 +421,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -441,6 +457,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -493,6 +510,9 @@ abstract class ChannelDao {
     @Query("SELECT COUNT(*) FROM channels WHERE provider_id = :providerId")
     abstract suspend fun countByProvider(providerId: Long): Int
 
+    @Query("SELECT COUNT(*) FROM channels WHERE provider_id = :providerId AND category_id IN (:categoryIds)")
+    abstract suspend fun countByProviderAndCategories(providerId: Long, categoryIds: List<Long>): Int
+
     @Query("DELETE FROM channels WHERE provider_id = :providerId")
     abstract suspend fun deleteByProvider(providerId: Long)
 
@@ -516,6 +536,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -534,6 +555,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -553,6 +575,7 @@ abstract class ChannelDao {
         """
         SELECT c.id, c.stream_id, c.name, c.logo_url, c.group_title, c.category_id, c.category_name, c.stream_url,
                c.epg_channel_id, c.number, c.catch_up_supported, c.catch_up_days, c.catchUpSource,
+               c.catch_up_type, c.catch_up_correction_seconds,
                c.provider_id,
                (SELECT guide_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS guide_source_policy,
                (SELECT channel_logo_source_policy FROM provider_configs WHERE provider_id = c.provider_id) AS channel_logo_source_policy,
@@ -734,6 +757,27 @@ interface ChannelPreferenceDao {
     }
 
     @Query("DELETE FROM channel_preferences")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface PlaybackQualityPreferenceDao {
+    @Query("SELECT * FROM playback_quality_preferences WHERE provider_id = :providerId AND scope_type = :scopeType AND scope_key = :scopeKey LIMIT 1")
+    fun observe(providerId: Long, scopeType: String, scopeKey: String): Flow<PlaybackQualityPreferenceEntity?>
+
+    @Query("SELECT * FROM playback_quality_preferences ORDER BY provider_id, scope_type, scope_key")
+    suspend fun getAllSync(): List<PlaybackQualityPreferenceEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(preference: PlaybackQualityPreferenceEntity)
+
+    @Query("DELETE FROM playback_quality_preferences WHERE provider_id = :providerId AND scope_type = :scopeType AND scope_key = :scopeKey")
+    suspend fun delete(providerId: Long, scopeType: String, scopeKey: String)
+
+    @Query("DELETE FROM playback_quality_preferences WHERE provider_id = :providerId")
+    suspend fun deleteByProvider(providerId: Long)
+
+    @Query("DELETE FROM playback_quality_preferences")
     suspend fun deleteAll()
 }
 
@@ -976,6 +1020,12 @@ interface TmdbIdentityDao {
 @Dao
 @RewriteQueriesToDropUnusedColumns
 interface MovieDao {
+    @Query("SELECT * FROM movies WHERE id IN (:ids) AND provider_id > 0")
+    suspend fun getByIdsSync(ids: List<Long>): List<MovieEntity>
+    @Query("SELECT * FROM movies WHERE tmdb_id IN (:ids) AND provider_id > 0")
+    suspend fun getByTmdbIdsSync(ids: List<Long>): List<MovieEntity>
+    @Query("SELECT * FROM movies WHERE provider_id = :providerId AND tmdb_id IN (:ids)")
+    suspend fun getByProviderTmdbIdsSync(providerId: Long, ids: List<Long>): List<MovieEntity>
     @Query("SELECT * FROM movies WHERE provider_id = :providerId ORDER BY added_at DESC, name ASC, id ASC")
     fun getByProvider(providerId: Long): Flow<List<MovieBrowseEntity>>
 
@@ -1409,6 +1459,22 @@ interface MovieDao {
     @Query("SELECT * FROM movies WHERE provider_id = :providerId AND added_at > 0 ORDER BY added_at DESC, name ASC, id ASC LIMIT :limit")
     fun getFreshPreview(providerId: Long, limit: Int): Flow<List<MovieBrowseEntity>>
 
+    @Query(
+        """
+        SELECT * FROM movies
+        WHERE provider_id = :providerId
+          AND added_at > 0
+          AND (category_id IS NULL OR category_id NOT IN (:hiddenCategoryIds))
+        ORDER BY added_at DESC, name ASC, id ASC
+        LIMIT :limit
+        """
+    )
+    fun getFreshPreviewExcludingHiddenCategories(
+        providerId: Long,
+        hiddenCategoryIds: List<Long>,
+        limit: Int
+    ): Flow<List<MovieBrowseEntity>>
+
         @Query(
             """
             SELECT * FROM movies
@@ -1437,14 +1503,13 @@ interface MovieDao {
     )
     fun getFreshCountByProvider(providerId: Long): Flow<Int>
 
-        @Query("SELECT * FROM movies WHERE provider_id = :providerId AND added_at > 0 ORDER BY added_at DESC, name ASC, id ASC LIMIT :limit")
+        @Query("SELECT * FROM movies WHERE provider_id = :providerId ORDER BY added_at DESC, name ASC, id ASC LIMIT :limit")
     suspend fun getFreshCursorPage(providerId: Long, limit: Int): List<MovieBrowseEntity>
 
     @Query(
         """
         SELECT * FROM movies
         WHERE provider_id = :providerId
-          AND added_at > 0
           AND (
               added_at < :lastAddedAt
               OR (
@@ -1497,7 +1562,7 @@ interface MovieDao {
     )
     fun getFreshCountByCategory(providerId: Long, categoryId: Long): Flow<Int>
 
-        @Query("SELECT * FROM movies WHERE provider_id = :providerId AND category_id = :categoryId AND added_at > 0 ORDER BY added_at DESC, name ASC, id ASC LIMIT :limit")
+        @Query("SELECT * FROM movies WHERE provider_id = :providerId AND category_id = :categoryId ORDER BY added_at DESC, name ASC, id ASC LIMIT :limit")
     suspend fun getFreshByCategoryCursorPage(providerId: Long, categoryId: Long, limit: Int): List<MovieBrowseEntity>
 
     @Query(
@@ -1505,7 +1570,6 @@ interface MovieDao {
         SELECT * FROM movies
         WHERE provider_id = :providerId
           AND category_id = :categoryId
-          AND added_at > 0
           AND (
               added_at < :lastAddedAt
               OR (
@@ -1882,6 +1946,12 @@ interface MovieDao {
 @Dao
 @RewriteQueriesToDropUnusedColumns
 interface SeriesDao {
+    @Query("SELECT * FROM series WHERE id IN (:ids) AND provider_id > 0")
+    suspend fun getByIdsSync(ids: List<Long>): List<SeriesEntity>
+    @Query("SELECT * FROM series WHERE tmdb_id IN (:ids) AND provider_id > 0")
+    suspend fun getByTmdbIdsSync(ids: List<Long>): List<SeriesEntity>
+    @Query("SELECT * FROM series WHERE provider_id = :providerId AND tmdb_id IN (:ids)")
+    suspend fun getByProviderTmdbIdsSync(providerId: Long, ids: List<Long>): List<SeriesEntity>
     @Query("SELECT * FROM series WHERE provider_id = :providerId ORDER BY last_modified DESC, name ASC, id ASC")
     fun getByProvider(providerId: Long): Flow<List<SeriesBrowseEntity>>
 
@@ -2451,6 +2521,22 @@ interface SeriesDao {
         """
         SELECT * FROM series
         WHERE provider_id = :providerId
+          AND last_modified > 0
+          AND (category_id IS NULL OR category_id NOT IN (:hiddenCategoryIds))
+        ORDER BY last_modified DESC, name ASC
+        LIMIT :limit
+        """
+    )
+    fun getFreshPreviewExcludingHiddenCategories(
+        providerId: Long,
+        hiddenCategoryIds: List<Long>,
+        limit: Int
+    ): Flow<List<SeriesBrowseEntity>>
+
+    @Query(
+        """
+        SELECT * FROM series
+        WHERE provider_id = :providerId
         ORDER BY
             CASE WHEN COALESCE(release_date, '') != '' THEN 1 ELSE 0 END DESC,
             release_date DESC,
@@ -2471,14 +2557,13 @@ interface SeriesDao {
     )
     fun getFreshCountByProvider(providerId: Long): Flow<Int>
 
-        @Query("SELECT * FROM series WHERE provider_id = :providerId AND last_modified > 0 ORDER BY last_modified DESC, name ASC, id ASC LIMIT :limit")
+        @Query("SELECT * FROM series WHERE provider_id = :providerId ORDER BY last_modified DESC, name ASC, id ASC LIMIT :limit")
     suspend fun getFreshCursorPage(providerId: Long, limit: Int): List<SeriesBrowseEntity>
 
     @Query(
         """
         SELECT * FROM series
         WHERE provider_id = :providerId
-                    AND last_modified > 0
           AND (
               last_modified < :lastModified
               OR (last_modified = :lastModified AND (name > :lastName OR (name = :lastName AND id > :lastId)))
@@ -2524,7 +2609,7 @@ interface SeriesDao {
     )
     fun getFreshCountByCategory(providerId: Long, categoryId: Long): Flow<Int>
 
-        @Query("SELECT * FROM series WHERE provider_id = :providerId AND category_id = :categoryId AND last_modified > 0 ORDER BY last_modified DESC, name ASC, id ASC LIMIT :limit")
+        @Query("SELECT * FROM series WHERE provider_id = :providerId AND category_id = :categoryId ORDER BY last_modified DESC, name ASC, id ASC LIMIT :limit")
     suspend fun getFreshByCategoryCursorPage(providerId: Long, categoryId: Long, limit: Int): List<SeriesBrowseEntity>
 
     @Query(
@@ -2532,7 +2617,6 @@ interface SeriesDao {
         SELECT * FROM series
         WHERE provider_id = :providerId
           AND category_id = :categoryId
-                    AND last_modified > 0
           AND (
               last_modified < :lastModified
               OR (last_modified = :lastModified AND (name > :lastName OR (name = :lastName AND id > :lastId)))
@@ -2881,8 +2965,12 @@ interface EpisodeDao {
     @Query("SELECT * FROM episodes WHERE id = :id")
     suspend fun getById(id: Long): EpisodeEntity?
 
+    /** Episode ids are only unique per series; prefer [getByProviderSeriesAndEpisodeId] when the series is known. */
     @Query("SELECT * FROM episodes WHERE provider_id = :providerId AND episode_id = :episodeId LIMIT 1")
     suspend fun getByProviderAndEpisodeId(providerId: Long, episodeId: Long): EpisodeEntity?
+
+    @Query("SELECT * FROM episodes WHERE provider_id = :providerId AND episode_id = :episodeId")
+    suspend fun getAllByProviderAndEpisodeId(providerId: Long, episodeId: Long): List<EpisodeEntity>
 
     @Query("SELECT * FROM episodes WHERE provider_id = :providerId")
     suspend fun getByProviderSync(providerId: Long): List<EpisodeEntity>
@@ -2905,6 +2993,7 @@ interface EpisodeDao {
            AND playback_history.provider_id = episodes.provider_id
         WHERE episodes.provider_id = :providerId
           AND episodes.series_id = :seriesId
+          AND COALESCE(playback_history.watched_status, 'IN_PROGRESS') = 'IN_PROGRESS'
           AND (
               COALESCE(playback_history.total_duration_ms, episodes.duration_seconds * 1000) <= 0
               OR COALESCE(playback_history.resume_position_ms, episodes.watch_progress) < CAST(
@@ -3030,6 +3119,9 @@ interface CategoryDao {
     @Query("SELECT * FROM categories WHERE provider_id = :providerId AND type = :type ORDER BY provider_order ASC, id ASC")
     suspend fun getByProviderAndTypeSync(providerId: Long, type: String): List<CategoryEntity>
 
+    @Query("SELECT * FROM categories WHERE provider_id = :providerId AND type = :type AND category_id = :categoryId LIMIT 1")
+    suspend fun getByProviderTypeAndCategoryId(providerId: Long, type: String, categoryId: Long): CategoryEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(categories: List<CategoryEntity>)
 
@@ -3050,6 +3142,10 @@ interface CategoryDao {
 
     @Query("UPDATE categories SET is_user_protected = :isProtected WHERE provider_id = :providerId AND category_id = :categoryId AND type = :type")
     suspend fun updateProtectionStatus(providerId: Long, categoryId: Long, type: String, isProtected: Boolean)
+
+    /** Repairs a layout/type mismatch without forcing a catalog re-download. */
+    @Query("UPDATE categories SET type = :toType WHERE provider_id = :providerId AND type = :fromType")
+    suspend fun retargetType(providerId: Long, fromType: String, toType: String): Int
 }
 
 @Dao
@@ -3353,6 +3449,9 @@ data class FavoriteGroupConstraint(
 
 @Dao
 abstract class FavoriteDao {
+    @Query("SELECT * FROM favorites WHERE provider_id = :providerId AND content_type = :contentType AND ((:groupId IS NULL AND group_id IS NULL) OR group_id = :groupId) ORDER BY position ASC, id ASC")
+    abstract suspend fun getPartitionSnapshot(providerId: Long, contentType: String, groupId: Long?): List<FavoriteEntity>
+
     @Query("SELECT * FROM favorites WHERE provider_id = :providerId AND group_id IS NULL ORDER BY position ASC")
     abstract fun getAllGlobal(providerId: Long): Flow<List<FavoriteEntity>>
 
@@ -3514,6 +3613,9 @@ interface VirtualGroupDao {
     @Query("UPDATE virtual_groups SET name = :name WHERE id = :id")
     suspend fun rename(id: Long, name: String)
 
+    @Query("UPDATE virtual_groups SET identity_key = :identityKey WHERE id = :id")
+    suspend fun updateIdentityKey(id: Long, identityKey: String)
+
     @Query("DELETE FROM virtual_groups WHERE id = :id")
     suspend fun delete(id: Long)
 
@@ -3524,8 +3626,14 @@ interface VirtualGroupDao {
 @Dao
 @RewriteQueriesToDropUnusedColumns
 interface PlaybackHistoryDao {
-    @Query("SELECT * FROM playback_history ORDER BY last_watched_at DESC LIMIT :limit")
+    @Query("SELECT * FROM playback_history WHERE provider_id = :providerId AND series_id = :seriesId AND content_type = 'SERIES_EPISODE' ORDER BY last_watched_at DESC, content_id DESC LIMIT 1")
+    suspend fun getLatestEpisodeHistoryForSeries(providerId: Long, seriesId: Long): PlaybackHistoryEntity?
+
+    @Query("SELECT * FROM playback_history ORDER BY last_watched_at DESC, content_id DESC, content_type DESC, provider_id DESC LIMIT :limit")
     fun getRecentlyWatched(limit: Int = 100): Flow<List<PlaybackHistoryLiteEntity>>
+
+    @Query("SELECT * FROM playback_history ORDER BY last_watched_at DESC, content_id DESC, content_type DESC, provider_id DESC LIMIT :limit OFFSET :offset")
+    fun getRecentlyWatchedPage(limit: Int, offset: Int): Flow<List<PlaybackHistoryLiteEntity>>
 
     @Query("SELECT * FROM playback_history WHERE provider_id = :providerId ORDER BY last_watched_at DESC LIMIT :limit")
     fun getRecentlyWatchedByProvider(providerId: Long, limit: Int = 100): Flow<List<PlaybackHistoryLiteEntity>>

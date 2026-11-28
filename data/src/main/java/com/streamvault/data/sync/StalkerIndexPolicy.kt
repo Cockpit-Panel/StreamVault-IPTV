@@ -1,11 +1,14 @@
 package com.streamvault.data.sync
 
+import com.streamvault.data.local.entity.CategoryEntity
 import com.streamvault.data.remote.stalker.StalkerVodCatalogItem
 import com.streamvault.data.remote.stalker.StalkerPagedResult
 import com.streamvault.domain.model.CatalogLayout
 import com.streamvault.domain.model.ContentType
+import com.streamvault.domain.model.StalkerCatalogLoadOrder
 import com.streamvault.domain.model.Movie
 import com.streamvault.domain.model.Series
+import com.streamvault.domain.model.VodCatalogItem
 import java.security.MessageDigest
 
 /** Durable state projected into the decisions made by the Stalker index worker. */
@@ -28,8 +31,23 @@ internal data class StalkerHydrationSnapshot(
     val lastPageFingerprint: String?
 )
 
+/** Recover only old terminal receipts whose stored message identifies a transient failure. */
+internal val StalkerHydrationSnapshot.isRecoverableLegacyFailure: Boolean
+    get() {
+        val error = lastError.orEmpty().lowercase()
+        return when (lastStatus) {
+            "FAILED_PERMANENT" -> error.contains("session expired")
+            "FAILED_BUDGET_EXHAUSTED" -> listOf(
+                "rate limit", "http 429", "timeout", "timed out", "connection reset",
+                "failed to connect", "unable to resolve host", "http 500", "http 502",
+                "http 503", "http 504"
+            ).any(error::contains)
+            else -> false
+        }
+    }
+
 internal val StalkerHydrationSnapshot.isTerminalFailure: Boolean
-    get() = lastStatus in setOf("FAILED_PERMANENT", "FAILED_BUDGET_EXHAUSTED")
+    get() = lastStatus in setOf("FAILED_PERMANENT", "FAILED_BUDGET_EXHAUSTED") && !isRecoverableLegacyFailure
 
 internal val StalkerHydrationSnapshot.isTruncated: Boolean
     get() = lastStatus == "TRUNCATED"
@@ -61,8 +79,17 @@ internal object StalkerIndexPolicy {
         layout: CatalogLayout,
         requestedSection: ContentType?,
         movie: StalkerCatalogSectionState,
-        series: StalkerCatalogSectionState
+        series: StalkerCatalogSectionState,
+        order: StalkerCatalogLoadOrder = StalkerCatalogLoadOrder.PARALLEL
     ): StalkerCatalogDecision {
+        if (requestedSection == null && layout != CatalogLayout.UNIFIED_VOD && order != StalkerCatalogLoadOrder.PARALLEL) {
+            val first = if (order == StalkerCatalogLoadOrder.MOVIES_FIRST) movie else series
+            if (first.pending) return StalkerCatalogDecision(
+                first.contentType.takeIf { first.runnable },
+                retryDelaySeconds = if (first.runnable) 0 else first.retryDelaySeconds.coerceAtLeast(10),
+                reason = "configured first section still has pending pages"
+            )
+        }
         if (requestedSection == ContentType.MOVIE && movie.runnable) {
             return StalkerCatalogDecision(
                 ContentType.MOVIE,
@@ -122,7 +149,7 @@ internal object StalkerIndexPolicy {
     fun canAttempt(hydration: StalkerHydrationSnapshot?, now: Long): Boolean {
         if (hydration == null) return true
         if (hydration.isComplete || hydration.isTruncated || hydration.isTerminalFailure) return false
-        if (hydration.retryBudgetRemaining <= 0) return false
+        if (hydration.retryBudgetRemaining <= 0 && !hydration.isRecoverableLegacyFailure) return false
         return hydration.retryAfterMs <= now
     }
 
@@ -143,7 +170,7 @@ internal object StalkerIndexPolicy {
             .filter { hydration ->
                 !hydration.isComplete &&
                     !hydration.isTerminalFailure &&
-                    hydration.retryBudgetRemaining > 0 &&
+                    (hydration.retryBudgetRemaining > 0 || hydration.isRecoverableLegacyFailure) &&
                     hydration.retryAfterMs > now
             }
             .minOfOrNull { it.retryAfterMs }
@@ -201,6 +228,21 @@ internal object StalkerIndexPolicy {
         return sha1Hex(seeds.joinToString("|"))
     }
 
+    /**
+     * Categories the wildcard walk did not cover locally: they have no indexed rows after the
+     * sweep (adult-excluded categories, or genuinely empty ones) and need a targeted
+     * per-category backfill.
+     */
+    fun wildcardBackfillCategories(
+        normalCategories: List<CategoryEntity>,
+        localRowCounts: Map<Long, Int>,
+        advertisedTotals: Map<Long, Int> = emptyMap()
+    ): List<CategoryEntity> = normalCategories.filter { category ->
+        val localRows = localRowCounts[category.categoryId] ?: 0
+        val advertisedTotal = advertisedTotals[category.categoryId]
+        if (advertisedTotal != null) localRows < advertisedTotal else localRows == 0
+    }
+
     fun dedupePageItems(items: List<out Any>, contentType: ContentType): List<out Any> {
         val classified = items.filterIsInstance<StalkerVodCatalogItem>()
         if (classified.isNotEmpty()) return classified.distinctBy(StalkerVodCatalogItem::rawItemId)
@@ -218,8 +260,21 @@ internal object StalkerIndexPolicy {
         contentType: ContentType,
         visibleCategoryIds: Set<Long>?
     ): List<out Any> = when (contentType) {
-        ContentType.MOVIE -> items.filterIsInstance<Movie>().filter { movie ->
-            visibleCategoryIds == null || movie.categoryId in visibleCategoryIds
+        ContentType.MOVIE -> {
+            val classified = items.filterIsInstance<StalkerVodCatalogItem>()
+            if (classified.isNotEmpty()) {
+                classified.filter { entry ->
+                    val categoryId = when (val item = entry.item) {
+                        is VodCatalogItem.MovieItem -> item.movie.categoryId
+                        is VodCatalogItem.SeriesItem -> item.series.categoryId
+                    }
+                    visibleCategoryIds == null || categoryId in visibleCategoryIds
+                }
+            } else {
+                items.filterIsInstance<Movie>().filter { movie ->
+                    visibleCategoryIds == null || movie.categoryId in visibleCategoryIds
+                }
+            }
         }
         ContentType.SERIES -> items.filterIsInstance<Series>().filter { series ->
             visibleCategoryIds == null || series.categoryId in visibleCategoryIds

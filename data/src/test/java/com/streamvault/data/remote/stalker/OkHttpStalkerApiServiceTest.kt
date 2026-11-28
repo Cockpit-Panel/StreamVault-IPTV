@@ -1926,6 +1926,182 @@ class OkHttpStalkerApiServiceTest {
     }
 
     @Test
+    fun getVodStreamsPageAtPortalPage_preserves_zero_based_probe_cursor() = runTest {
+        var requestedPage: String? = null
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    requestedPage = chain.request().url.queryParameter("p")
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"js":{"total_items":2,"max_page_items":1,"data":[{"id":"1","name":"First movie","category_id":"42","cmd":"ffmpeg http://example.com/movie.mp4"}]}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.getVodStreamsPageAtPortalPage(
+            stalkerSession(),
+            stalkerProfile(),
+            categoryId = "42",
+            portalPage = 0
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(requestedPage).isEqualTo("0")
+        assertThat((result as Result.Success).data.page).isEqualTo(0)
+    }
+
+    @Test
+    fun getVodStreamsPageAtPortalPage_forwards_sortby_ordering_hint() = runTest {
+        var requestedSortBy: String? = null
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    requestedSortBy = chain.request().url.queryParameter("sortby")
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"js":{"total_items":1,"max_page_items":14,"data":[{"id":"1","name":"Newest","category_id":"42","cmd":"ffmpeg http://example.com/movie.mp4"}]}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.getVodStreamsPageAtPortalPage(
+            stalkerSession(),
+            stalkerProfile(),
+            categoryId = "*",
+            portalPage = 1,
+            searchQuery = null,
+            sortBy = "added"
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(requestedSortBy).isEqualTo("added")
+    }
+
+    @Test
+    fun getSeriesPage_ordersIndexByAddedAndKeepsInteractiveDefault() = runTest {
+        val requestedSorts = mutableListOf<String?>()
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder().addInterceptor { chain ->
+                requestedSorts += chain.request().url.queryParameter("sortby")
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK")
+                    .body("""{"js":{"total_items":1,"max_page_items":14,"data":[{"id":"1","name":"Series"}]}}"""
+                        .toResponseBody("application/json".toMediaType())).build()
+            }.build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+        assertThat(service.getSeriesPage(stalkerSession(), stalkerProfile(), "42", 1, "added"))
+            .isInstanceOf(Result.Success::class.java)
+        assertThat(service.getSeriesPage(stalkerSession(), stalkerProfile(), "42", 1))
+            .isInstanceOf(Result.Success::class.java)
+        assertThat(requestedSorts).containsExactly("added", null).inOrder()
+    }
+
+    @Test
+    fun getVodStreamsPage_omits_sortby_when_not_requested() = runTest {
+        var requestedSortBy: String? = "unset"
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    requestedSortBy = chain.request().url.queryParameter("sortby")
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"js":{"total_items":1,"max_page_items":14,"data":[{"id":"1","name":"Movie","category_id":"42","cmd":"ffmpeg http://example.com/movie.mp4"}]}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.getVodStreamsPage(
+            stalkerSession(),
+            stalkerProfile(),
+            "42",
+            page = 1,
+            searchQuery = null
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(requestedSortBy).isNull()
+    }
+
+    @Test
+    fun getVodFiles_requests_movie_files_by_movie_id() = runTest {
+        var requestedMovieId: String? = null
+        var requestedAction: String? = null
+        var requestedType: String? = null
+        var requestedSeasonId: String? = null
+        var requestedEpisodeId: String? = null
+        var requestedRow: String? = null
+        var requestedJsHttpRequest: String? = null
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    requestedMovieId = chain.request().url.queryParameter("movie_id")
+                    requestedAction = chain.request().url.queryParameter("action")
+                    requestedType = chain.request().url.queryParameter("type")
+                    requestedSeasonId = chain.request().url.queryParameter("season_id")
+                    requestedEpisodeId = chain.request().url.queryParameter("episode_id")
+                    requestedRow = chain.request().url.queryParameter("row")
+                    requestedJsHttpRequest = chain.request().url.queryParameter("JsHttpRequest")
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"js":{"total_items":1,"max_page_items":14,"data":[{"id":"3199303","name":"Punjabi / Ultra high quality (4K)","cmd":"http://cdn.example.com/8be12/index.m3u8"}]}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.getVodFiles(
+            stalkerSession(),
+            stalkerProfile(),
+            movieId = "568068"
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(requestedAction).isEqualTo("get_ordered_list")
+        assertThat(requestedMovieId).isEqualTo("568068")
+        assertThat(requestedType).isEqualTo("vod")
+        assertThat(requestedSeasonId).isEqualTo("0")
+        assertThat(requestedEpisodeId).isEqualTo("0")
+        assertThat(requestedRow).isEqualTo("0")
+        assertThat(requestedJsHttpRequest).isEqualTo("1-xml")
+        val files = (result as Result.Success).data
+        assertThat(files).hasSize(1)
+        assertThat(files.first().id).isEqualTo("3199303")
+    }
+
+    @Test
     fun getVodStreamsPage_treats_199_as_incomplete_and_200_as_complete_when_total_is_200() = runTest {
         val service = OkHttpStalkerApiService(
             okHttpClient = fakeClient(
@@ -2565,17 +2741,18 @@ class OkHttpStalkerApiServiceTest {
     }
 
     @Test
-    fun getSeriesDetails_fetches_shell_season_page_for_explicit_episode_cmds() = runTest {
+    fun getSeriesDetails_usesInlineEpisodeNumbersWithoutExtraSeasonRequests() = runTest {
         val requestedSeasonIds = mutableListOf<String>()
         val service = OkHttpStalkerApiService(
             okHttpClient = OkHttpClient.Builder()
                 .addInterceptor { chain ->
                     val request = chain.request()
                     val action = request.url.queryParameter("action").orEmpty()
+                    assertThat(request.url.queryParameter("category")).isEqualTo("42")
                     val seasonId = request.url.queryParameter("season_id").orEmpty()
                     val body = when {
                         action != "get_ordered_list" -> error("Unexpected action '$action'")
-                        seasonId == "0" -> """
+                        seasonId.isEmpty() -> """
                             {"js":{"total_items":1,"max_page_items":14,"data":[{"id":"55000:1","name":"Season 1","description":"Doc","series":[1,2,3,4],"cmd":"eyJzZXJpZXNfaWQiOjU1MDAwLCJzZWFzb25fbnVtIjoxLCJ0eXBlIjoic2VyaWVzIn0=","screenshot_uri":"https://img.example.com/season1.jpg"}]}}
                         """.trimIndent()
                         seasonId == "1" -> {
@@ -2598,7 +2775,7 @@ class OkHttpStalkerApiServiceTest {
             json = Json { ignoreUnknownKeys = true }
         )
 
-        val result = service.getSeriesDetails(
+        val result = service.getSeriesDetailsInCategory(
             session = StalkerSession(
                 loadUrl = "https://portal.example.com/server/load.php",
                 portalReferer = "https://portal.example.com/c/",
@@ -2611,20 +2788,21 @@ class OkHttpStalkerApiServiceTest {
                 timezone = "UTC",
                 locale = "en"
             ),
-            seriesId = "55000:55000"
+            seriesId = "55000:55000",
+            categoryId = "42"
         )
 
         assertThat(result).isInstanceOf(Result.Success::class.java)
         val success = result as Result.Success
-        assertThat(requestedSeasonIds).containsExactly("1")
+        assertThat(requestedSeasonIds).isEmpty()
         assertThat(success.data.seasons).hasSize(1)
         val season = success.data.seasons.single()
-        assertThat(season.episodes).hasSize(1)
-        assertThat(season.episodes.single().cmd).isEqualTo("ffmpeg http://example.com/episode1.mp4")
+        assertThat(season.episodes).hasSize(4)
+        assertThat(season.episodes.map { it.playbackSelector }).containsExactly(1, 2, 3, 4).inOrder()
     }
 
     @Test
-    fun getSeriesDetails_preserves_shell_season_numbers_when_followup_rows_omit_them() = runTest {
+    fun getSeriesDetails_preservesInlineSeasonNumbersWithoutFollowupRequests() = runTest {
         val requestedSeasonIds = mutableListOf<String>()
         val service = OkHttpStalkerApiService(
             okHttpClient = OkHttpClient.Builder()
@@ -2634,7 +2812,7 @@ class OkHttpStalkerApiServiceTest {
                     val seasonId = request.url.queryParameter("season_id").orEmpty()
                     val body = when {
                         action != "get_ordered_list" -> error("Unexpected action '$action'")
-                        seasonId == "0" ->
+                        seasonId.isEmpty() ->
                             """
                                 {"js":{"total_items":2,"max_page_items":14,"data":[
                                     {"id":"55000:alpha","name":"Season 1","description":"Alpha","series":[1,2],"cmd":"shell-cmd-1"},
@@ -2691,7 +2869,7 @@ class OkHttpStalkerApiServiceTest {
 
         assertThat(result).isInstanceOf(Result.Success::class.java)
         val success = result as Result.Success
-        assertThat(requestedSeasonIds).containsExactly("1", "2")
+        assertThat(requestedSeasonIds).isEmpty()
         assertThat(success.data.seasons.map { it.seasonNumber }).containsExactly(1, 2).inOrder()
         assertThat(success.data.seasons.map { it.name }).containsExactly("Season 1", "Season 2").inOrder()
         assertThat(success.data.seasons[0].episodes.map { it.episodeNumber }).containsExactly(1, 2).inOrder()
@@ -2950,6 +3128,137 @@ class OkHttpStalkerApiServiceTest {
         assertThat(error.message).contains("Please contact your provider to register this device.")
         // Terminal: no bootstrap/catalog call may follow a conflicted profile.
         assertThat(requestedActions).containsExactly("handshake", "get_profile").inOrder()
+    }
+
+    @Test
+    fun authenticate_explicitTokenlessThrottle_abortsAsRateLimitedWithoutFurtherHandshakes() = runTest {
+        val requestedActions = mutableListOf<String>()
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    requestedActions += request.url.queryParameter("action").orEmpty()
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"js":{"msg":"Too many requests","retry_after":30}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.authenticate(stalkerProfile())
+
+        assertThat(result).isInstanceOf(Result.Error::class.java)
+        val error = (result as Result.Error).exception
+        assertThat(error).isInstanceOf(StalkerApiError.RateLimited::class.java)
+        assertThat((error as StalkerApiError.RateLimited).retryAfterMillis).isEqualTo(30_000L)
+        assertThat(requestedActions).containsExactly("handshake")
+    }
+
+    @Test
+    fun authenticate_genericTokenlessHandshake_continuesEndpointAndRecipeDiscovery() = runTest {
+        val requestedActions = mutableListOf<String>()
+        var handshakeCount = 0
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    val action = request.url.queryParameter("action").orEmpty()
+                    requestedActions += action
+                    val body = when (action) {
+                        "handshake" -> if (++handshakeCount == 1) {
+                            """{"js":{}}"""
+                        } else {
+                            """{"js":{"token":"token-123","random":"abc"}}"""
+                        }
+                        "get_profile" -> """{"js":{"status":1,"name":"Living Room"}}"""
+                        else -> """{"js":{}}"""
+                    }
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(body.toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+
+        val result = service.authenticate(stalkerProfile())
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(handshakeCount).isAtLeast(2)
+        assertThat(requestedActions).contains("get_profile")
+    }
+
+    @Test
+    fun restoreSession_rehydratesServerCookiesForNormalApiRequests() = runTest {
+        var requestCookie = ""
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    requestCookie = chain.request().header("Cookie").orEmpty()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body("""{"js":[]}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+        val session = stalkerSession().copy(
+            sessionScopeKey = "restored-scope",
+            serverCookieHeader = "sid=restored-cookie"
+        )
+        val profile = stalkerProfile()
+
+        service.restoreSession(session, profile)
+        val result = service.getVodCategories(session, profile)
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(requestCookie).contains("sid=restored-cookie")
+    }
+
+    @Test
+    fun restoreSession_keepsRestoredCookiesWhenResponseRefreshesOnlyOneCookie() = runTest {
+        val service = OkHttpStalkerApiService(
+            okHttpClient = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .addHeader("Set-Cookie", "sid=refreshed; Path=/; HttpOnly")
+                        .body("""{"js":[]}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+            json = Json { ignoreUnknownKeys = true }
+        )
+        val session = stalkerSession().copy(
+            sessionScopeKey = "restored-scope",
+            serverCookieHeader = "sid=restored-cookie; affinity=keep-me"
+        )
+        val profile = stalkerProfile()
+
+        service.restoreSession(session, profile)
+        service.getVodCategories(session, profile)
+
+        assertThat(service.currentCookieHeader(session)).contains("sid=refreshed")
+        assertThat(service.currentCookieHeader(session)).contains("affinity=keep-me")
     }
 
     @Test

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
@@ -43,7 +44,8 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
     private val preferencesRepository: PreferencesRepository,
     private val movieDao: MovieDao,
     private val episodeDao: EpisodeDao,
-    private val transactionRunner: DatabaseTransactionRunner
+    private val transactionRunner: DatabaseTransactionRunner,
+    private val liveWatchUsageRepository: com.streamvault.domain.repository.LiveWatchUsageRepository? = null
 ) : PlaybackHistoryRepository {
     private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val pendingResumeUpdates = ConcurrentHashMap<PlaybackKey, PlaybackHistory>()
@@ -52,6 +54,15 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
     private val isIncognito: StateFlow<Boolean> =
         preferencesRepository.isIncognitoMode
             .stateIn(repositoryScope, SharingStarted.Eagerly, false)
+    private val liveUsageRecorder = liveWatchUsageRepository?.let {
+        LiveUsageRecorder(it, isIncognito, preferencesRepository.isIncognitoMode, repositoryScope) {
+            Log.w(TAG, "Live watch-time persistence failed")
+        }
+    }
+
+    override fun sampleLiveUsage(sample: com.streamvault.domain.model.LiveWatchSample) {
+        liveUsageRecorder?.sample(sample)
+    }
 
     init {
         repositoryScope.launch {
@@ -70,11 +81,22 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun isIncognitoModeEnabled(): Boolean = preferencesRepository.isIncognitoMode.first()
+
     override fun getRecentlyWatched(limit: Int): Flow<List<PlaybackHistory>> {
         return mergedRecentHistory(
             persisted = dao.getRecentlyWatched(limit).map { list -> list.map { it.toDomain() } },
             limit = limit
         ) { true }
+    }
+
+    override suspend fun getRecentlyWatchedPage(offset: Int, limit: Int): List<PlaybackHistory> {
+        require(offset >= 0)
+        require(limit > 0)
+        return pendingProgressMutex.withLock {
+            flushPendingResumeUpdatesLocked()
+            dao.getRecentlyWatchedPage(limit = limit, offset = offset).first().map { it.toDomain() }
+        }
     }
 
     override fun getRecentlyWatchedByProvider(providerId: Long, limit: Int): Flow<List<PlaybackHistory>> {
@@ -99,6 +121,16 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
             providerId = providerId,
             seriesId = seriesId,
             completionThreshold = DEFAULT_PLAYBACK_COMPLETION_THRESHOLD
+        )
+    }
+
+    override suspend fun getLatestEpisodeHistoryForSeries(providerId: Long, seriesId: Long): PlaybackHistory? {
+        val persisted = dao.getLatestEpisodeHistoryForSeries(providerId, seriesId)?.toDomain()
+        val pending = pendingResumeUpdates.values.filter {
+            it.providerId == providerId && it.seriesId == seriesId && it.contentType == ContentType.SERIES_EPISODE
+        }
+        return (pending + listOfNotNull(persisted)).maxWithOrNull(
+            compareBy<PlaybackHistory> { it.lastWatchedAt }.thenBy { it.contentId }
         )
     }
 
@@ -167,6 +199,33 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
             throw cancelled
         } catch (e: Exception) {
             Result.error("Failed to mark content as watched", e)
+        }
+    }
+
+    override suspend fun importTraktHistory(history: PlaybackHistory,
+        identity: com.streamvault.domain.trakt.TraktMediaIdentity,
+        match: com.streamvault.domain.trakt.TraktHistoryMatch): Result<Boolean> {
+        return try {
+            if (preferencesRepository.isIncognitoMode.first()) return Result.success(false)
+            pendingProgressMutex.withLock {
+                val key = history.playbackKey()
+                val didImport = transactionRunner.inTransaction {
+                    val existing = pendingResumeUpdates[key]
+                        ?: dao.get(history.contentId, history.contentType.name, history.providerId)?.toDomain()
+                    val candidate = com.streamvault.domain.trakt.TraktHistoryMergePolicy.importCandidate(
+                        existing ?: history, identity, match) ?: return@inTransaction false
+                    val imported = candidate.copy(streamUrl = XtreamUrlFactory.sanitizePersistedStreamUrl(candidate.streamUrl, candidate.providerId))
+                    dao.insertOrUpdate(imported.toEntity())
+                    syncDenormalizedProgress(imported.contentId, imported.contentType, imported.providerId)
+                    true
+                }
+                if (didImport) clearPendingResumeUpdateLocked(key)
+                Result.success(didImport)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Result.error("Failed to import Trakt history", failure)
         }
     }
 
@@ -242,6 +301,7 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
 
     override suspend fun removeFromHistory(contentId: Long, contentType: ContentType, providerId: Long): Result<Unit> = try {
         pendingProgressMutex.withLock {
+            if (contentType == ContentType.LIVE) liveUsageRecorder?.clearContent(providerId, contentId)
             pendingResumeUpdates.remove(PlaybackKey(contentId, contentType, providerId))
             transactionRunner.inTransaction {
                 dao.delete(contentId, contentType.name, providerId)
@@ -258,6 +318,7 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
 
     override suspend fun clearAllHistory(): Result<Unit> = try {
         pendingProgressMutex.withLock {
+            liveUsageRecorder?.clearAll()
             pendingResumeUpdates.clear()
             transactionRunner.inTransaction {
                 dao.deleteAll()
@@ -275,6 +336,7 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
 
     override suspend fun clearHistoryForProvider(providerId: Long): Result<Unit> = try {
         pendingProgressMutex.withLock {
+            liveUsageRecorder?.clearProvider(providerId)
             pendingResumeUpdates.keys.removeIf { it.providerId == providerId }
             transactionRunner.inTransaction {
                 dao.deleteByProvider(providerId)
@@ -291,6 +353,7 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
 
     override suspend fun clearLiveHistoryForProvider(providerId: Long): Result<Unit> = try {
         pendingProgressMutex.withLock {
+            liveUsageRecorder?.clearProvider(providerId)
             pendingResumeUpdates.keys.removeIf { it.providerId == providerId && it.contentType == ContentType.LIVE }
             dao.deleteByProviderAndType(providerId, ContentType.LIVE.name)
             publishPendingResumeUpdates()
@@ -303,13 +366,18 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
     }
 
     override suspend fun clearVodHistory(): Result<Unit> = try {
-        pendingResumeUpdates.clear()
-        transactionRunner.inTransaction {
-            dao.deleteAll()
-            movieDao.resetAllWatchProgress()
-            episodeDao.resetAllWatchProgress()
+        pendingProgressMutex.withLock {
+            pendingResumeUpdates.clear()
+            transactionRunner.inTransaction {
+                dao.deleteAll()
+                movieDao.resetAllWatchProgress()
+                episodeDao.resetAllWatchProgress()
+            }
+            publishPendingResumeUpdates()
         }
         Result.success(Unit)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (e: Exception) {
         Result.error("Failed to clear watch history", e)
     }
@@ -325,22 +393,26 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
 
     private suspend fun flushPendingResumeUpdates() {
         pendingProgressMutex.withLock {
-            val snapshot = pendingResumeUpdates.toMap()
-            if (snapshot.isEmpty()) return@withLock
-
-            // One transaction for the coalesced set avoids a Room transaction per content
-            // item when a lifecycle boundary flushes several recently played items.
-            transactionRunner.inTransaction {
-                snapshot.values.forEach { history ->
-                    dao.insertOrUpdate(history.toEntity())
-                    syncDenormalizedProgress(history.contentId, history.contentType, history.providerId)
-                }
-            }
-            snapshot.forEach { (key, history) ->
-                pendingResumeUpdates.remove(key, history)
-            }
-            publishPendingResumeUpdates()
+            flushPendingResumeUpdatesLocked()
         }
+    }
+
+    private suspend fun flushPendingResumeUpdatesLocked() {
+        val snapshot = pendingResumeUpdates.toMap()
+        if (snapshot.isEmpty()) return
+
+        // One transaction for the coalesced set avoids a Room transaction per content
+        // item when a lifecycle boundary flushes several recently played items.
+        transactionRunner.inTransaction {
+            snapshot.values.forEach { history ->
+                dao.insertOrUpdate(history.toEntity())
+                syncDenormalizedProgress(history.contentId, history.contentType, history.providerId)
+            }
+        }
+        snapshot.forEach { (key, history) ->
+            pendingResumeUpdates.remove(key, history)
+        }
+        publishPendingResumeUpdates()
     }
 
     private fun clearPendingResumeUpdateLocked(key: PlaybackKey) {
@@ -369,7 +441,12 @@ class PlaybackHistoryRepositoryImpl @Inject constructor(
                 mergedByKey[history.playbackKey()] = history
             }
         mergedByKey.values
-            .sortedByDescending(PlaybackHistory::lastWatchedAt)
+            .sortedWith(
+                compareByDescending<PlaybackHistory> { it.lastWatchedAt }
+                    .thenByDescending { it.contentId }
+                    .thenByDescending { it.contentType.name }
+                    .thenByDescending { it.providerId }
+            )
             .take(limit)
     }
 

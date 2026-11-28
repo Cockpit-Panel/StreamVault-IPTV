@@ -239,7 +239,8 @@ class ProviderExecutionArchitectureTest {
                 // SyncManager currently assembles the provider executors, catalog/index
                 // lifecycle, and durable backup-restore hooks. Keep this explicit rather
                 // than letting the budget drift silently as those responsibilities evolve.
-                maxConstructorDependencies = 43
+                // The adaptive Xtream policy also persists retry deadlines across restarts.
+                maxConstructorDependencies = 45
             ),
             DependencyBudget(
                 path = "data/src/main/java/com/streamvault/data/sync/SyncCoordinator.kt",
@@ -254,12 +255,14 @@ class ProviderExecutionArchitectureTest {
             DependencyBudget(
                 path = "data/src/main/java/com/streamvault/data/sync/StalkerIndexContinuationCoordinator.kt",
                 className = "StalkerIndexContinuationCoordinator",
-                maxConstructorDependencies = 11
+                // Startup reconciliation now includes the guide-row probe and recovery callback.
+                maxConstructorDependencies = 13
             ),
             DependencyBudget(
                 path = "data/src/main/java/com/streamvault/data/sync/StalkerIncrementalIndexExecutor.kt",
                 className = "StalkerIncrementalIndexExecutor",
-                maxConstructorDependencies = 1
+                // The executor also receives the configured wildcard page concurrency.
+                maxConstructorDependencies = 2
             ),
             DependencyBudget(
                 path = "data/src/main/java/com/streamvault/data/sync/XtreamIncrementalIndexExecutor.kt",
@@ -269,9 +272,14 @@ class ProviderExecutionArchitectureTest {
             DependencyBudget(
                 path = "data/src/main/java/com/streamvault/data/sync/SyncStatusPublicationCoordinator.kt",
                 className = "SyncStatusPublicationCoordinator",
-                maxConstructorDependencies = 3
+                // Metadata publication can share the database transaction runner.
+                maxConstructorDependencies = 4
             )
         )
+
+        val automaticSyncSource = repositoryRoot.resolve("data/src/main/java/com/streamvault/data/sync/AutomaticSyncRunner.kt").readText()
+        // ProviderRepository handles live-order reconciliation after a successful scheduled refresh.
+        assertThat(constructorDependencyCount(automaticSyncSource, "AutomaticSyncRunner")).isAtMost(9)
 
         budgets.forEach { budget ->
             val source = repositoryRoot.resolve(budget.path).readText()
@@ -303,8 +311,12 @@ class ProviderExecutionArchitectureTest {
             "data/src/main/java/com/streamvault/data/sync/StalkerIncrementalIndexExecutor.kt"
         ).readText()
         assertThat(incremental).contains("suspend fun processSummary(")
-        assertThat(incremental).contains("private suspend fun processWildcard(")
-        assertThat(incremental).contains("StalkerIndexPolicy.detectPageAnomaly")
+        assertThat(incremental).contains("StalkerPagedCatalogImporter")
+        val pagedImporter = repositoryRoot.resolve(
+            "data/src/main/java/com/streamvault/data/sync/StalkerPagedCatalogImporter.kt"
+        ).readText()
+        assertThat(pagedImporter).contains("private inner class Import(")
+        assertThat(pagedImporter).contains("StalkerIndexPolicy.detectPageAnomaly")
 
         val xtreamIncremental = repositoryRoot.resolve(
             "data/src/main/java/com/streamvault/data/sync/XtreamIncrementalIndexExecutor.kt"

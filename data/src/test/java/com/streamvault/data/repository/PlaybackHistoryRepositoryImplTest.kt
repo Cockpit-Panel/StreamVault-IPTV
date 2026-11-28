@@ -8,6 +8,7 @@ import com.streamvault.data.local.dao.PlaybackHistoryDao
 import com.streamvault.data.local.entity.PlaybackHistoryEntity
 import com.streamvault.data.local.entity.PlaybackHistoryLiteEntity
 import com.streamvault.data.preferences.PreferencesRepository
+import com.streamvault.data.mapper.toEntity
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.PlaybackHistory
 import com.streamvault.domain.model.PlaybackWatchedStatus
@@ -26,6 +27,85 @@ import org.mockito.kotlin.whenever
 import org.mockito.kotlin.check
 
 class PlaybackHistoryRepositoryImplTest {
+    @Test fun `series resume reads exact provider series query and includes newer unflushed progress`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(false))
+        val persisted = movieHistory().copy(contentType = ContentType.SERIES_EPISODE, seriesId = 20,
+            lastWatchedAt = 1_000)
+        whenever(historyDao.getLatestEpisodeHistoryForSeries(5, 20)).thenReturn(persisted.toEntity())
+        val repository = repository()
+        assertThat(repository.getLatestEpisodeHistoryForSeries(5, 20)?.contentId).isEqualTo(10)
+        val pending = persisted.copy(contentId = 11, lastWatchedAt = 2_000, resumePositionMs = 6_000)
+        assertThat(repository.updateResumePosition(pending).isSuccess).isTrue()
+        assertThat(repository.getLatestEpisodeHistoryForSeries(5, 20)?.contentId).isEqualTo(11)
+        assertThat(repository.getLatestEpisodeHistoryForSeries(5, 20)?.resumePositionMs).isEqualTo(6_000)
+        assertThat(repository.getLatestEpisodeHistoryForSeries(6, 20)).isNull()
+        assertThat(repository.getLatestEpisodeHistoryForSeries(5, 21)).isNull()
+    }
+
+    @Test fun `Trakt import respects current incognito preference without waiting for state collection`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(true))
+        val identity = com.streamvault.domain.trakt.TraktMediaIdentity.MovieId(603)
+        assertThat(repository().importTraktHistory(movieHistory(), identity,
+            com.streamvault.domain.trakt.TraktHistoryMatch(identity, 2000, 1)).getOrNull()).isFalse()
+        verify(historyDao, never()).insertOrUpdate(org.mockito.kotlin.any())
+    }
+    @Test fun `Trakt import is idempotent and preserves remote time count and completion`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(false))
+        val original = movieHistory().copy(lastWatchedAt = 1000, watchCount = 4)
+        var stored = original.toEntity()
+        whenever(historyDao.get(10, ContentType.MOVIE.name, 5)).thenAnswer { stored }
+        org.mockito.kotlin.doAnswer {
+            stored = it.getArgument(0)
+            Unit
+        }.whenever(historyDao).insertOrUpdate(org.mockito.kotlin.any())
+        val repository = repository()
+        val identity = com.streamvault.domain.trakt.TraktMediaIdentity.MovieId(603)
+        val match = com.streamvault.domain.trakt.TraktHistoryMatch(identity, 2000, 2)
+        assertThat(repository.importTraktHistory(original, identity, match).getOrNull()).isTrue()
+        assertThat(repository.importTraktHistory(original, identity, match).getOrNull()).isFalse()
+        assertThat(stored.lastWatchedAt).isEqualTo(2000)
+        assertThat(stored.watchCount).isEqualTo(4)
+        assertThat(stored.resumePositionMs).isEqualTo(original.totalDurationMs)
+        assertThat(stored.watchedStatus).isEqualTo(PlaybackWatchedStatus.COMPLETED_AUTO.name)
+        verify(historyDao, times(1)).insertOrUpdate(org.mockito.kotlin.any())
+        verify(movieDao, times(1)).syncWatchProgressFromHistory(10, 5)
+    }
+
+    @Test fun `Trakt import rechecks persisted newer progress before writing`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(false))
+        val base = movieHistory().copy(lastWatchedAt = 1000)
+        val newer = base.copy(lastWatchedAt = 3000)
+        whenever(historyDao.get(10, ContentType.MOVIE.name, 5)).thenReturn(newer.toEntity())
+        val identity = com.streamvault.domain.trakt.TraktMediaIdentity.MovieId(603)
+        assertThat(repository().importTraktHistory(base, identity,
+            com.streamvault.domain.trakt.TraktHistoryMatch(identity, 2000, 1)).getOrNull()).isFalse()
+        verify(historyDao, never()).insertOrUpdate(org.mockito.kotlin.any())
+    }
+
+    @Test fun `history clearing also clears matching derived live usage while VOD removal leaves it alone`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(false))
+        val usage: com.streamvault.domain.repository.LiveWatchUsageRepository = mock()
+        val repository = repository(liveUsage = usage)
+        assertThat(repository.clearLiveHistoryForProvider(7).isSuccess).isTrue()
+        assertThat(repository.clearHistoryForProvider(8).isSuccess).isTrue()
+        assertThat(repository.removeFromHistory(1, ContentType.LIVE, 7).isSuccess).isTrue()
+        assertThat(repository.removeFromHistory(2, ContentType.MOVIE, 7).isSuccess).isTrue()
+        assertThat(repository.clearAllHistory().isSuccess).isTrue()
+        verify(usage).clearProvider(7)
+        verify(usage).clearProvider(8)
+        verify(usage).clearContent(7, 1)
+        verify(usage, never()).clearContent(7, 2)
+        verify(usage).clearAll()
+    }
+
+    @Test fun `usage clearing failure cannot report successful live history deletion`() = runTest {
+        whenever(preferencesRepository.isIncognitoMode).thenReturn(flowOf(false))
+        val usage: com.streamvault.domain.repository.LiveWatchUsageRepository = mock()
+        whenever(usage.clearProvider(7)).thenThrow(IllegalStateException("storage unavailable"))
+        assertThat(repository(liveUsage = usage).clearLiveHistoryForProvider(7))
+            .isInstanceOf(com.streamvault.domain.model.Result.Error::class.java)
+        verify(historyDao, never()).deleteByProviderAndType(7, ContentType.LIVE.name)
+    }
 
     private val historyDao: PlaybackHistoryDao = mock()
     private val preferencesRepository: PreferencesRepository = mock()
@@ -36,13 +116,15 @@ class PlaybackHistoryRepositoryImplTest {
     }
 
     private fun repository(
-        transactionRunner: DatabaseTransactionRunner = this.transactionRunner
+        transactionRunner: DatabaseTransactionRunner = this.transactionRunner,
+        liveUsage: com.streamvault.domain.repository.LiveWatchUsageRepository? = null
     ) = PlaybackHistoryRepositoryImpl(
         dao = historyDao,
         preferencesRepository = preferencesRepository,
         movieDao = movieDao,
         episodeDao = episodeDao,
-        transactionRunner = transactionRunner
+        transactionRunner = transactionRunner,
+        liveWatchUsageRepository = liveUsage
     )
 
     private fun movieHistory(

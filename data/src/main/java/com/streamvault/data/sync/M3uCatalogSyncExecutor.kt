@@ -44,6 +44,26 @@ internal class M3uCatalogSyncExecutor(
     private val progress: (Long, ((String) -> Unit)?, String) -> Unit,
     private val sanitizeThrowableMessage: (Throwable) -> String
 ) {
+    suspend fun refreshCatalog(provider: Provider, live: Boolean, movies: Boolean, onProgress: ((String) -> Unit)? = null): SyncOutcome {
+        require(live || movies)
+        val stats = withContext(Dispatchers.IO) { importer.importPlaylist(provider, onProgress, includeLive = live, includeMovies = movies) }
+        if (stats.liveCount == 0 && stats.movieCount == 0) throw IllegalStateException("Playlist contains no supported entries for the selected sections")
+        val now = System.currentTimeMillis()
+        val metadata = syncMetadataRepository.getMetadata(provider.id) ?: SyncMetadata(provider.id)
+        syncMetadataRepository.updateMetadata(metadata.copy(
+            lastLiveSync = if (live) now else metadata.lastLiveSync,
+            lastLiveSuccess = if (live) now else metadata.lastLiveSuccess,
+            liveCount = if (live) stats.liveCount else metadata.liveCount,
+            lastMovieSync = if (movies) now else metadata.lastMovieSync,
+            lastMovieSuccess = if (movies) now else metadata.lastMovieSuccess,
+            movieCount = if (movies) stats.movieCount else metadata.movieCount
+        ))
+        val warnings = stats.warnings.toMutableList()
+        if (provider.epgUrl.isBlank()) assignPlaylistEpgSources(provider, stats, warnings)
+        return SyncOutcome(partial = warnings.isNotEmpty(), warnings = warnings.distinct(),
+            activation = SyncActivation.ACTIVATED_CATALOG)
+    }
+
     suspend fun syncFull(
         provider: Provider,
         force: Boolean,

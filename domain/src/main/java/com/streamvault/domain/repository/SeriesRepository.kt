@@ -8,19 +8,30 @@ import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.Series
 import com.streamvault.domain.model.SeriesDetailPresentationHint
 import com.streamvault.domain.model.StreamInfo
+import com.streamvault.domain.model.VodSeriesVariant
 import com.streamvault.domain.model.VodCategoryHydration
 import com.streamvault.domain.model.VodCategoryHydrationRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 interface SeriesRepository {
     fun getSeries(providerId: Long): Flow<List<Series>>
+    /** Loads only active-provider rows with the requested Trakt/TMDB identities. */
+    suspend fun getSeriesByTmdbIds(providerId: Long, tmdbIds: List<Long>): List<Series> = emptyList()
     fun getSeriesByCategory(providerId: Long, categoryId: Long): Flow<List<Series>>
     fun getSeriesByCategoryPage(providerId: Long, categoryId: Long, limit: Int, offset: Int): Flow<List<Series>>
     fun getSeriesByCategoryPreview(providerId: Long, categoryId: Long, limit: Int): Flow<List<Series>>
     fun getCategoryPreviewRows(providerId: Long, categoryIds: List<Long>, limitPerCategory: Int): Flow<Map<Long?, List<Series>>>
     fun getTopRatedPreview(providerId: Long, limit: Int): Flow<List<Series>>
     fun getFreshPreview(providerId: Long, limit: Int): Flow<List<Series>>
+    fun getFreshPreviewExcludingHiddenCategories(
+        providerId: Long,
+        hiddenCategoryIds: Set<Long>,
+        limit: Int
+    ): Flow<List<Series>> = getFreshPreview(providerId, limit).map { series ->
+        series.filterNot { item -> item.categoryId?.let(hiddenCategoryIds::contains) == true }
+    }
     fun getSeriesByIds(ids: List<Long>): Flow<List<Series>>
     fun getCategories(providerId: Long): Flow<List<Category>>
     fun getCategoryItemCounts(providerId: Long): Flow<Map<Long, Int>>
@@ -34,6 +45,8 @@ interface SeriesRepository {
     ): Result<Unit> = Result.success(Unit)
     fun searchSeries(providerId: Long, query: String): Flow<List<Series>>
     suspend fun getSeriesById(seriesId: Long): Series?
+    suspend fun getSeriesVariants(seriesId: Long): List<VodSeriesVariant> = emptyList()
+    suspend fun hasExplicitSeriesVariantSelection(seriesId: Long): Boolean = true
     suspend fun getEpisodeById(episodeId: Long): Episode?
     suspend fun getSeriesDetails(
         providerId: Long,
@@ -43,3 +56,8 @@ interface SeriesRepository {
     suspend fun getEpisodeStreamInfo(episode: Episode): Result<StreamInfo>
     suspend fun refreshSeries(providerId: Long): Result<Unit>
 }
+
+class SeriesDetailsUnavailableException(
+    message: String,
+    cause: Throwable? = null
+) : Exception(message, cause)

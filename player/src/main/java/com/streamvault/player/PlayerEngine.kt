@@ -10,8 +10,13 @@ import com.streamvault.domain.model.PlayerSurfaceMode
 import com.streamvault.domain.model.DrmScheme
 import com.streamvault.domain.model.StreamInfo
 import com.streamvault.domain.model.VideoFormat
+import com.streamvault.domain.settings.VodTrackPreferences
+import com.streamvault.domain.settings.PlaybackQualityPreferences
+import com.streamvault.domain.settings.PlaybackQualityLimit
+import com.streamvault.domain.settings.PlaybackQualityConstraintSource
+import com.streamvault.domain.settings.ScopedPlaybackQualityPreference
+import com.streamvault.domain.settings.VideoQualityIssue
 import androidx.media3.common.PlaybackException
-import androidx.media3.common.text.Cue
 import androidx.media3.datasource.HttpDataSource
 import com.streamvault.player.playback.PlaybackErrorCategory
 import com.streamvault.player.playback.PlayerErrorClassifier
@@ -21,11 +26,25 @@ import java.net.UnknownHostException
 import com.streamvault.player.timeshift.LiveTimeshiftState
 import com.streamvault.player.timeshift.TimeshiftConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class PlaybackQualityGateState(
+    val candidate: PlayerTrack,
+    val limit: PlaybackQualityLimit,
+    val issues: Set<VideoQualityIssue>,
+    val canContinueOnce: Boolean = true
+)
+
+private val emptyPlaybackQualityGateState = MutableStateFlow<PlaybackQualityGateState?>(null)
 
 const val AUDIO_VIDEO_OFFSET_MIN_MS = -2_000
 const val AUDIO_VIDEO_OFFSET_MAX_MS = 2_000
 const val AUDIO_VIDEO_OFFSET_STEP_MS = 50
+const val SUBTITLE_OFFSET_MIN_MS = -5_000
+const val SUBTITLE_OFFSET_MAX_MS = 5_000
+const val SUBTITLE_OFFSET_STEP_MS = 100
 
 const val PLAYER_TRACK_AUTO_ID = "__auto__"
 
@@ -33,6 +52,12 @@ enum class PlayerRenderSurfaceType {
     AUTO,
     SURFACE_VIEW,
     TEXTURE_VIEW
+}
+
+enum class VideoRenditionCapability {
+    ADAPTIVE_RENDITIONS,
+    SINGLE_RENDITION,
+    UNKNOWN
 }
 
 /**
@@ -44,6 +69,7 @@ interface PlayerEngine {
     val isPlaying: StateFlow<Boolean>
     val currentPosition: StateFlow<Long>
     val duration: StateFlow<Long>
+    val chapters: StateFlow<List<PlayerChapter>>
     val videoFormat: StateFlow<VideoFormat>
     val error: Flow<PlayerError?>
     val retryStatus: StateFlow<PlayerRetryStatus?>
@@ -53,9 +79,12 @@ interface PlayerEngine {
     val availableAudioTracks: StateFlow<List<PlayerTrack>>
     val availableSubtitleTracks: StateFlow<List<PlayerTrack>>
     val availableVideoTracks: StateFlow<List<PlayerTrack>>
+    val playbackQualityGate: StateFlow<PlaybackQualityGateState?>
+        get() = emptyPlaybackQualityGateState.asStateFlow()
     val playbackSpeed: StateFlow<Float>
     val audioVideoOffsetMs: StateFlow<Int>
     val audioVideoSyncEnabled: StateFlow<Boolean>
+    val subtitleOffsetMs: StateFlow<Int>
     val timeshiftState: StateFlow<LiveTimeshiftState>
     val renderSurfaceType: StateFlow<PlayerRenderSurfaceType>
 
@@ -77,12 +106,17 @@ interface PlayerEngine {
     fun setSurfaceMode(mode: PlayerSurfaceMode)
     fun setVodHttpProtocolMode(mode: VodHttpProtocolMode)
     fun setMediaSessionEnabled(enabled: Boolean)
+    /** Fullscreen display owner only. Null releases refresh matching for this engine. */
+    fun setDisplayFrameRate(frameRate: Float?) {}
+    fun setAudioFocusBypassed(bypassed: Boolean) {}
+    fun setResolutionConstrainedForMultiView(constrained: Boolean) {}
     fun setFastRetryOnTransientFailures(enabled: Boolean)
     fun setVolume(volume: Float)
     fun setMuted(muted: Boolean)
     fun setPlaybackSpeed(speed: Float)
     fun setAudioVideoSyncEnabled(enabled: Boolean)
     fun setAudioVideoOffsetMs(offsetMs: Int)
+    fun setSubtitleOffsetMs(offsetMs: Int)
     fun setAudioOutputPreference(preference: AudioOutputPreference)
     fun setCompatibilityMemoryEnabled(enabled: Boolean)
     fun clearLearnedPlaybackCompatibility()
@@ -92,14 +126,38 @@ interface PlayerEngine {
     fun pauseTimeshift()
     fun resumeTimeshift()
     fun setPreferredAudioLanguage(languageTag: String?)
+    fun setPinnedSubtitleLanguages(languages: List<String>) {}
+    fun setVodTrackPreferences(preferences: VodTrackPreferences?)
     fun setSubtitleStyle(style: PlayerSubtitleStyle)
     fun setNetworkQualityPreferences(wifiMaxHeight: Int?, ethernetMaxHeight: Int?)
+    fun setPlaybackQualityPreferences(preferences: PlaybackQualityPreferences) {
+        setNetworkQualityPreferences(
+            wifiMaxHeight = preferences.wifiLimit.maxVideoHeight,
+            ethernetMaxHeight = preferences.ethernetLimit.maxVideoHeight
+        )
+    }
+    fun setScopedPlaybackQualityPreferences(
+        providerDefault: ScopedPlaybackQualityPreference?,
+        contentPreference: ScopedPlaybackQualityPreference?,
+        temporarySelection: ScopedPlaybackQualityPreference? = null
+    ) {}
+    /** Applies one candidate-specific, source-session quality exception after explicit consent. */
+    fun continuePlaybackQualityOnce(candidateTrackId: String): Boolean = false
     fun selectAudioTrack(trackId: String)
     fun selectVideoTrack(trackId: String)
+    /** Returns false when the requested rendition is unavailable or violates an active limit. */
+    fun trySelectVideoTrack(trackId: String): Boolean {
+        selectVideoTrack(trackId)
+        return true
+    }
     fun selectSubtitleTrack(trackId: String?) // null to disable subtitles
-    fun addExternalSubtitle(subtitleUri: android.net.Uri, language: String)
-    fun setInjectedSubtitleCues(cues: List<Cue>)
-    fun clearInjectedSubtitleCues()
+    fun addExternalSubtitle(
+        subtitleUri: android.net.Uri,
+        language: String,
+        label: String? = null,
+        subtitleSource: SubtitleTrackSource? = null
+    )
+    fun setInjectedSubtitleText(text: String?)
     fun setLiveAudioTap(tap: LiveAudioTap?)
     fun clearLiveAudioTap() = setLiveAudioTap(null)
     fun release()
@@ -119,12 +177,15 @@ interface PlayerEngine {
      */
     fun setScrubbingMode(enabled: Boolean)
 
+
     /**
-     * Pre-warm the player with a stream that will likely be played next.
-     * Only the initial manifest/key-frames are fetched — no full buffering.
-     * Call with `null` to discard any preloaded data.
+     * Preload a bounded VOD or catch-up navigation window. Implementations that
+     * do not support sliding-window preloading may safely ignore this request.
      */
-    fun preload(streamInfo: StreamInfo?)
+    fun preloadWindow(window: PlayerPreloadWindow) {}
+
+    /** Clears any sliding-window preload state. */
+    fun clearPreloadWindow() = Unit
 
     fun createRenderView(
         context: Context,
@@ -173,10 +234,25 @@ data class PlayerStats(
     val videoStallCount: Int = 0,
     val lastVideoFrameAgoMs: Long = 0,
     val videoBitrate: Int = 0,
+    /** Frame rate declared by the stream/container; 0 when not declared (common for MPEG-TS). */
+    val frameRate: Float = 0f,
+    /** Nominal frame rate detected once from frame timestamps and then locked; 0 until detected. */
+    val measuredFrameRate: Float = 0f,
+    /** Running average of the whole-stream network bitrate in bps, rounded to 0.1 Mbps; 0 until measured. */
+    val measuredBitrate: Long = 0L,
+    /** Cumulative drops reported by Media3 callbacks; can trail its immediate decoder counter. */
     val droppedFrames: Int = 0,
     val width: Int = 0,
     val height: Int = 0,
     val bandwidthEstimate: Long = 0,
+    val qualityLimitHeight: Int? = null,
+    val qualityLimitBitrateBps: Long? = null,
+    val qualityPolicySources: Set<PlaybackQualityConstraintSource> = emptySet(),
+    val decoderPressureHeight: Int? = null,
+    val decoderPressureBitrateBps: Int? = null,
+    val videoRenditionCapability: VideoRenditionCapability = VideoRenditionCapability.UNKNOWN,
+    val isTimeshiftPlayback: Boolean = false,
+    val isVideoTrackFixed: Boolean = false,
     val bufferedDurationMs: Long = 0,
     val rebufferCount: Int = 0,
     val ttffMs: Long = 0
@@ -230,7 +306,14 @@ data class PlayerStats(
 sealed class PlayerError(val message: String) {
     class NetworkError(message: String) : PlayerError(message)
     class SourceError(message: String) : PlayerError(message)
-    class DecoderError(message: String) : PlayerError(message)
+    class DecoderError(message: String) : PlayerError(message) {
+        /** Stall signal emitted when opening another provider connection is intentionally suppressed. */
+        val isDeferredLiveStall: Boolean
+            get() = message.contains(
+                "Automatic recovery was not attempted to avoid opening another provider connection.",
+                ignoreCase = true
+            )
+    }
     class DrmError(message: String, val scheme: DrmScheme? = null) : PlayerError(message)
     class UnknownError(message: String) : PlayerError(message)
 
@@ -243,6 +326,7 @@ sealed class PlayerError(val message: String) {
                 PlaybackErrorCategory.FORMAT_UNSUPPORTED -> buildCodecErrorMessage(e)
                 PlaybackErrorCategory.NETWORK -> buildNetworkErrorMessage(chain)
                 PlaybackErrorCategory.HTTP_AUTH -> buildHttpErrorMessage(chain, "Access denied")
+                PlaybackErrorCategory.HTTP_NOT_FOUND -> "Stream resource not found (HTTP 404)."
                 PlaybackErrorCategory.HTTP_SERVER -> buildHttpErrorMessage(chain, "Server error")
                 PlaybackErrorCategory.PROVIDER_LIMIT ->
                     "Provider rejected playback, likely max connections or bandwidth limit (HTTP 509)."
@@ -270,6 +354,7 @@ sealed class PlayerError(val message: String) {
                 PlaybackErrorCategory.PROVIDER_LIMIT,
                 PlaybackErrorCategory.EMPTY_RESPONSE,
                 PlaybackErrorCategory.SOURCE_MALFORMED,
+                PlaybackErrorCategory.HTTP_NOT_FOUND,
                 PlaybackErrorCategory.LIVE_WINDOW -> SourceError(msg)
 
                 PlaybackErrorCategory.DECODER,

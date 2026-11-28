@@ -14,8 +14,17 @@ android {
 
     defaultConfig {
         minSdk = 25
+        buildConfigField("boolean", "STALKER_ADAPTIVE_INDEXING", "true")
+        val requestedStalkerPageConcurrency = providers.gradleProperty("stalkerIndexPageConcurrency")
+            .orNull
+            ?.toIntOrNull()
+            ?.coerceIn(1, 8)
+            ?: 8
+        buildConfigField("int", "STALKER_INDEX_PAGE_CONCURRENCY", requestedStalkerPageConcurrency.toString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+
+    buildFeatures { buildConfig = true }
 
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
@@ -24,7 +33,10 @@ android {
     }
 
     testOptions {
+        // Library instrumentation runs as its own APK on current Android.
+        targetSdk = 36
         unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
 
     lint {
@@ -92,6 +104,8 @@ dependencies {
     // Core
     implementation(libs.core.ktx)
     implementation(libs.documentfile)
+    implementation(libs.tracing)
+    implementation(libs.jcifs.ng)
 
     // Unit tests
     testImplementation(libs.junit)

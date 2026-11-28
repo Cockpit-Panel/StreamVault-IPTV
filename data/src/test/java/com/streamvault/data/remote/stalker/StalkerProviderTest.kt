@@ -6,19 +6,27 @@ import com.streamvault.data.local.dao.StalkerPortalStateDao
 import com.streamvault.data.local.dao.StalkerRemoteIdentityDao
 import com.streamvault.data.local.entity.StalkerPortalStateEntity
 import com.streamvault.data.local.entity.StalkerRemoteIdentityEntity
+import com.streamvault.data.security.CredentialCrypto
+import com.streamvault.data.provider.toTypedConfiguration
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.CatalogLayout
 import com.streamvault.domain.model.ProviderStatus
 import com.streamvault.domain.model.PlaybackTransportMode
 import com.streamvault.domain.model.Result
+import com.streamvault.domain.model.SeriesCatalogOrigin
+import com.streamvault.domain.model.VodCatalogItem
+import com.streamvault.domain.provider.GuideRequest
 import com.streamvault.domain.model.StalkerBootstrapRecipe
 import com.streamvault.domain.model.StalkerTransportGrant
 import com.streamvault.domain.model.StalkerTransportMode
 import com.streamvault.domain.model.StalkerTransportOrigin
 import java.time.Instant
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import org.junit.Before
 import org.junit.Test
+import java.util.Base64
 
 class StalkerProviderTest {
 
@@ -26,6 +34,140 @@ class StalkerProviderTest {
     fun clearSharedAuthCache() {
         StalkerProvider.clearSharedAuthCacheForTests()
         StalkerProvider.clearResolvedStreamUrlCacheForTests()
+    }
+
+    private fun categoryReuseProvider(api: StalkerApiService, key: String? = null) = StalkerProvider(
+        providerId = 7L, api = api, portalUrl = "https://portal.example.com/c/",
+        macAddress = "00:1A:79:12:34:56", deviceProfile = "MAG250", timezone = "UTC", locale = "en",
+        resolvedCategoryHandoffKey = key
+    )
+
+    @Test
+    fun coldUnifiedCategoryLookupsLoadTheCorrectCacheOnlyOnce() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodCategories = listOf(StalkerCategoryRecord("10", "Mixed"))
+        )
+        val source = categoryReuseProvider(api)
+        val category = (source.getUnifiedVodCategories() as Result.Success).data.single()
+        val before = api.vodCategoryCalls
+        val cold = categoryReuseProvider(api)
+        (1..24).map { async { cold.isWildcardCategory(ContentType.VOD, category.id) } }.awaitAll()
+        assertThat(api.vodCategoryCalls - before).isEqualTo(1)
+        cold.isWildcardCategory(ContentType.VOD, category.id)
+        assertThat(api.vodCategoryCalls - before).isEqualTo(1)
+    }
+
+    @Test
+    fun projectedCategoryDoesNotHideTheRestOfTheMovieCategoryList() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            seriesCategories = listOf(StalkerCategoryRecord("10", "Series")),
+            vodCategories = listOf(StalkerCategoryRecord("10", "Mixed"), StalkerCategoryRecord("11", "Movies"))
+        )
+        val source = categoryReuseProvider(api)
+        val remaining = (source.getVodCategories() as Result.Success).data.single { it.name == "Movies" }
+        val target = categoryReuseProvider(api)
+        val series = (target.getSeriesCategories() as Result.Success).data.single()
+        target.projectSeriesCategoryToVod(series.id)
+        assertThat(target.projectVodCategoryToSeries(remaining.id)).isNotNull()
+    }
+
+    @Test
+    fun layoutDetectionCategoriesAreConsumedOnceWithoutRepeatingDiscovery() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            seriesCategories = listOf(StalkerCategoryRecord("20", "Series"))
+        )
+        val provider = categoryReuseProvider(api)
+        assertThat((provider.authenticate() as Result.Success).data.catalogLayout).isEqualTo(CatalogLayout.SPLIT)
+        val probeCalls = api.seriesCategoryCalls
+        assertThat((provider.getSeriesCategories() as Result.Success).data.single().name).isEqualTo("Series")
+        assertThat(api.seriesCategoryCalls).isEqualTo(probeCalls)
+        provider.getSeriesCategories()
+        assertThat(api.seriesCategoryCalls).isEqualTo(probeCalls + 1)
+    }
+
+    @Test
+    fun unifiedLayoutReusesSuccessfulVodProbe() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodCategories = listOf(StalkerCategoryRecord("10", "Mixed"))
+        )
+        val provider = categoryReuseProvider(api)
+        assertThat((provider.authenticate() as Result.Success).data.catalogLayout).isEqualTo(CatalogLayout.UNIFIED_VOD)
+        val probeCalls = api.vodCategoryCalls
+        assertThat((provider.getUnifiedVodCategories() as Result.Success).data.single().name).isEqualTo("Mixed")
+        assertThat(api.vodCategoryCalls).isEqualTo(probeCalls)
+    }
+
+    @Test
+    fun categorySnapshotHandoffUsesValidatedSessionAndNormalMapping() = runTest {
+        val sourceApi = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            seriesCategories = listOf(StalkerCategoryRecord("20", "Resolved"))
+        )
+        val source = categoryReuseProvider(sourceApi)
+        source.authenticate()
+        source.handoffResolvedCategories("handoff")
+        val targetApi = FakeStalkerApiService(profile = StalkerProviderProfile(accountName = "Room"))
+        val target = categoryReuseProvider(targetApi, "handoff")
+        assertThat((target.getSeriesCategories() as Result.Success).data.single().name).isEqualTo("Resolved")
+        assertThat(targetApi.restoreSessionCalls).isEqualTo(1)
+        assertThat(targetApi.seriesCategoryCalls).isEqualTo(0)
+        target.invalidateAuthentication()
+        target.getSeriesCategories()
+        assertThat(targetApi.seriesCategoryCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun categoryHandoffSurvivesNewProviderIdThroughExistingPersistedSession() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            seriesCategories = listOf(StalkerCategoryRecord("20", "Resolved"))
+        )
+        val source = StalkerProvider(
+            providerId = 0L, api = api, portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56", deviceProfile = "MAG250", timezone = "UTC", locale = "en"
+        )
+        val resolved = (source.authenticate() as Result.Success).data.copy(id = 25L, stalkerConfigurationGeneration = 1L)
+        val config = resolved.toTypedConfiguration()
+        val key = StalkerResolvedCategoryHandoff.key(25L, 1L, config as com.streamvault.domain.model.StalkerConfig)
+        val store = StalkerPortalStateStore(FakePortalStateDao(), TestCredentialCrypto())
+        val (session, profile) = source.validatedAuthenticationSnapshot()!!
+        store.recordAuthentication(25L, session, profile, configurationGeneration = 1L)
+        source.handoffResolvedCategories(key)
+        val targetApi = FakeStalkerApiService(profile = StalkerProviderProfile(accountName = "Room"))
+        val target = StalkerProvider(
+            providerId = 25L, api = targetApi, portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56", deviceProfile = "MAG250", timezone = "UTC", locale = "en",
+            configurationGeneration = 1L, portalStateStore = store, catalogLayoutHint = resolved.catalogLayout,
+            catalogLayoutDetectionVersionHint = resolved.catalogLayoutDetectionVersion,
+            resolvedCategoryHandoffKey = key
+        )
+        assertThat(target.authenticate()).isInstanceOf(Result.Success::class.java)
+        assertThat((target.getSeriesCategories() as Result.Success).data.single().name).isEqualTo("Resolved")
+        assertThat(targetApi.authenticateCalls).isEqualTo(0)
+        assertThat(targetApi.seriesCategoryCalls).isEqualTo(0)
+    }
+
+    @Test
+    fun categoryLookupPreservesFirstMatchWhenIdAndNameDisagree() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            liveCategoryResults = ArrayDeque(listOf(Result.success(listOf(
+                StalkerCategoryRecord("10", "News"), StalkerCategoryRecord("20", "Sports"),
+                StalkerCategoryRecord("30", "SPORTS")
+            )))),
+            liveStreams = listOf(
+                StalkerItemRecord("1", "Channel", categoryId = "20", categoryName = "NEWS", cmd = "ffmpeg http://localhost/ch/1_"),
+                StalkerItemRecord("2", "Channel", categoryId = "30", categoryName = "sports", cmd = "ffmpeg http://localhost/ch/2_")
+            )
+        )
+        val provider = categoryReuseProvider(api)
+        provider.getLiveCategories()
+        val rows = (provider.getLiveStreams() as Result.Success).data
+        assertThat(rows.map { it.categoryName }).containsExactly("News", "Sports").inOrder()
     }
 
     @Test
@@ -41,6 +183,176 @@ class StalkerProviderTest {
         )
 
         assertThat(page.isComplete).isFalse()
+    }
+
+    @Test
+    fun getLiveStreams_resolves_bare_filename_logo_against_portal_install_root() = runTest {
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = FakeStalkerApiService(
+                profile = StalkerProviderProfile(accountName = "Room"),
+                liveStreams = listOf(
+                    StalkerItemRecord(
+                        id = "536",
+                        name = "News One",
+                        cmd = "ffmpeg http://localhost/ch/536_",
+                        streamUrl = "http://localhost/ch/536_",
+                        logoUrl = "536.png"
+                    )
+                )
+            ),
+            portalUrl = "http://portal.example/stalker_portal/server/load.php",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.getLiveStreams()
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.single().logoUrl)
+            .isEqualTo("http://portal.example/stalker_portal/misc/logos/120/536.png")
+    }
+
+    @Test
+    fun shortEpgRequest_triesXmlKeyWhenNumericPortalKeyIsEmpty() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            shortEpgByChannel = mapOf(
+                "42" to emptyList(),
+                "xml.channel" to listOf(
+                    StalkerProgramRecord(
+                        id = "1",
+                        channelId = "xml.channel",
+                        title = "Guide entry",
+                        description = "",
+                        startTimeMillis = 1_000L,
+                        endTimeMillis = 2_000L
+                    )
+                )
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.getShortEpg(GuideRequest(streamId = 42L, epgChannelId = "xml.channel"))
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat((result as Result.Success).data.single().title).isEqualTo("Guide entry")
+    }
+
+    @Test
+    fun shortEpgRequest_prefersNumericPortalKeyWhenItHasPrograms() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            shortEpgByChannel = mapOf(
+                "42" to listOf(
+                    StalkerProgramRecord(
+                        id = "1",
+                        channelId = "42",
+                        title = "Numeric guide entry",
+                        description = "",
+                        startTimeMillis = 1_000L,
+                        endTimeMillis = 2_000L
+                    )
+                ),
+                "xml.channel" to listOf(
+                    StalkerProgramRecord(
+                        id = "2",
+                        channelId = "xml.channel",
+                        title = "XML guide entry",
+                        description = "",
+                        startTimeMillis = 1_000L,
+                        endTimeMillis = 2_000L
+                    )
+                )
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.getShortEpg(GuideRequest(streamId = 42L, epgChannelId = "xml.channel"))
+
+        assertThat((result as Result.Success).data.single().title).isEqualTo("Numeric guide entry")
+        assertThat(api.shortEpgCalls).containsExactly("42")
+    }
+
+    @Test
+    fun shortEpgRequest_preservesNumericErrorWhenXmlFallbackIsEmpty() = runTest {
+        val numericFailure = Result.error(
+            message = "temporary portal failure",
+            exception = IllegalStateException("temporary portal failure")
+        )
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            shortEpgResultsByChannel = mapOf(
+                "42" to numericFailure,
+                "xml.channel" to Result.success(emptyList())
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.getShortEpg(GuideRequest(streamId = 42L, epgChannelId = "xml.channel"))
+
+        assertThat(result).isInstanceOf(Result.Error::class.java)
+        assertThat((result as Result.Error).message).isEqualTo("temporary portal failure")
+        assertThat(api.shortEpgCalls).containsExactly("42", "xml.channel").inOrder()
+    }
+
+    @Test
+    fun fullEpgRequest_usesNumericPortalKey() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            epgByChannel = mapOf(
+                "42" to listOf(
+                    StalkerProgramRecord(
+                        id = "1",
+                        channelId = "42",
+                        title = "Full guide entry",
+                        description = "",
+                        startTimeMillis = 1_000L,
+                        endTimeMillis = 2_000L
+                    )
+                )
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.getEpg(GuideRequest(streamId = 42L, epgChannelId = "xml.channel"))
+
+        assertThat((result as Result.Success).data.single().title).isEqualTo("Full guide entry")
+        assertThat(api.epgCalls).containsExactly("42")
     }
 
     @Test
@@ -225,6 +537,95 @@ class StalkerProviderTest {
     }
 
     @Test
+    fun splitVodPage_keepsMixedOrder_andMarksVodDerivedSeries() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodCategories = listOf(StalkerCategoryRecord("124", "Mixed")),
+            vodPageItems = listOf(
+                StalkerItemRecord(
+                    id = "100",
+                    name = "Movie A",
+                    streamUrl = "https://cdn.example.com/movie-a.mp4",
+                    isSeries = false
+                ),
+                StalkerItemRecord(
+                    id = "200",
+                    name = "Derived Series",
+                    streamUrl = "https://cdn.example.com/series.mp4",
+                    isSeries = true
+                ),
+                StalkerItemRecord(
+                    id = "300",
+                    name = "Movie B",
+                    streamUrl = "https://cdn.example.com/movie-b.mp4",
+                    isSeries = false
+                )
+            )
+        )
+        val provider = categoryReuseProvider(api)
+        val movieCategory = (provider.getVodCategories() as Result.Success).data.single()
+        val seriesCategoryId = checkNotNull(provider.projectVodCategoryToSeries(movieCategory.id))
+
+        val page = (provider.getSplitVodPage(movieCategory.id, seriesCategoryId, 1) as Result.Success).data
+
+        assertThat(page.items.map { it.rawItemId }).containsExactly("100", "200", "300").inOrder()
+        assertThat(page.items.map { entry ->
+            when (entry.item) {
+                is VodCatalogItem.MovieItem -> "movie"
+                is VodCatalogItem.SeriesItem -> "series"
+            }
+        }).containsExactly("movie", "series", "movie").inOrder()
+        val derivedSeries = (page.items[1].item as VodCatalogItem.SeriesItem).series
+        assertThat(derivedSeries.categoryId).isEqualTo(seriesCategoryId)
+        assertThat(derivedSeries.catalogOrigin).isEqualTo(SeriesCatalogOrigin.VOD_DERIVED)
+    }
+
+    @Test
+    fun seriesPage_fallsBackToVodItemsMarkedAsSeries_whenNativePageIsEmpty() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodItems = listOf(
+                StalkerItemRecord(
+                    id = "100",
+                    name = "Movie",
+                    streamUrl = "https://cdn.example.com/movie.mp4",
+                    isSeries = false
+                ),
+                StalkerItemRecord(
+                    id = "200",
+                    name = "Derived Series",
+                    streamUrl = "https://cdn.example.com/series.mp4",
+                    isSeries = true
+                )
+            ),
+            vodPageItems = listOf(
+                StalkerItemRecord(
+                    id = "100",
+                    name = "Movie",
+                    streamUrl = "https://cdn.example.com/movie.mp4",
+                    isSeries = false
+                ),
+                StalkerItemRecord(
+                    id = "200",
+                    name = "Derived Series",
+                    streamUrl = "https://cdn.example.com/series.mp4",
+                    isSeries = true
+                )
+            )
+        )
+        val provider = categoryReuseProvider(api)
+
+        val page = (provider.getSeriesListPage(categoryId = null, page = 1) as Result.Success).data
+
+        assertThat(page.items.map { it.name }).containsExactly("Derived Series")
+        assertThat(page.items.single().catalogOrigin).isEqualTo(SeriesCatalogOrigin.VOD_DERIVED)
+
+        val listed = (provider.getSeriesList(categoryId = null) as Result.Success).data
+        assertThat(listed.map { it.name }).containsExactly("Derived Series")
+        assertThat(listed.single().catalogOrigin).isEqualTo(SeriesCatalogOrigin.VOD_DERIVED)
+    }
+
+    @Test
     fun unifiedVodPage_keepsMixedProviderOrder_andDefaultsMissingMarkerToMovie() = runTest {
         val api = FakeStalkerApiService(
             profile = StalkerProviderProfile(accountName = "Room"),
@@ -263,6 +664,38 @@ class StalkerProviderTest {
         }).containsExactly(category.id, category.id, category.id)
         assertThat(page.page).isEqualTo(1)
         assertThat(page.isComplete).isTrue()
+    }
+
+    @Test
+    fun searchVodPage_forwardsQuery_andKeepsMixedResults() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodPageItems = listOf(
+                StalkerItemRecord(
+                    id = "100",
+                    name = "Movie",
+                    streamUrl = "https://cdn.example.com/movie.mp4",
+                    isSeries = false
+                ),
+                StalkerItemRecord(id = "200", name = "Series", isSeries = true)
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 15,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:62",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.searchVodPage("  mix  ", 1)
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(api.lastVodSearchQuery).isEqualTo("mix")
+        assertThat((result as Result.Success).data.items.map { it.rawItemId })
+            .containsExactly("100", "200").inOrder()
     }
 
     @Test
@@ -333,7 +766,7 @@ class StalkerProviderTest {
     @Test
     fun authenticate_recovers_when_saved_endpoint_and_recipe_are_cooling_down() = runTest {
         val dao = FakePortalStateDao()
-        val stateStore = StalkerPortalStateStore(dao)
+        val stateStore = StalkerPortalStateStore(dao, TestCredentialCrypto())
         dao.upsert(
             StalkerPortalStateEntity(
                 providerId = 7L,
@@ -413,6 +846,116 @@ class StalkerProviderTest {
         assertThat(firstProvider.authenticate()).isInstanceOf(Result.Success::class.java)
         assertThat(secondProvider.authenticate()).isInstanceOf(Result.Success::class.java)
 
+        assertThat(api.authenticateCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun authenticate_reusesSessionAcrossInstancesWithDifferentLearnedHints() = runTest {
+        val activationApi = FakeStalkerApiService(profile = StalkerProviderProfile(accountName = "Room"))
+        val syncApi = FakeStalkerApiService(profile = StalkerProviderProfile(accountName = "Room"))
+        val activation = StalkerProvider(
+            providerId = 21,
+            api = activationApi,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        assertThat(activation.authenticate()).isInstanceOf(Result.Success::class.java)
+
+        val sync = StalkerProvider(
+            providerId = 21,
+            api = syncApi,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            portalFingerprintHint = com.streamvault.domain.model.StalkerPortalFingerprint.STRICT_MAG,
+            magPresetHint = com.streamvault.domain.model.StalkerMagPreset.MAG254_STRICT,
+            bootstrapRecipeHint = StalkerBootstrapRecipe.STRICT_MAG,
+            endpointPreferenceHint = com.streamvault.domain.model.StalkerEndpointPreference.SERVER_LOAD,
+            cookieModeHint = com.streamvault.domain.model.StalkerCookieMode.BOTH,
+            deviceProfile = "MAG254",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        assertThat(sync.authenticate()).isInstanceOf(Result.Success::class.java)
+        assertThat(activationApi.authenticateCalls).isEqualTo(1)
+        assertThat(syncApi.authenticateCalls).isEqualTo(0)
+        assertThat(syncApi.restoreSessionCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun authenticate_resumesPersistedSessionAfterProcessRestartWithoutHandshake() = runTest {
+        val dao = FakePortalStateDao()
+        val store = StalkerPortalStateStore(dao, TestCredentialCrypto())
+        val api = FakeStalkerApiService(profile = StalkerProviderProfile(accountName = "Room"))
+        val first = StalkerProvider(
+            providerId = 22,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en",
+            portalStateStore = store
+        )
+
+        assertThat(first.authenticate()).isInstanceOf(Result.Success::class.java)
+        assertThat(api.authenticateCalls).isEqualTo(1)
+
+        StalkerProvider.clearSharedAuthCacheForTests()
+        val restarted = StalkerProvider(
+            providerId = 22,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            portalFingerprintHint = com.streamvault.domain.model.StalkerPortalFingerprint.STRICT_MAG,
+            deviceProfile = "MAG254",
+            timezone = "UTC",
+            locale = "en",
+            portalStateStore = store
+        )
+
+        assertThat(restarted.authenticate()).isInstanceOf(Result.Success::class.java)
+        assertThat(api.authenticateCalls).isEqualTo(1)
+        assertThat(api.restoreSessionCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun authenticate_skipsEndpointRepairRetryWhenThrottled() = runTest {
+        val dao = FakePortalStateDao()
+        val store = StalkerPortalStateStore(dao, TestCredentialCrypto())
+        store.recordAuthentication(
+            providerId = 23,
+            session = StalkerSession(
+                loadUrl = "https://portal.example.com/server/load.php",
+                portalReferer = "https://portal.example.com/c/",
+                token = "stale-token"
+            ),
+            profile = StalkerProviderProfile(accountName = "Room"),
+            configurationGeneration = 0L
+        )
+        store.clearResumableAuth(23)
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            authenticationError = StalkerApiError.RateLimited()
+        )
+        val provider = StalkerProvider(
+            providerId = 23,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG250",
+            timezone = "UTC",
+            locale = "en",
+            portalStateStore = store
+        )
+
+        val result = provider.authenticate()
+
+        assertThat(result).isInstanceOf(Result.Error::class.java)
         assertThat(api.authenticateCalls).isEqualTo(1)
     }
 
@@ -575,6 +1118,39 @@ class StalkerProviderTest {
     }
 
     @Test
+    fun vodPagingRequestsOneBasedPagesWithoutSamplingPageZero() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodPageResultsByPage = mapOf(
+                0 to stalkerVodPage(0, "last", "Last page"),
+                1 to stalkerVodPage(1, "first", "First page"),
+                2 to stalkerVodPage(2, "second", "Second page")
+            )
+        )
+        val provider = categoryReuseProvider(api)
+        val first = provider.getVodStreamsPage(categoryId = null, page = 1) as Result.Success
+        val second = provider.getVodStreamsPage(categoryId = null, page = 2) as Result.Success
+        assertThat(first.data.items.single().name).isEqualTo("First page")
+        assertThat(second.data.items.single().name).isEqualTo("Second page")
+        assertThat(api.vodPageRequests).containsExactly(1, 2).inOrder()
+    }
+
+    private fun stalkerVodPage(page: Int, id: String, title: String) = StalkerPagedItems(
+        items = listOf(
+            StalkerItemRecord(
+                id = id,
+                name = title,
+                cmd = "ffmpeg http://cdn.example.com/$id.mp4"
+            )
+        ),
+        page = page,
+        totalPages = 3,
+        pageSize = 1,
+        advertisedTotalItems = 3,
+        advertisedTotalPages = 3
+    )
+
+    @Test
     fun getSeriesListPage_preservesRequestedCategoryWhenOnlyReverseIdentityIsCached() = runTest {
         val resolver = StalkerRemoteIdentityResolver(FakeIdentityDao(), DirectTransactionRunner)
         resolver.resolveAll(7L, ContentType.SERIES, listOf("30"))
@@ -604,6 +1180,58 @@ class StalkerProviderTest {
         val series = (result as Result.Success).data.items.single()
         assertThat(series.categoryId).isEqualTo(30L)
         assertThat(series.categoryName).isEqualTo("Drama")
+    }
+
+    @Test
+    fun unifiedBulkPagePreservesMovieAndSeriesCategories() = runTest {
+        val source = categoryReuseProvider(FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodCategories = listOf(StalkerCategoryRecord("*", "All"), StalkerCategoryRecord("10", "Mixed")),
+            vodPageItems = listOf(
+                StalkerItemRecord(id = "1", name = "Movie", categoryId = "10", cmd = "http://cdn.example.com/1.mp4"),
+                StalkerItemRecord(id = "2", name = "Series", categoryId = "10", isSeries = true)
+            )
+        ))
+        val categories = (source.getUnifiedVodCategories() as Result.Success).data
+        val result = source.getUnifiedVodPageUsingItemCategories(categories.first().id, 1) as Result.Success
+        assertThat(result.data.items.map { entry -> when (val item = entry.item) {
+            is VodCatalogItem.MovieItem -> item.movie.categoryId
+            is VodCatalogItem.SeriesItem -> item.series.categoryId
+        } }).containsExactly(categories.last().id, categories.last().id)
+    }
+
+    @Test
+    fun nativeSeriesBulkPagePreservesEachItemsCategory() = runTest {
+        val source = categoryReuseProvider(FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            seriesCategories = listOf(StalkerCategoryRecord("*", "All"), StalkerCategoryRecord("10", "Series")),
+            seriesPageItems = listOf(StalkerItemRecord(id = "2", name = "Series", categoryId = "10", isSeries = true))
+        ))
+        val categories = (source.getSeriesCategories() as Result.Success).data
+        val result = source.getNativeSeriesListPageUsingItemCategories(categories.first().id, 1) as Result.Success
+        assertThat(result.data.items.single().categoryId).isEqualTo(categories.last().id)
+    }
+
+    @Test
+    fun categoryMappingsSurviveLargeLiveIdentityCacheEviction() = runTest {
+        val resolver = StalkerRemoteIdentityResolver(FakeIdentityDao(), DirectTransactionRunner)
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            liveStreams = (1..5_000).map {
+                StalkerItemRecord(id = "$it", name = "Channel $it", categoryId = "10", cmd = "http://cdn.example.com/$it.ts")
+            },
+            vodCategories = (1..600).map { StalkerCategoryRecord("$it", "Movies $it") },
+            seriesCategories = listOf(StalkerCategoryRecord("20", "Series"))
+        )
+        val provider = StalkerProvider(
+            providerId = 7, api = api, portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56", deviceProfile = "MAG250", timezone = "UTC", locale = "en",
+            identityResolver = resolver
+        )
+        provider.streamLiveStreams { }
+        val categories = (provider.getVodCategories() as Result.Success).data
+        assertThat(categories.map { it.id }).containsExactlyElementsIn((1L..600L).toList()).inOrder()
+        categories.forEach { assertThat(provider.projectVodCategoryToSeries(it.id)).isNotNull() }
     }
 
     @Test
@@ -1041,6 +1669,204 @@ class StalkerProviderTest {
     }
 
     @Test
+    fun resolvePlaybackInfo_preserves_existing_movie_resolution_without_file_lookup() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodFiles = listOf(StalkerItemRecord(id = "3199303", name = "4K"))
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG322",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.resolvePlaybackInfo(
+            kind = StalkerStreamKind.MOVIE,
+            descriptor = checkNotNull(
+                buildStalkerPlaybackDescriptor(primaryCmd = "/media/568068.mpg")
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(api.vodFileLookupCalls).isEmpty()
+        assertThat(api.createLinkCmds).containsExactly("/media/568068.mpg")
+    }
+
+    @Test
+    fun resolvePlaybackInfo_uses_file_lookup_after_bare_movie_reports_nothing_to_play() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            createLinkResultsByCmd = mapOf(
+                "/media/568068.mpg" to Result.error(
+                    "nothing_to_play",
+                    StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
+                ),
+                "/media/file_3199303.mpg" to Result.success("http://cdn.example.com/movie.m3u8")
+            ),
+            vodFiles = listOf(StalkerItemRecord(id = "3199303", name = "4K"))
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG322",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.resolvePlaybackInfo(
+            kind = StalkerStreamKind.MOVIE,
+            descriptor = checkNotNull(
+                buildStalkerPlaybackDescriptor(primaryCmd = "/media/568068.mpg")
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(api.vodFileLookupCalls).containsExactly("568068")
+        assertThat(api.createLinkCmds)
+            .containsExactly("/media/568068.mpg", "/media/file_3199303.mpg")
+            .inOrder()
+        assertThat((result as Result.Success).data.url)
+            .isEqualTo("http://cdn.example.com/movie.m3u8")
+    }
+
+    @Test
+    fun resolvePlaybackInfo_continues_through_failed_file_rows() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            createLinkResultsByCmd = mapOf(
+                "/media/568068.mpg" to Result.error(
+                    "nothing_to_play",
+                    StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
+                ),
+                "/media/file_3199303.mpg" to Result.error(
+                    "nothing_to_play",
+                    StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
+                ),
+                "/media/file_3199304.mpg" to Result.success("http://cdn.example.com/movie.m3u8")
+            ),
+            vodFiles = listOf(
+                StalkerItemRecord(id = "3199303", name = "Broken 4K"),
+                StalkerItemRecord(id = "3199303", name = "Duplicate Broken 4K"),
+                StalkerItemRecord(id = "3199304", name = "Working 4K")
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG322",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.resolvePlaybackInfo(
+            kind = StalkerStreamKind.MOVIE,
+            descriptor = checkNotNull(
+                buildStalkerPlaybackDescriptor(primaryCmd = "/media/568068.mpg")
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(api.createLinkCmds)
+            .containsExactly(
+                "/media/568068.mpg",
+                "/media/file_3199303.mpg",
+                "/media/file_3199304.mpg"
+            )
+            .inOrder()
+    }
+
+    @Test
+    fun resolvePlaybackInfo_keeps_legacy_variants_before_file_fallback() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            createLinkResultsByCmd = mapOf(
+                "/media/568068.mpg" to Result.error(
+                    "nothing_to_play",
+                    StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
+                ),
+                "/media/legacy-568068.mpg" to Result.success("http://cdn.example.com/legacy.m3u8"),
+                "/media/file_3199303.mpg" to Result.success("http://cdn.example.com/file.m3u8")
+            ),
+            vodFiles = listOf(StalkerItemRecord(id = "3199303", name = "4K"))
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG322",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.resolvePlaybackInfo(
+            kind = StalkerStreamKind.MOVIE,
+            descriptor = checkNotNull(
+                buildStalkerPlaybackDescriptor(
+                    primaryCmd = "/media/568068.mpg",
+                    alternateCommands = listOf("legacy" to "/media/legacy-568068.mpg")
+                )
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Success::class.java)
+        assertThat(api.createLinkCmds)
+            .containsExactly("/media/568068.mpg", "/media/legacy-568068.mpg")
+            .inOrder()
+    }
+
+    @Test
+    fun resolvePlaybackInfo_retries_authentication_when_file_lookup_is_unauthorized() = runTest {
+        val api = FakeStalkerApiService(
+            profile = StalkerProviderProfile(accountName = "Room"),
+            vodFilesResult = Result.error(
+                "Portal token is invalid",
+                StalkerApiError.Authorization("Portal token is invalid", portalReason = "not_valid_token")
+            ),
+            createLinkResultsByCmd = mapOf(
+                "/media/568068.mpg" to Result.error(
+                    "nothing_to_play",
+                    StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
+                )
+            )
+        )
+        val provider = StalkerProvider(
+            providerId = 7,
+            api = api,
+            portalUrl = "https://portal.example.com/c/",
+            macAddress = "00:1A:79:12:34:56",
+            deviceProfile = "MAG322",
+            timezone = "UTC",
+            locale = "en"
+        )
+
+        val result = provider.resolvePlaybackInfo(
+            kind = StalkerStreamKind.MOVIE,
+            descriptor = StalkerPlaybackDescriptor(
+                primaryMode = StalkerPlaybackMode.MULTI_CMD,
+                candidates = listOf(
+                    StalkerCommandVariant(
+                        cmd = "/media/568068.mpg",
+                        playbackMode = StalkerPlaybackMode.LOCALHOST_CMD
+                    )
+                )
+            )
+        )
+
+        assertThat(result).isInstanceOf(Result.Error::class.java)
+        assertThat(api.authenticateCalls).isEqualTo(2)
+        assertThat(api.vodFileLookupCalls).containsExactly("568068", "568068")
+    }
+
+    @Test
     fun authenticate_persists_effective_learned_mag_identity() = runTest {
         val provider = StalkerProvider(
             providerId = 7,
@@ -1124,14 +1950,33 @@ class StalkerProviderTest {
         private val seriesCategoriesResult: Result<List<StalkerCategoryRecord>>? = null,
         private val vodPageItems: List<StalkerItemRecord> = emptyList(),
         private val seriesPageItems: List<StalkerItemRecord> = emptyList(),
-        private var authenticationFailuresBeforeSuccess: Int = 0
-    ) : StalkerApiService {
+        private val vodItems: List<StalkerItemRecord> = emptyList(),
+        private val shortEpgByChannel: Map<String, List<StalkerProgramRecord>> = emptyMap(),
+        private val shortEpgResultsByChannel: Map<String, Result<List<StalkerProgramRecord>>> = emptyMap(),
+        private val epgByChannel: Map<String, List<StalkerProgramRecord>> = emptyMap(),
+        private var authenticationFailuresBeforeSuccess: Int = 0,
+        private val authenticationError: Throwable? = null,
+        private val vodFiles: List<StalkerItemRecord> = emptyList(),
+        private val vodFilesResult: Result<List<StalkerItemRecord>>? = null,
+        private val createLinkResultsByCmd: Map<String, Result<String>> = emptyMap(),
+        private val vodPageResultsByPage: Map<Int, StalkerPagedItems> = emptyMap()
+    ) : StalkerApiService, StalkerRawVodPageApi {
         var createLinkCalls: Int = 0
             private set
+        var seriesCategoryCalls: Int = 0
+        var vodCategoryCalls: Int = 0
         var authenticateCalls: Int = 0
+            private set
+        var restoreSessionCalls: Int = 0
             private set
         var lastAuthenticateProfile: StalkerDeviceProfile? = null
             private set
+        val shortEpgCalls: MutableList<String> = mutableListOf()
+        val epgCalls: MutableList<String> = mutableListOf()
+        val vodFileLookupCalls: MutableList<String> = mutableListOf()
+        val vodPageRequests: MutableList<Int> = mutableListOf()
+        val createLinkCmds: MutableList<String> = mutableListOf()
+        var lastVodSearchQuery: String? = null
 
         override suspend fun authenticate(profile: StalkerDeviceProfile): Result<Pair<StalkerSession, StalkerProviderProfile>> {
             authenticateCalls += 1
@@ -1139,6 +1984,9 @@ class StalkerProviderTest {
             if (authenticationFailuresBeforeSuccess > 0) {
                 authenticationFailuresBeforeSuccess -= 1
                 return Result.error("authentication failed")
+            }
+            authenticationError?.let { error ->
+                return Result.error(error.message.orEmpty(), error)
             }
             return Result.success(
                 StalkerSession(
@@ -1172,25 +2020,69 @@ class StalkerProviderTest {
         override suspend fun getVodCategories(
             session: StalkerSession,
             profile: StalkerDeviceProfile
-        ) = vodCategoriesResult ?: Result.success(vodCategories)
+        ): Result<List<StalkerCategoryRecord>> {
+            vodCategoryCalls++
+            return vodCategoriesResult ?: Result.success(vodCategories)
+        }
 
         override suspend fun getVodStreams(
             session: StalkerSession,
             profile: StalkerDeviceProfile,
             categoryId: String?
-        ) = Result.success(emptyList<StalkerItemRecord>())
+        ) = Result.success(vodItems)
 
         override suspend fun getVodStreamsPage(
             session: StalkerSession,
             profile: StalkerDeviceProfile,
             categoryId: String?,
             page: Int
-        ) = Result.success(StalkerPagedItems(vodPageItems, page, page, vodPageItems.size))
+        ): Result<StalkerPagedItems> {
+            vodPageRequests += page
+            return Result.success(vodPageResultsByPage[page]?.copy(page = page)
+                ?: StalkerPagedItems(vodPageItems, page, page, vodPageItems.size))
+        }
+
+        override suspend fun getVodStreamsPage(
+            session: StalkerSession,
+            profile: StalkerDeviceProfile,
+            categoryId: String?,
+            page: Int,
+            searchQuery: String?
+        ) = run {
+            lastVodSearchQuery = searchQuery
+            vodPageRequests += page
+            Result.success(vodPageResultsByPage[page]?.copy(page = page)
+                ?: StalkerPagedItems(vodPageItems, page, page, vodPageItems.size))
+        }
+
+        override suspend fun getVodStreamsPageAtPortalPage(
+            session: StalkerSession,
+            profile: StalkerDeviceProfile,
+            categoryId: String?,
+            portalPage: Int,
+            searchQuery: String?
+        ): Result<StalkerPagedItems> = if (searchQuery == null) {
+            getVodStreamsPage(session, profile, categoryId, portalPage)
+        } else {
+            getVodStreamsPage(session, profile, categoryId, portalPage, searchQuery)
+        }
+
+        override suspend fun getVodFiles(
+            session: StalkerSession,
+            profile: StalkerDeviceProfile,
+            movieId: String
+        ): Result<List<StalkerItemRecord>> {
+            vodFileLookupCalls += movieId
+            return vodFilesResult ?: Result.success(vodFiles)
+        }
 
         override suspend fun getSeriesCategories(
             session: StalkerSession,
             profile: StalkerDeviceProfile
-        ) = seriesCategoriesResult ?: Result.success(seriesCategories)
+        ): Result<List<StalkerCategoryRecord>> {
+            seriesCategoryCalls++
+            return seriesCategoriesResult ?: Result.success(seriesCategories)
+        }
 
         override suspend fun getSeries(
             session: StalkerSession,
@@ -1221,13 +2113,20 @@ class StalkerProviderTest {
             profile: StalkerDeviceProfile,
             channelId: String,
             limit: Int
-        ) = Result.success(emptyList<StalkerProgramRecord>())
+        ): Result<List<StalkerProgramRecord>> {
+            shortEpgCalls += channelId
+            return shortEpgResultsByChannel[channelId]
+                ?: Result.success(shortEpgByChannel[channelId].orEmpty())
+        }
 
         override suspend fun getEpg(
             session: StalkerSession,
             profile: StalkerDeviceProfile,
             channelId: String
-        ) = Result.success(emptyList<StalkerProgramRecord>())
+        ): Result<List<StalkerProgramRecord>> {
+            epgCalls += channelId
+            return Result.success(epgByChannel[channelId].orEmpty())
+        }
 
         override suspend fun getBulkEpg(
             session: StalkerSession,
@@ -1260,10 +2159,15 @@ class StalkerProviderTest {
             archiveEndSeconds: Long?
         ): Result<String> {
             createLinkCalls += 1
-            return Result.success(createLinkUrl)
+            createLinkCmds += cmd
+            return createLinkResultsByCmd[cmd] ?: Result.success(createLinkUrl)
         }
 
         override fun currentCookieHeader(session: StalkerSession): String = currentCookieHeader
+
+        override fun restoreSession(session: StalkerSession, profile: StalkerDeviceProfile) {
+            restoreSessionCalls += 1
+        }
     }
 
     private class FakePortalStateDao : StalkerPortalStateDao {
@@ -1276,6 +2180,14 @@ class StalkerProviderTest {
         }
 
         override suspend fun invalidate(providerId: Long): Int = if (rows.remove(providerId) != null) 1 else 0
+    }
+
+    private class TestCredentialCrypto : CredentialCrypto {
+        override fun encryptIfNeeded(value: String): String =
+            "enc:test:" + Base64.getEncoder().encodeToString(value.toByteArray(Charsets.UTF_8))
+
+        override fun decryptIfNeeded(value: String): String =
+            String(Base64.getDecoder().decode(value.removePrefix("enc:test:")), Charsets.UTF_8)
     }
 
     @Test
@@ -1369,6 +2281,19 @@ class StalkerProviderTest {
 
     private class FakeIdentityDao : StalkerRemoteIdentityDao {
         private val rows = mutableListOf<StalkerRemoteIdentityEntity>()
+
+        override suspend fun getByRawIds(providerId: Long, contentType: String, rawIds: List<String>) =
+            rows.filter { it.providerId == providerId && it.contentType.name == contentType && it.rawId in rawIds }
+
+        override suspend fun getBySurrogateIds(providerId: Long, contentType: String, surrogateIds: List<Long>) =
+            rows.filter { it.providerId == providerId && it.contentType.name == contentType && it.surrogateId in surrogateIds }
+
+        override suspend fun insertAll(entities: List<StalkerRemoteIdentityEntity>): List<Long> =
+            entities.map { entity ->
+                if (rows.any { it.providerId == entity.providerId && it.contentType == entity.contentType &&
+                        (it.rawId == entity.rawId || it.surrogateId == entity.surrogateId) }) -1L
+                else { insert(entity); rows.size.toLong() }
+            }
 
         override suspend fun getByRawId(providerId: Long, contentType: String, rawId: String) =
             rows.firstOrNull { row ->

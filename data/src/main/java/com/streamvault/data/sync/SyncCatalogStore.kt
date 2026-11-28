@@ -5,6 +5,7 @@ import com.streamvault.data.local.DatabaseTransactionRunner
 import com.streamvault.data.local.dao.CatalogSyncDao
 import com.streamvault.data.local.dao.CategoryDao
 import com.streamvault.data.local.dao.ChannelDao
+import com.streamvault.data.local.dao.M3uChannelStageCursor
 import com.streamvault.data.local.dao.MovieDao
 import com.streamvault.data.local.dao.SeriesDao
 import com.streamvault.data.local.dao.TmdbIdentityDao
@@ -17,6 +18,7 @@ import com.streamvault.data.local.entity.MovieImportStageEntity
 import com.streamvault.data.local.entity.SeriesEntity
 import com.streamvault.data.local.entity.SeriesImportStageEntity
 import com.streamvault.data.local.entity.TmdbIdentityEntity
+import com.streamvault.data.parser.M3uPlaybackMetadataCodec
 import com.streamvault.data.remote.xtream.XtreamStreamKind
 import com.streamvault.data.remote.xtream.XtreamUrlFactory
 import com.streamvault.domain.model.ContentType
@@ -41,6 +43,9 @@ internal class SyncCatalogStore(
     companion object {
         private const val TAG = "SyncCatalogStore"
         private const val STAGE_BATCH_SIZE = 500
+        private const val CATEGORY_SCOPE_QUERY_CHUNK_SIZE = 400
+        private val TEXT_WHITESPACE = Regex("\\s+")
+        private const val HEX_DIGITS = "0123456789abcdef"
     }
 
     data class StagedLiveImportState(
@@ -162,7 +167,36 @@ internal class SyncCatalogStore(
                 categories?.let { timed(providerId, "category-staging") { stageCategories(providerId, sessionId, it) } }
                 categories?.let { timed(providerId, "category-commit") { applyCategories(providerId, sessionId, "LIVE") } }
                 timed(providerId, "channel-insert-update-delete") { applyChannels(providerId, sessionId) }
-                timed(providerId, "channel-fts-rebuild") { catalogSyncDao.rebuildChannelFts() }
+                // Room's content-sync triggers update search for these changed rows.
+                afterCatalogApply()
+            }
+        } finally {
+            clearSession(providerId, sessionId)
+        }
+    }
+
+    /** Promotes completed category scopes while retaining channels from failed/unvisited scopes. */
+    suspend fun applyStagedLiveCatalogWithCoverage(
+        providerId: Long,
+        sessionId: Long,
+        categories: List<CategoryEntity>?,
+        completeCategoryIds: Set<Long>,
+        pruneCategories: Boolean,
+        afterCatalogApply: suspend () -> Unit = {}
+    ) {
+        try {
+            providerTransaction(providerId) {
+                categories?.let { stageCategories(providerId, sessionId, it) }
+                categories?.let {
+                    applyCategories(providerId, sessionId, ContentType.LIVE.name, pruneStale = pruneCategories)
+                }
+                catalogSyncDao.updateChangedChannelsFromStage(providerId, sessionId)
+                catalogSyncDao.insertMissingChannelsFromStage(providerId, sessionId)
+                completeCategoryIds.chunked(CATEGORY_SCOPE_QUERY_CHUNK_SIZE).forEach { ids ->
+                    if (ids.isNotEmpty()) {
+                        catalogSyncDao.deleteStaleChannelsForStageInCategories(providerId, sessionId, ids)
+                    }
+                }
                 afterCatalogApply()
             }
         } finally {
@@ -227,7 +261,7 @@ internal class SyncCatalogStore(
                 categories?.let { stageCategories(providerId, sessionId, it) }
                 categories?.let { applyCategories(providerId, sessionId, "LIVE", pruneStale = false) }
                 upsertChannels(providerId, sessionId)
-                catalogSyncDao.rebuildChannelFts()
+                // Partial promotion uses the same trigger-maintained search index.
                 afterCatalogApply()
             }
         } finally {
@@ -368,25 +402,105 @@ internal class SyncCatalogStore(
     }
 
     suspend fun stageChannelBatch(providerId: Long, sessionId: Long, channels: List<ChannelEntity>) {
-        timed(providerId, "channel-staging-batch(${channels.size})") {
+        stageChannelBatchInternal(providerId, sessionId, channels, null)
+    }
+
+    /** M3U-only staging uses the stage-table key for bounded-memory duplicate detection. */
+    suspend fun stageM3uChannelBatch(providerId: Long, sessionId: Long, channels: List<ChannelEntity>): Int =
+        timed(providerId, "m3u-channel-staging-batch(${channels.size})") {
+            val stages = buildChannelStages(providerId, sessionId, channels)
             providerTransaction(providerId) {
+                val currentCount = catalogSyncDao.countChannelStages(providerId, sessionId)
+                val insertedCount = insertStageRowsIgnoringConflicts(
+                    stages,
+                    catalogSyncDao::insertM3uChannelStagesIgnoringConflicts
+                )
                 requireStageCapacity(
-                    currentCount = catalogSyncDao.countChannelStages(providerId, sessionId),
-                    incomingCount = channels.distinctBy { it.streamId }.size,
+                    currentCount = currentCount,
+                    incomingCount = insertedCount,
                     maximum = sizeLimits.maxChannelsPerProvider,
                     label = "channel"
                 )
-                insertStageRows(buildChannelStages(providerId, sessionId, channels), catalogSyncDao::insertChannelStages)
+                insertedCount
+            }
+        }
+
+    /** M3U-only staging counterpart for VOD rows. Other providers retain replace semantics. */
+    suspend fun stageM3uMovieBatch(providerId: Long, sessionId: Long, movies: List<MovieEntity>): Int =
+        timed(providerId, "m3u-movie-staging-batch(${movies.size})") {
+            val stages = buildMovieStages(providerId, sessionId, movies)
+            providerTransaction(providerId) {
+                val currentCount = catalogSyncDao.countMovieStages(providerId, sessionId)
+                val insertedCount = insertStageRowsIgnoringConflicts(
+                    stages,
+                    catalogSyncDao::insertM3uMovieStagesIgnoringConflicts
+                )
+                requireStageCapacity(
+                    currentCount = currentCount,
+                    incomingCount = insertedCount,
+                    maximum = sizeLimits.maxMoviesPerProvider,
+                    label = "movie"
+                )
+                insertedCount
+            }
+        }
+
+    suspend fun m3uChannelStagePage(
+        providerId: Long,
+        sessionId: Long,
+        afterRowId: Long?,
+        categoryIds: List<Long>?,
+        limit: Int
+    ): List<M3uChannelStageCursor> = if (categoryIds == null) {
+        catalogSyncDao.getM3uChannelStagePage(providerId, sessionId, afterRowId, limit)
+    } else {
+        require(categoryIds.isNotEmpty())
+        catalogSyncDao.getM3uChannelStagePageForCategories(
+            providerId,
+            sessionId,
+            afterRowId,
+            categoryIds,
+            limit
+        )
+    }
+
+    /** Only for fresh, isolated attempts whose writer admits each ID once. */
+    suspend fun stageAdmittedLiveBatch(providerId: Long, sessionId: Long, channels: List<ChannelEntity>, admittedCount: Int) {
+        stageChannelBatchInternal(providerId, sessionId, channels, admittedCount)
+    }
+
+    private suspend fun stageChannelBatchInternal(providerId: Long, sessionId: Long, channels: List<ChannelEntity>, admittedCount: Int?) {
+        timed(providerId, "channel-staging-batch(${channels.size})") {
+            val stages = buildChannelStages(providerId, sessionId, channels)
+            providerTransaction(providerId) {
+                val previousCount = if (admittedCount == null) {
+                    catalogSyncDao.countChannelStages(providerId, sessionId)
+                } else {
+                    require(admittedCount >= stages.size)
+                    if (admittedCount == stages.size) {
+                        // Establish the fresh-session invariant once. Recovery and
+                        // generic writers still use database accounting.
+                        check(catalogSyncDao.countChannelStages(providerId, sessionId) == 0)
+                    }
+                    admittedCount - stages.size
+                }
+                requireStageCapacity(
+                    currentCount = previousCount,
+                    incomingCount = stages.size,
+                    maximum = sizeLimits.maxChannelsPerProvider,
+                    label = "channel"
+                )
+                insertStageRows(stages, catalogSyncDao::insertChannelStages)
             }
         }
     }
 
     private suspend fun <T> timed(providerId: Long, stage: String, block: suspend () -> T): T {
-        val startedAt = System.currentTimeMillis()
+        val startedAt = System.nanoTime()
         return try {
             block()
         } finally {
-            Log.i(TAG, "catalog timing provider=$providerId stage=$stage took=${System.currentTimeMillis() - startedAt}ms")
+            Log.i(TAG, "catalog timing provider=$providerId stage=$stage took=${(System.nanoTime() - startedAt) / 1_000_000}ms")
         }
     }
 
@@ -501,6 +615,38 @@ internal class SyncCatalogStore(
         clearSession(providerId, sessionId)
     }
 
+    suspend fun <T> withLiveCatalogFence(providerId: Long, block: suspend () -> T): T =
+        providerTransaction(providerId, block)
+
+    suspend fun sealCompletedLiveImport(
+        providerId: Long,
+        sessionId: Long,
+        expectedCount: Int,
+        categories: List<CategoryEntity>?,
+        writeReceipt: suspend () -> Unit
+    ) {
+        providerTransaction(providerId) {
+            check(expectedCount > 0 && catalogSyncDao.countChannelStages(providerId, sessionId) == expectedCount)
+            categories?.let { stageCategories(providerId, sessionId, it) }
+            writeReceipt()
+        }
+    }
+
+    suspend fun mergeCompletedLiveCategory(providerId: Long, sourceSessionId: Long, targetSessionId: Long): Int {
+        require(sourceSessionId != targetSessionId)
+        return providerTransaction(providerId) {
+            val moved = catalogSyncDao.moveCompletedChannelStages(providerId, sourceSessionId, targetSessionId)
+            requireStageCapacity(
+                currentCount = catalogSyncDao.countChannelStages(providerId, targetSessionId),
+                incomingCount = 0,
+                maximum = sizeLimits.maxChannelsPerProvider,
+                label = "channel"
+            )
+            catalogSyncDao.clearChannelStages(providerId, sourceSessionId)
+            moved
+        }
+    }
+
     private suspend fun <T> providerTransaction(
         providerId: Long,
         block: suspend () -> T
@@ -551,7 +697,7 @@ internal class SyncCatalogStore(
     }
 
     suspend fun clearProviderStaging(providerId: Long) {
-        transactionRunner.inTransaction {
+        providerTransaction(providerId) {
             catalogSyncDao.clearProviderChannelStages(providerId)
             catalogSyncDao.clearProviderMovieStages(providerId)
             catalogSyncDao.clearProviderSeriesStages(providerId)
@@ -715,9 +861,12 @@ internal class SyncCatalogStore(
                     catchUpSupported = channel.catchUpSupported,
                     catchUpDays = channel.catchUpDays,
                     catchUpSource = channel.catchUpSource,
+                    catchUpType = channel.catchUpType,
+                    catchUpCorrectionSeconds = channel.catchUpCorrectionSeconds,
                     isAdult = channel.isAdult,
                     logicalGroupId = channel.logicalGroupId,
                     errorCount = channel.errorCount,
+                    playbackMetadataJson = channel.playbackMetadataJson,
                     syncFingerprint = channelFingerprint(channel)
                 )
             }
@@ -754,6 +903,7 @@ internal class SyncCatalogStore(
                     tmdbId = movie.tmdbId,
                     youtubeTrailer = movie.youtubeTrailer,
                     isAdult = movie.isAdult,
+                    playbackMetadataJson = movie.playbackMetadataJson,
                     syncFingerprint = movieFingerprint(movie),
                     addedAt = movie.addedAt
                 )
@@ -898,6 +1048,19 @@ internal class SyncCatalogStore(
         }
     }
 
+    private suspend fun <T> insertStageRowsIgnoringConflicts(
+        rows: List<T>,
+        insert: suspend (List<T>) -> List<Long>
+    ): Int {
+        var insertedCount = 0
+        rows.chunked(STAGE_BATCH_SIZE).forEach { chunk ->
+            if (chunk.isNotEmpty()) {
+                insertedCount += insert(chunk).count { rowId -> rowId != -1L }
+            }
+        }
+        return insertedCount
+    }
+
     private fun movieStageEntity(
         providerId: Long,
         sessionId: Long,
@@ -926,6 +1089,7 @@ internal class SyncCatalogStore(
             tmdbId = movie.tmdbId,
             youtubeTrailer = movie.youtubeTrailer,
             isAdult = movie.isAdult,
+            playbackMetadataJson = movie.playbackMetadataJson,
             syncFingerprint = movieFingerprint(movie),
             addedAt = movie.addedAt
         )
@@ -976,8 +1140,11 @@ internal class SyncCatalogStore(
                 channel.number.toString(),
                 channel.catchUpSupported.toString(),
                 channel.catchUpDays.toString(),
+                channel.catchUpType.orEmpty(),
+                channel.catchUpCorrectionSeconds.toString(),
                 channel.isAdult.toString(),
-                normalizeText(xtreamLiveToken.containerExtension)
+                normalizeText(xtreamLiveToken.containerExtension),
+                M3uPlaybackMetadataCodec.fingerprint(channel.playbackMetadataJson)
             )
         }
         return fingerprint(
@@ -992,7 +1159,10 @@ internal class SyncCatalogStore(
             channel.catchUpSupported.toString(),
             channel.catchUpDays.toString(),
             normalizeUrl(channel.catchUpSource),
-            channel.isAdult.toString()
+            channel.catchUpType.orEmpty(),
+            channel.catchUpCorrectionSeconds.toString(),
+            channel.isAdult.toString(),
+            M3uPlaybackMetadataCodec.fingerprint(channel.playbackMetadataJson)
         )
     }
 
@@ -1017,7 +1187,8 @@ internal class SyncCatalogStore(
             movie.tmdbId?.toString().orEmpty(),
             normalizeUrl(movie.youtubeTrailer),
             movie.isAdult.toString(),
-            movie.addedAt.toString()
+            movie.addedAt.toString(),
+            M3uPlaybackMetadataCodec.fingerprint(movie.playbackMetadataJson)
         )
     }
 
@@ -1065,14 +1236,21 @@ internal class SyncCatalogStore(
             messageDigest.update(value.toByteArray(Charsets.UTF_8))
             messageDigest.update(0)
         }
-        return messageDigest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        val bytes = messageDigest.digest()
+        val hex = CharArray(bytes.size * 2)
+        bytes.forEachIndexed { index, byte ->
+            val value = byte.toInt() and 0xff
+            hex[index * 2] = HEX_DIGITS[value ushr 4]
+            hex[index * 2 + 1] = HEX_DIGITS[value and 0xf]
+        }
+        return String(hex)
     }
 
     private fun normalizeText(value: String?): String {
         return value
             .orEmpty()
             .trim()
-            .replace(Regex("\\s+"), " ")
+            .replace(TEXT_WHITESPACE, " ")
             .lowercase()
     }
 

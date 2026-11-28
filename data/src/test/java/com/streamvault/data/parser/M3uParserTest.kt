@@ -59,6 +59,103 @@ class M3uParserTest {
     }
 
     @Test
+    fun `parse_kodiAdaptiveDirectives_attachesPlaybackMetadataToEntry`() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 group-title="DRM",Protected channel
+            #KODIPROP:inputstream.adaptive.manifest_type=mpd
+            #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
+            #KODIPROP:inputstream.adaptive.license_key=https://license.example/key
+            #KODIPROP:inputstream.adaptive.license_headers=Authorization=Bearer%20token
+            #EXTVLCOPT:http-user-agent=Mozilla/5.0
+            https://stream.example.com/channel.mpd
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.playbackMetadata?.manifestType).isEqualTo(com.streamvault.domain.model.StreamType.DASH)
+        assertThat(entry.playbackMetadata?.drmScheme).isEqualTo(com.streamvault.domain.model.DrmScheme.WIDEVINE)
+        assertThat(entry.playbackMetadata?.licenseUrl).isEqualTo("https://license.example/key")
+        assertThat(entry.playbackMetadata?.licenseHeaders?.get("Authorization")).isEqualTo("Bearer token")
+        assertThat(entry.userAgent).isEqualTo("Mozilla/5.0")
+    }
+
+    @Test
+    fun `parse_extinfUserAgent_isRetainedInPlaybackMetadata`() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 user-agent="EntryAgent/1.0" group-title="News",News
+            https://stream.example.com/news.m3u8
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.userAgent).isEqualTo("EntryAgent/1.0")
+        assertThat(entry.playbackMetadata?.userAgent).isEqualTo("EntryAgent/1.0")
+    }
+
+    @Test
+    fun `parse_headerUserAgent_isRetainedInPlaybackMetadata`() {
+        val m3u = """
+            #EXTM3U user-agent="GlobalAgent/1.0"
+            #EXTINF:-1 group-title="News",News
+            https://stream.example.com/news.m3u8
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.userAgent).isEqualTo("GlobalAgent/1.0")
+        assertThat(entry.playbackMetadata?.userAgent).isEqualTo("GlobalAgent/1.0")
+    }
+
+    @Test
+    fun `parse_pipeHeadersOnStreamUrl_stripsSuffixAndAttachesMetadata`() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 tvg-logo="https://img.example/cnn.png" group-title="Notícias",CNN Brasil FHD
+            https://stream.example.com/cnnbrasil/index.m3u8|Referer=https://embed.example/&User-Agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.url).isEqualTo("https://stream.example.com/cnnbrasil/index.m3u8")
+        assertThat(entry.userAgent).isEqualTo(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+        )
+        assertThat(entry.playbackMetadata?.referer).isEqualTo("https://embed.example/")
+        assertThat(entry.playbackMetadata?.userAgent).isEqualTo(entry.userAgent)
+    }
+
+    @Test
+    fun `parse_pipeHeadersOnStreamUrl_decodesPercentEncodedValues`() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 group-title="News",News
+            https://stream.example.com/news.m3u8|Referer=https%3A%2F%2Fembed.example%2F&User-Agent=Mozilla%2F5.0%20Test
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.playbackMetadata?.referer).isEqualTo("https://embed.example/")
+        assertThat(entry.playbackMetadata?.userAgent).isEqualTo("Mozilla/5.0 Test")
+    }
+
+    @Test
+    fun `parse_pipeHeadersOnStreamUrl_keepsAdditionalHeaders`() {
+        val m3u = """
+            #EXTM3U
+            #EXTINF:-1 group-title="News",News
+            https://stream.example.com/news.m3u8|Origin=https://embed.example&X-Custom=value
+        """.trimIndent()
+
+        val entry = parseEntries(m3u).single()
+
+        assertThat(entry.url).isEqualTo("https://stream.example.com/news.m3u8")
+        assertThat(entry.playbackMetadata?.commonHeaders).containsEntry("Origin", "https://embed.example")
+        assertThat(entry.playbackMetadata?.commonHeaders).containsEntry("X-Custom", "value")
+    }
+
+    @Test
     fun `parse_malformedEntry_skipsGracefully`() {
         // Second entry has no URL line — should be skipped
         val m3u = """
@@ -383,6 +480,62 @@ class M3uParserTest {
             assertThat(catchUp).isEqualTo("xc")
             assertThat(catchUpSource).isEqualTo("http://catchup.example.com/ch1/{utc}-{utcend}.ts")
         }
+    }
+
+    @Test
+    fun `parse_catchUpTypeCorrectionAndLegacyTimeshift`() {
+        val result = parser.parse(
+            """
+                #EXTM3U catchup-correction="-2.5"
+                #EXTINF:-1 catchup-type="shift" catchup-days="7" catchup-correction="1.25",Shift Channel
+                https://stream.example.com/shift.ts
+                #EXTINF:-1 timeshift="3",Legacy Channel
+                https://stream.example.com/legacy.ts
+            """.trimIndent().byteInputStream()
+        )
+
+        assertThat(result.header.catchUpCorrectionSeconds).isEqualTo(-9_000)
+        assertThat(result.entries).hasSize(2)
+        with(result.entries[0]) {
+            assertThat(catchUpType).isEqualTo("shift")
+            assertThat(catchUpDays).isEqualTo(7)
+            assertThat(catchUpCorrectionSeconds).isEqualTo(4_500)
+        }
+        with(result.entries[1]) {
+            assertThat(catchUpType).isEqualTo("shift")
+            assertThat(catchUpDays).isEqualTo(3)
+            assertThat(catchUpCorrectionSeconds).isEqualTo(-9_000)
+        }
+
+        val channels = parser.parseToChannels(
+            """
+                #EXTM3U catchup-correction="-2.5"
+                #EXTINF:-1 catchup-type="shift" catchup-days="7",Shift Channel
+                https://stream.example.com/shift.ts
+                #EXTINF:-1 timeshift="3",Legacy Channel
+                https://stream.example.com/legacy.ts
+            """.trimIndent().byteInputStream(),
+            providerId = 9L
+        )
+        assertThat(channels.map { it.catchUpType }).containsExactly("shift", "shift").inOrder()
+        assertThat(channels.map { it.catchUpDays }).containsExactly(7, 3).inOrder()
+        assertThat(channels.map { it.catchUpCorrectionSeconds }).containsExactly(-9_000, -9_000).inOrder()
+    }
+
+    @Test
+    fun `zero legacy timeshift is not advertised as catch-up`() {
+        val channels = parser.parseToChannels(
+            """
+                #EXTM3U
+                #EXTINF:-1 timeshift="0",No Archive
+                https://stream.example.com/no-archive.ts
+            """.trimIndent().byteInputStream(),
+            providerId = 9L
+        )
+
+        assertThat(channels.single().catchUpSupported).isFalse()
+        assertThat(channels.single().catchUpType).isNull()
+        assertThat(channels.single().catchUpDays).isEqualTo(0)
     }
 
     @Test

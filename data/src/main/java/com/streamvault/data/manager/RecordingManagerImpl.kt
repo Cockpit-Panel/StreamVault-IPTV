@@ -5,6 +5,7 @@ import android.database.sqlite.SQLiteException
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import androidx.core.net.toUri
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.streamvault.data.local.DatabaseTransactionRunner
@@ -23,14 +24,23 @@ import com.streamvault.data.manager.recording.RecordingForegroundService
 import com.streamvault.data.manager.recording.RecordingOutputTarget
 import com.streamvault.data.manager.recording.RecordingServiceLauncher
 import com.streamvault.data.manager.recording.RecordingSourceResolver
+import com.streamvault.data.manager.recording.RecordingNetworkProfile
 import com.streamvault.data.manager.recording.ResolvedRecordingSource
+import com.streamvault.data.manager.recording.SmbRecordingCredentials
+import com.streamvault.data.manager.recording.SmbRecordingStorage
 import com.streamvault.data.manager.recording.TsPassThroughCaptureEngine
+import com.streamvault.data.manager.recording.UnexpectedRecordingStreamEndException
 import com.streamvault.data.manager.recording.UnsupportedRecordingException
 import com.streamvault.data.preferences.PreferencesRepository
+import com.streamvault.data.security.AndroidKeystoreCredentialCrypto
+import com.streamvault.data.security.CredentialCrypto
 import com.streamvault.data.util.runSuspendCatching
 import com.streamvault.data.manager.recording.asPersistenceValues
 import com.streamvault.data.manager.recording.createOutputTarget
+import com.streamvault.data.manager.recording.decodeSmbCredentials
 import com.streamvault.data.manager.recording.deleteOutputTarget
+import com.streamvault.data.manager.recording.encodeEncrypted
+import com.streamvault.data.manager.recording.encryptedSmbCredentials
 import com.streamvault.data.manager.recording.headersFromJson
 import com.streamvault.data.manager.recording.headersToJson
 import com.streamvault.data.manager.recording.inferFailureCategory
@@ -46,11 +56,15 @@ import com.streamvault.domain.model.RecordingReconciliationResult
 import com.streamvault.domain.model.RecordingReconciliationRowFailure
 import com.streamvault.domain.model.RecordingReconciliationSummary
 import com.streamvault.domain.model.RecordingRequest
+import com.streamvault.domain.model.RecordingSmbStorageConfig
 import com.streamvault.domain.model.RecordingSourceType
 import com.streamvault.domain.model.RecordingStatus
 import com.streamvault.domain.model.RecordingStorageConfig
 import com.streamvault.domain.model.RecordingStorageState
+import com.streamvault.domain.model.RecordingFailureReasonCodes
+import com.streamvault.domain.model.LivePlaybackIdentity
 import com.streamvault.domain.model.Result
+import com.streamvault.domain.util.LivePlaybackCaptureBackpressureException
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.io.FileInputStream
@@ -123,7 +137,8 @@ class RecordingManagerImpl @Inject constructor(
     private val alarmScheduler: RecordingAlarmScheduler,
     private val preferencesRepository: PreferencesRepository,
     private val recordingServiceLauncher: RecordingServiceLauncher,
-    private val providerSnapshotDao: ProviderSnapshotDao? = null
+    private val providerSnapshotDao: ProviderSnapshotDao? = null,
+    private val credentialCrypto: CredentialCrypto = AndroidKeystoreCredentialCrypto(context)
 ) : RecordingManager {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -166,18 +181,25 @@ class RecordingManagerImpl @Inject constructor(
 
     override fun observeStorageState(): Flow<RecordingStorageState> =
         recordingStorageDao.observe().map { entity ->
-            (entity ?: ensureStorageStateSync()).toDomain()
+            (entity ?: ensureStorageStateSync()).toDomain(credentialCrypto)
         }
 
     override suspend fun startManualRecording(request: RecordingRequest): Result<RecordingItem> = withContext(Dispatchers.IO) {
+        // Do not log exception messages here: source and storage errors can contain credentials.
+        var failureStage = "storage"
         runSuspendCatching {
             val storage = ensureStorageStateSync()
             if (!storage.isWritable) {
+                Log.w(TAG, "Manual recording failed at storage validation")
                 return@withContext Result.error("Recording storage is not writable.")
             }
+            failureStage = "exact_alarm_access"
             ensureExactRecordingAlarmsAvailableOrThrow()
+            failureStage = "recording_window"
             validateRecordingWindowOrThrow(request.scheduledStartMs, request.scheduledEndMs, request.providerId)
+            failureStage = "source_resolution"
             val source = resolveRecordableSource(request.providerId, request.channelId, request.streamUrl)
+            failureStage = "output_creation"
             val outputTarget = createOutputTarget(
                 context = context,
                 storage = storage,
@@ -186,19 +208,29 @@ class RecordingManagerImpl @Inject constructor(
                     programTitle = request.programTitle,
                     startMs = request.scheduledStartMs,
                     pattern = storage.fileNamePattern
-                )
+                ),
+                credentialCrypto = credentialCrypto
             )
+            failureStage = "persistence"
             val run = try {
                 persistManualRun(request, source, outputTarget)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
                 val (outputUri, outputDisplayPath) = outputTarget.asPersistenceValues()
-                deleteOutputTarget(context, outputUri, outputDisplayPath)
+                deleteOutputTarget(
+                    context,
+                    outputUri,
+                    outputDisplayPath,
+                    outputTarget.encryptedSmbCredentials(credentialCrypto),
+                    credentialCrypto
+                )
                 throw error
             }
 
+            failureStage = "stop_alarm"
             scheduleStopAlarmOrFail(run.id, request.scheduledEndMs)
+            failureStage = "service_start"
             try {
                 recordingServiceLauncher.startCapture(context, run.id)
             } catch (cancelled: CancellationException) {
@@ -210,7 +242,10 @@ class RecordingManagerImpl @Inject constructor(
             run.toStandaloneDomain()
         }.fold(
             onSuccess = { Result.success(it) },
-            onFailure = { error -> Result.error(error.message ?: "Failed to start recording", error) }
+            onFailure = { error ->
+                Log.w(TAG, "Manual recording failed at $failureStage")
+                Result.error(error.message ?: "Failed to start recording", error)
+            }
         )
     }
 
@@ -235,14 +270,27 @@ class RecordingManagerImpl @Inject constructor(
     }
 
     override suspend fun stopRecording(recordingId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val run = recordingRunDao.getById(recordingId) ?: return@withContext Result.error("Recording not found")
+        val initialRun = recordingRunDao.getById(recordingId)
+            ?: return@withContext Result.error("Recording not found")
+        if (initialRun.status != RecordingStatus.RECORDING && initialRun.status != RecordingStatus.SCHEDULED) {
+            alarmScheduler.cancel(recordingId)
+            return@withContext Result.success(Unit)
+        }
+
         cancelActiveJob(recordingId)
+        val run = recordingRunDao.getById(recordingId)
+            ?: return@withContext Result.error("Recording not found")
+        if (run.status != RecordingStatus.RECORDING && run.status != RecordingStatus.SCHEDULED) {
+            alarmScheduler.cancel(recordingId)
+            return@withContext Result.success(Unit)
+        }
+
         alarmScheduler.cancel(recordingId)
         val now = System.currentTimeMillis()
-        val newStatus = when {
-            run.status == RecordingStatus.RECORDING -> RecordingStatus.COMPLETED
-            run.status == RecordingStatus.SCHEDULED -> RecordingStatus.CANCELLED
-            else -> RecordingStatus.CANCELLED
+        val newStatus = when (run.status) {
+            RecordingStatus.RECORDING -> RecordingStatus.COMPLETED
+            RecordingStatus.SCHEDULED -> RecordingStatus.CANCELLED
+            else -> return@withContext Result.success(Unit)
         }
         recordingRunDao.update(
             run.copy(
@@ -256,10 +304,23 @@ class RecordingManagerImpl @Inject constructor(
     }
 
     override suspend fun stopRecordingForForegroundServiceTimeout(recordingId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val run = recordingRunDao.getById(recordingId) ?: return@withContext Result.error("Recording not found")
+        val initialRun = recordingRunDao.getById(recordingId)
+            ?: return@withContext Result.error("Recording not found")
+        if (initialRun.status != RecordingStatus.RECORDING) {
+            alarmScheduler.cancel(recordingId)
+            return@withContext Result.success(Unit)
+        }
+
         foregroundServiceTimeoutRecordingIds.add(recordingId)
         try {
             cancelActiveJob(recordingId)
+            val run = recordingRunDao.getById(recordingId)
+                ?: return@withContext Result.error("Recording not found")
+            if (run.status != RecordingStatus.RECORDING) {
+                alarmScheduler.cancel(recordingId)
+                return@withContext Result.success(Unit)
+            }
+
             alarmScheduler.cancel(recordingId)
             val now = System.currentTimeMillis()
             recordingRunDao.update(
@@ -406,7 +467,13 @@ class RecordingManagerImpl @Inject constructor(
         if (run.status == RecordingStatus.SCHEDULED || run.status == RecordingStatus.RECORDING) {
             return@withContext Result.error("Only finished recordings can be deleted.")
         }
-        deleteOutputTarget(context, run.outputUri, run.outputDisplayPath)
+        deleteOutputTarget(
+            context,
+            run.outputUri,
+            run.outputDisplayPath,
+            run.outputCredentialsEncrypted,
+            credentialCrypto
+        )
         recordingRunDao.delete(recordingId)
         Result.success(Unit)
     }
@@ -468,7 +535,10 @@ class RecordingManagerImpl @Inject constructor(
 
     override suspend fun setScheduleEnabled(recordingId: String, enabled: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
         if (enabled && !alarmScheduler.canScheduleExactAlarms()) {
-            return@withContext Result.error(RecordingAlarmScheduler.EXACT_ALARM_PERMISSION_MESSAGE)
+            return@withContext Result.error(
+                RecordingAlarmScheduler.EXACT_ALARM_PERMISSION_MESSAGE,
+                exactRecordingAlarmAccessException()
+            )
         }
         val run = recordingRunDao.getById(recordingId) ?: return@withContext Result.error("Recording not found")
         val schedule = recordingScheduleDao.getById(run.scheduleId) ?: return@withContext Result.error("Recording schedule not found")
@@ -498,17 +568,64 @@ class RecordingManagerImpl @Inject constructor(
     override suspend fun updateStorageConfig(config: RecordingStorageConfig): Result<RecordingStorageState> = withContext(Dispatchers.IO) {
         runSuspendCatching {
             val existing = recordingStorageDao.get()
-            val (outputDirectory, availableBytes, isWritable) =
+            val (outputDirectory, availableBytes, isWritable) = if (!config.smbUrl.isNullOrBlank()) {
+                Triple(
+                    config.smbUrl,
+                    null,
+                    existing?.takeIf { it.smbUrl == config.smbUrl }?.isWritable == true
+                )
+            } else {
                 resolveStorageDetails(context, config.treeUri, config.localDirectory)
+            }
             val entity = config.toEntity(existing, outputDirectory, availableBytes, isWritable)
             recordingStorageDao.upsert(entity)
             reconcileRecordingState()
-            entity.toDomain()
+            entity.toDomain(credentialCrypto)
         }.fold(
             onSuccess = { Result.success(it) },
             onFailure = { error -> Result.error(error.message ?: "Failed to update recording storage", error) }
         )
     }
+
+    override suspend fun updateSmbStorageConfig(config: RecordingSmbStorageConfig): Result<RecordingStorageState> =
+        withContext(Dispatchers.IO) {
+            runSuspendCatching {
+                val url = SmbRecordingStorage.normalizeDirectoryUrl(config.url)
+                val existing = recordingStorageDao.get()
+                val previousCredentials = existing
+                    ?.takeIf { it.smbUrl == url }
+                    ?.let { decodeSmbCredentials(it.smbCredentialsEncrypted, credentialCrypto) }
+                val credentials = SmbRecordingCredentials(
+                    username = config.username.trim(),
+                    password = config.password ?: previousCredentials
+                        ?.takeIf { it.username == config.username.trim() }
+                        ?.password
+                        .orEmpty()
+                )
+                SmbRecordingStorage.validateWritable(url, credentials)
+
+                val storage = RecordingStorageEntity(
+                    id = existing?.id ?: 1L,
+                    treeUri = null,
+                    smbUrl = url,
+                    smbCredentialsEncrypted = credentials.encodeEncrypted(credentialCrypto),
+                    displayName = "SMB · ${android.net.Uri.parse(url).host.orEmpty()}",
+                    outputDirectory = url,
+                    availableBytes = null,
+                    isWritable = true,
+                    fileNamePattern = existing?.fileNamePattern ?: "ChannelName_yyyy-MM-dd_HH-mm_ProgramTitle.ts",
+                    retentionDays = existing?.retentionDays,
+                    maxSimultaneousRecordings = existing?.maxSimultaneousRecordings ?: 2,
+                    updatedAt = System.currentTimeMillis()
+                )
+                recordingStorageDao.upsert(storage)
+                reconcileRecordingState()
+                storage.toDomain(credentialCrypto)
+            }.fold(
+                onSuccess = { Result.success(it) },
+                onFailure = { error -> Result.error(error.message ?: "Failed to connect to the SMB recording folder", error) }
+            )
+        }
 
     override suspend fun reconcileRecordingState(): RecordingReconciliationResult =
         withContext(Dispatchers.IO) {
@@ -659,7 +776,8 @@ class RecordingManagerImpl @Inject constructor(
                         createOutputTarget(
                             context = context,
                             storage = storage,
-                            fileName = sanitizeRecordingFileName(run.channelName, run.programTitle, run.scheduledStartMs, storage.fileNamePattern)
+                            fileName = sanitizeRecordingFileName(run.channelName, run.programTitle, run.scheduledStartMs, storage.fileNamePattern),
+                            credentialCrypto = credentialCrypto
                         )
                     }
                     val (outputUri, outputDisplayPath) = outputTarget.asPersistenceValues()
@@ -670,10 +788,13 @@ class RecordingManagerImpl @Inject constructor(
                         resolvedUrl = source.url,
                         headersJson = headersToJson(source.headers),
                         userAgent = source.userAgent,
+                        networkProfileJson = source.networkProfile.toJson(),
                         expirationTime = source.expirationTime,
                         providerLabel = source.providerLabel,
                         outputUri = outputUri ?: run.outputUri,
                         outputDisplayPath = outputDisplayPath ?: run.outputDisplayPath,
+                        outputCredentialsEncrypted = outputTarget.encryptedSmbCredentials(credentialCrypto)
+                            ?: run.outputCredentialsEncrypted,
                         startedAtMs = now,
                         updatedAt = now,
                         alarmStopAtMs = run.scheduledEndMs
@@ -710,6 +831,12 @@ class RecordingManagerImpl @Inject constructor(
             sourceType = run.sourceType,
             headers = headersFromJson(run.headersJson),
             userAgent = run.userAgent,
+            networkProfile = RecordingNetworkProfile.fromJson(run.networkProfileJson),
+            livePlaybackIdentity = if (run.providerId > 0L && run.channelId > 0L) {
+                LivePlaybackIdentity(run.providerId, run.channelId)
+            } else {
+                null
+            },
             expirationTime = run.expirationTime,
             providerLabel = run.providerLabel
         )
@@ -737,8 +864,17 @@ class RecordingManagerImpl @Inject constructor(
                 throw cancelled
             } catch (unsupported: UnsupportedRecordingException) {
                 markRunFailed(run.id, unsupported.message ?: "Recording format is unsupported.", unsupported.category)
+            } catch (endedEarly: UnexpectedRecordingStreamEndException) {
+                Log.w(TAG, "Live recording stream ended before the scheduled stop time")
+                markRunFailed(run.id, "", RecordingFailureCategory.NETWORK)
             } catch (error: Throwable) {
-                markRunFailed(run.id, error.message ?: "Recording failed.", inferFailureCategory(error))
+                val failureReason = if (error is LivePlaybackCaptureBackpressureException) {
+                    Log.w(TAG, "Live recording output could not keep up with playback.", error)
+                    RecordingFailureReasonCodes.LIVE_CAPTURE_OUTPUT_TOO_SLOW
+                } else {
+                    error.message ?: "Recording failed."
+                }
+                markRunFailed(run.id, failureReason, inferFailureCategory(error))
             } finally {
                 removeActiveJob(run.id, activeCapture)
                 onCaptureFinished(run.id)
@@ -822,9 +958,12 @@ class RecordingManagerImpl @Inject constructor(
         if (existing != null) {
             // Preserve an explicitly chosen local path (e.g. a USB folder) across refreshes; without
             // passing it back in, a null treeUri would reset the destination to internal default.
-            val localDirectory = existing.outputDirectory?.takeIf { existing.treeUri.isNullOrBlank() }
-            val (outputDirectory, availableBytes, isWritable) =
+            val (outputDirectory, availableBytes, isWritable) = if (!existing.smbUrl.isNullOrBlank()) {
+                Triple(existing.smbUrl, null, existing.isWritable)
+            } else {
+                val localDirectory = existing.outputDirectory?.takeIf { existing.treeUri.isNullOrBlank() }
                 resolveStorageDetails(context, existing.treeUri, localDirectory)
+            }
             val refreshed = existing.copy(
                 outputDirectory = outputDirectory,
                 availableBytes = availableBytes,
@@ -849,7 +988,13 @@ class RecordingManagerImpl @Inject constructor(
         val thresholdMs = System.currentTimeMillis() - retentionDays.toLong() * 86_400_000L
         val expired = recordingRunDao.getExpiredRuns(thresholdMs)
         expired.forEach { run ->
-            deleteOutputTarget(context, run.outputUri, run.outputDisplayPath)
+            deleteOutputTarget(
+                context,
+                run.outputUri,
+                run.outputDisplayPath,
+                run.outputCredentialsEncrypted,
+                credentialCrypto
+            )
             recordingRunDao.delete(run.id)
         }
         if (expired.isNotEmpty()) {
@@ -907,7 +1052,13 @@ class RecordingManagerImpl @Inject constructor(
     private suspend fun markRunFailed(recordingId: String, reason: String, category: RecordingFailureCategory) {
         val run = recordingRunDao.getById(recordingId) ?: return
         if (run.bytesWritten == 0L) {
-            deleteOutputTarget(context, run.outputUri, run.outputDisplayPath)
+            deleteOutputTarget(
+                context,
+                run.outputUri,
+                run.outputDisplayPath,
+                run.outputCredentialsEncrypted,
+                credentialCrypto
+            )
         }
         val now = System.currentTimeMillis()
         recordingRunDao.update(
@@ -1033,6 +1184,7 @@ class RecordingManagerImpl @Inject constructor(
         outputTarget: RecordingOutputTarget
     ): RecordingRunEntity {
         val (outputUri, outputDisplayPath) = outputTarget.asPersistenceValues()
+        val outputCredentialsEncrypted = outputTarget.encryptedSmbCredentials(credentialCrypto)
         val now = System.currentTimeMillis()
         return RecordingRunEntity(
             id = UUID.randomUUID().toString(),
@@ -1050,10 +1202,12 @@ class RecordingManagerImpl @Inject constructor(
             resolvedUrl = source.url,
             headersJson = headersToJson(source.headers),
             userAgent = source.userAgent,
+            networkProfileJson = source.networkProfile.toJson(),
             expirationTime = source.expirationTime,
             providerLabel = source.providerLabel,
             outputUri = outputUri,
             outputDisplayPath = outputDisplayPath,
+            outputCredentialsEncrypted = outputCredentialsEncrypted,
             startedAtMs = now,
             scheduleEnabled = true,
             priority = request.priority,
@@ -1144,10 +1298,12 @@ class RecordingManagerImpl @Inject constructor(
                 resolvedUrl = null,
                 headersJson = "{}",
                 userAgent = null,
+                networkProfileJson = "{}",
                 expirationTime = null,
                 providerLabel = null,
                 outputUri = null,
                 outputDisplayPath = null,
+                outputCredentialsEncrypted = null,
                 bytesWritten = 0L,
                 averageThroughputBytesPerSecond = 0L,
                 retryCount = 0,
@@ -1215,9 +1371,14 @@ class RecordingManagerImpl @Inject constructor(
 
     private fun ensureExactRecordingAlarmsAvailableOrThrow() {
         if (!alarmScheduler.canScheduleExactAlarms()) {
-            throw IllegalStateException(RecordingAlarmScheduler.EXACT_ALARM_PERMISSION_MESSAGE)
+            throw exactRecordingAlarmAccessException()
         }
     }
+
+    private fun exactRecordingAlarmAccessException() =
+        com.streamvault.domain.model.ExactRecordingAlarmAccessException(
+            RecordingAlarmScheduler.EXACT_ALARM_PERMISSION_MESSAGE
+        )
 
     private suspend fun scheduleStartAlarmOrFail(recordingId: String, whenMs: Long) {
         when (val result = alarmScheduler.scheduleStart(recordingId, whenMs)) {
@@ -1266,15 +1427,22 @@ class RecordingManagerImpl @Inject constructor(
     private suspend fun observeActiveRecordingCountSync(): Int =
         activeJobsMutex.withLock { activeJobs.values.count { it.isActive } }
 
-    private fun existingOutputTarget(run: RecordingRunEntity): RecordingOutputTarget =
-        when {
-            !run.outputUri.isNullOrBlank() -> RecordingOutputTarget.DocumentTarget(
-                uri = android.net.Uri.parse(run.outputUri),
-                displayPath = run.outputDisplayPath
-            )
-            !run.outputDisplayPath.isNullOrBlank() -> RecordingOutputTarget.FileTarget(File(run.outputDisplayPath))
-            else -> throw IllegalStateException("Recording output target is unavailable.")
+    private suspend fun existingOutputTarget(run: RecordingRunEntity): RecordingOutputTarget = when {
+        run.outputUri?.startsWith("smb://", ignoreCase = true) == true -> {
+            val credentials = decodeSmbCredentials(run.outputCredentialsEncrypted, credentialCrypto)
+                ?: recordingStorageDao.get()?.let {
+                    decodeSmbCredentials(it.smbCredentialsEncrypted, credentialCrypto)
+                }
+                ?: throw IllegalStateException("SMB credentials are unavailable. Reconfigure the SMB recording folder.")
+            RecordingOutputTarget.SmbTarget(run.outputUri, credentials, run.outputDisplayPath)
         }
+        !run.outputUri.isNullOrBlank() -> RecordingOutputTarget.DocumentTarget(
+            uri = run.outputUri.toUri(),
+            displayPath = run.outputDisplayPath
+        )
+        !run.outputDisplayPath.isNullOrBlank() -> RecordingOutputTarget.FileTarget(File(run.outputDisplayPath))
+        else -> throw IllegalStateException("Recording output target is unavailable.")
+    }
 
     private fun RecordingRunEntity.toStandaloneDomain(): RecordingItem = RecordingItem(
         id = id,

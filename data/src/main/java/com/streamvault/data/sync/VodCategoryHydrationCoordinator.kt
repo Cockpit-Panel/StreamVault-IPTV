@@ -68,7 +68,9 @@ internal class VodCategoryHydrationCoordinator(
             if (provider.type != ProviderType.STALKER_PORTAL) {
                 return@withVodCategoryLock Result.success(Unit)
             }
-            val current = vodCategoryHydrationDao.get(providerId, categoryId)
+            val current = vodCategoryHydrationDao.get(providerId, categoryId)?.takeUnless {
+                it.isComplete && ContentCachePolicy.shouldRefresh(it.lastHydratedAt, ContentCachePolicy.CATALOG_TTL_MILLIS)
+            }
             if (current?.isComplete == true ||
                 (requestedPage != null && current != null && current.lastSuccessfulPage >= requestedPage) ||
                 (request == VodCategoryHydrationRequest.OPEN && (current?.lastSuccessfulPage ?: 0) > 0)
@@ -118,7 +120,12 @@ internal class VodCategoryHydrationCoordinator(
                         }
                         val pageFingerprint = page.items.joinToString("|") { it.rawItemId }
                             .takeIf(String::isNotEmpty)
-                        if (pageFingerprint != null && !seenPageFingerprints.add(pageFingerprint)) {
+                        if (hasRepeatedPageFingerprint(
+                                seenFingerprints = seenPageFingerprints,
+                                previousFingerprint = hydration?.lastPageFingerprint,
+                                currentFingerprint = pageFingerprint
+                            )
+                        ) {
                             val prior = hydration ?: VodCategoryHydrationEntity(providerId, categoryId)
                             hydration = prior.copy(
                                 lastAttemptedPage = page.page,
@@ -131,17 +138,12 @@ internal class VodCategoryHydrationCoordinator(
                                 hydration!!.lastError ?: "Portal repeated a catalog page"
                             )
                         }
-                        val category = categoryDao.getByProviderAndTypeSync(providerId, ContentType.VOD.name)
-                            .firstOrNull { it.categoryId == categoryId }
-                        val protected = category?.isUserProtected == true
                         val movies = page.items.mapNotNull { entry ->
                             (entry.item as? VodCatalogItem.MovieItem)?.movie
-                                ?.copy(isUserProtected = protected)
                                 ?.toEntity()
                         }
                         val series = page.items.mapNotNull { entry ->
                             (entry.item as? VodCatalogItem.SeriesItem)?.series
-                                ?.copy(isUserProtected = protected)
                                 ?.toEntity()
                         }
                         val entries = page.items.mapIndexed { rawIndex, entry ->
@@ -174,8 +176,22 @@ internal class VodCategoryHydrationCoordinator(
                         val terminationReason = page.terminationReason
                             ?: "page_limit".takeIf { pageLimitReached }
                         transactionRunner.inTransaction {
-                            movieDao.upsertCategoryPage(providerId, movies)
-                            seriesDao.upsertCategoryPage(providerId, series)
+                            // Protection can be edited while the network request is in flight.
+                            // Read just this category at commit time so a long COMPLETE request
+                            // cannot apply a stale cached flag and the page/checkpoint stay atomic.
+                            val protected = categoryDao.getByProviderTypeAndCategoryId(
+                                providerId = providerId,
+                                type = ContentType.VOD.name,
+                                categoryId = categoryId
+                            )?.isUserProtected == true
+                            movieDao.upsertCategoryPage(
+                                providerId,
+                                movies.map { it.copy(isUserProtected = protected) }
+                            )
+                            seriesDao.upsertCategoryPage(
+                                providerId,
+                                series.map { it.copy(isUserProtected = protected) }
+                            )
                             vodCatalogEntryDao.replacePage(providerId, categoryId, page.page, entries)
                             val persistedCount = vodCatalogEntryDao.countByCategory(providerId, categoryId)
                             hydration = VodCategoryHydrationEntity(
@@ -254,7 +270,9 @@ internal class VodCategoryHydrationCoordinator(
             if (provider.type != ProviderType.STALKER_PORTAL || provider.catalogLayout != CatalogLayout.SPLIT) {
                 return@withVodCategoryLock Result.success(Unit)
             }
-            var hydration = movieCategoryHydrationDao.get(providerId, movieCategoryId)
+            var hydration = movieCategoryHydrationDao.get(providerId, movieCategoryId)?.takeUnless {
+                it.isComplete && ContentCachePolicy.shouldRefresh(it.lastHydratedAt, ContentCachePolicy.CATALOG_TTL_MILLIS)
+            }
             var movieCount = movieDao.getCountByCategory(providerId, movieCategoryId).first()
             if (hydration?.isComplete == true ||
                 (requestedPage != null && hydration != null && hydration.lastSuccessfulPage >= requestedPage) ||
@@ -323,7 +341,12 @@ internal class VodCategoryHydrationCoordinator(
                         }
                         val pageFingerprint = page.items.joinToString("|") { it.rawItemId }
                             .takeIf(String::isNotEmpty)
-                        if (pageFingerprint != null && !seenPageFingerprints.add(pageFingerprint)) {
+                        if (hasRepeatedPageFingerprint(
+                                seenFingerprints = seenPageFingerprints,
+                                previousFingerprint = hydration?.lastPageFingerprint,
+                                currentFingerprint = pageFingerprint
+                            )
+                        ) {
                             val prior = hydration ?: MovieCategoryHydrationEntity(providerId, movieCategoryId)
                             hydration = prior.copy(
                                 lastAttemptedPage = page.page,
@@ -486,4 +509,13 @@ internal class VodCategoryHydrationCoordinator(
             ?: return Result.error("Unable to resolve VOD category for derived Series")
         return hydrateSplitVodCategory(providerId, movieCategoryId, request, ContentType.SERIES)
     }
+}
+
+private fun hasRepeatedPageFingerprint(
+    seenFingerprints: MutableSet<String>,
+    previousFingerprint: String?,
+    currentFingerprint: String?
+): Boolean {
+    if (currentFingerprint == null) return false
+    return previousFingerprint == currentFingerprint || !seenFingerprints.add(currentFingerprint)
 }

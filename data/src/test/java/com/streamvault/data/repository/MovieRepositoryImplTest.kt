@@ -12,6 +12,7 @@ import com.streamvault.data.local.dao.XtreamContentIndexDao
 import com.streamvault.data.local.dao.XtreamIndexJobDao
 import com.streamvault.data.local.DatabaseTransactionRunner
 import com.streamvault.data.local.entity.FavoriteEntity
+import com.streamvault.data.local.entity.CategoryEntity
 import com.streamvault.data.local.entity.MovieBrowseEntity
 import com.streamvault.data.local.entity.MovieCategoryHydrationEntity
 import com.streamvault.data.local.entity.MovieEntity
@@ -19,10 +20,12 @@ import com.streamvault.data.local.entity.PlaybackHistoryLiteEntity
 import com.streamvault.data.local.entity.ProviderEntity
 import com.streamvault.data.local.entity.XtreamIndexJobEntity
 import com.streamvault.data.mapper.toEntity
+import com.streamvault.data.mapper.toDomain
 import com.streamvault.data.provider.ProviderCapabilityResolver
 import com.streamvault.data.provider.TypedProviderClientFactory
 import com.streamvault.data.provider.toProviderSnapshot
 import com.streamvault.data.preferences.PreferencesRepository
+import com.streamvault.data.util.movieLogicalGroupId
 import com.streamvault.data.remote.stalker.StalkerDeviceProfile
 import com.streamvault.data.remote.stalker.StalkerProviderProfile
 import com.streamvault.data.remote.stalker.StalkerProvider
@@ -31,12 +34,15 @@ import com.streamvault.data.remote.stalker.StalkerCategoryRecord
 import com.streamvault.data.remote.stalker.StalkerItemRecord
 import com.streamvault.data.remote.stalker.StalkerPagedItems
 import com.streamvault.data.remote.stalker.StalkerRemoteIdentityResolver
+import com.streamvault.data.remote.stalker.stalkerStableHashId
 import com.streamvault.data.remote.dto.XtreamCategory
 import com.streamvault.data.remote.dto.XtreamStream
 import com.streamvault.data.remote.stalker.StalkerApiService
+import com.streamvault.data.remote.stalker.delegateSortedPagingToBasicStubs
 import com.streamvault.data.remote.xtream.XtreamApiService
 import com.streamvault.data.remote.xtream.XtreamStreamUrlResolver
 import com.streamvault.data.security.CredentialCrypto
+import com.streamvault.data.security.CredentialDecryptionException
 import com.streamvault.data.sync.SyncManager
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.LibraryBrowseQuery
@@ -78,6 +84,8 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class MovieRepositoryImplTest {
 
@@ -105,6 +113,81 @@ class MovieRepositoryImplTest {
     }
     private val transactionRunner = object : DatabaseTransactionRunner {
         override suspend fun <T> inTransaction(block: suspend () -> T): T = block()
+    }
+
+    @Test
+    fun `explicit provider variant preference is reported for its movie group`() = runTest {
+        val movie = movieRecord(
+            id = 10L,
+            name = "Space Run (2024) 4K HEVC",
+            genre = "Action",
+            categoryId = 3L,
+            rating = 8f
+        )
+        whenever(movieDao.getById(movie.id)).thenReturn(movie)
+        val logicalGroupId = movieLogicalGroupId(movie.toDomain())
+        val repository = createRepository(
+            duplicateHandlingMode = VodDuplicateHandlingMode.SMART,
+            preferredVariants = mapOf("${movie.providerId}|$logicalGroupId" to 11L)
+        )
+
+        assertThat(repository.hasExplicitMovieVariantSelection(movie.id)).isTrue()
+    }
+
+    @Test
+    fun `missing provider variant preference is not treated as a manual choice`() = runTest {
+        val movie = movieRecord(
+            id = 10L,
+            name = "Space Run (2024) 4K HEVC",
+            genre = "Action",
+            categoryId = 3L,
+            rating = 8f
+        )
+        whenever(movieDao.getById(movie.id)).thenReturn(movie)
+        val repository = createRepository(duplicateHandlingMode = VodDuplicateHandlingMode.SMART)
+
+        assertThat(repository.hasExplicitMovieVariantSelection(movie.id)).isFalse()
+    }
+
+    @Test
+    fun `movie preview contains background credential decryption failure`() = runTest {
+        val uncaughtExceptionLatch = CountDownLatch(1)
+        var uncaughtException: Throwable? = null
+        val previousUncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error ->
+            uncaughtException = error
+            uncaughtExceptionLatch.countDown()
+        }
+
+        try {
+            whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+            whenever(categoryDao.getByProviderAndType(7L, ContentType.MOVIE.name)).thenReturn(
+                flowOf(listOf(CategoryEntity(providerId = 7L, categoryId = 42L, name = "Action", type = ContentType.MOVIE)))
+            )
+            whenever(movieDao.getByCategoryPreview(7L, 42L, 18)).thenReturn(flowOf(emptyList()))
+
+            val provider = Provider(
+                id = 7L,
+                name = "Xtream",
+                type = ProviderType.XTREAM_CODES,
+                serverUrl = "https://example.com",
+                username = "user",
+                password = "pass",
+                status = ProviderStatus.ACTIVE
+            )
+            whenever(providerCapabilityResolver.snapshot(7L))
+                .thenReturn(provider.toProviderSnapshot())
+                .thenThrow(CredentialDecryptionException())
+
+            val result = createRepository().getCategoryPreviewRows(7L, listOf(42L), 18).first()
+
+            assertThat(result).containsKey(42L)
+            verify(providerCapabilityResolver, timeout(1_000).times(2)).snapshot(7L)
+            assertThat(uncaughtExceptionLatch.await(300, TimeUnit.MILLISECONDS)).isFalse()
+            assertThat(uncaughtException).isNull()
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previousUncaughtExceptionHandler)
+        }
     }
 
     @Test
@@ -578,6 +661,44 @@ class MovieRepositoryImplTest {
     }
 
     @Test
+    fun `stalker preview keeps wildcard-only movie category`() = runTest {
+        val wildcardId = stalkerStableHashId(7L, ContentType.MOVIE, "*")
+        whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+        whenever(categoryDao.getByProviderAndType(7L, ContentType.MOVIE.name)).thenReturn(
+            flowOf(
+                listOf(
+                    CategoryEntity(
+                        providerId = 7L,
+                        categoryId = wildcardId,
+                        name = "*",
+                        type = ContentType.MOVIE
+                    )
+                )
+            )
+        )
+        whenever(movieDao.getCountByCategory(7L, wildcardId)).thenReturn(flowOf(18))
+        whenever(movieCategoryHydrationDao.get(7L, wildcardId)).thenReturn(null)
+        whenever(movieDao.getByCategoryPreview(7L, wildcardId, 18)).thenReturn(
+            flowOf(
+                listOf(
+                    MovieBrowseEntity(
+                        id = 1L,
+                        streamId = 1L,
+                        name = "Movie",
+                        categoryId = wildcardId,
+                        providerId = 7L
+                    )
+                )
+            )
+        )
+        stubProvider(stalkerProvider())
+
+        val result = createRepository().getCategoryPreviewRows(7L, listOf(wildcardId), 18).first()
+
+        assertThat(result[wildcardId]).hasSize(1)
+    }
+
+    @Test
     fun `stalker preview hydration survives preview flow cancellation`() = runTest {
         val requestStarted = CompletableDeferred<Unit>()
         val releaseRequest = CompletableDeferred<Unit>()
@@ -686,7 +807,7 @@ class MovieRepositoryImplTest {
     }
 
     @Test
-    fun `complete request hydrates every advertised stalker movie page before returning`() = runTest {
+    fun `complete request opens one page and leaves remaining pages to background indexing`() = runTest {
         whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
         whenever(preferencesRepository.vodCategoryLoadMode).thenReturn(flowOf(VodCategoryLoadMode.PAGED))
         whenever(movieDao.getCountByCategory(7L, 42L)).thenReturn(
@@ -715,10 +836,9 @@ class MovieRepositoryImplTest {
             VodCategoryHydrationRequest.COMPLETE
         )
 
-        (1..3).forEach { page ->
-            verify(stalkerApiService).getVodStreamsPage(any(), any(), anyOrNull(), eq(page))
-        }
-        verify(stalkerApiService, never()).getVodStreamsPage(any(), any(), anyOrNull(), eq(4))
+        verify(stalkerApiService).getVodStreamsPage(any(), any(), anyOrNull(), eq(1))
+        verify(stalkerApiService, never()).getVodStreamsPage(any(), any(), anyOrNull(), eq(2))
+        verify(syncManager).prioritizeStalkerIndexCategory(7L, ContentType.MOVIE, 42L)
     }
 
     @Test
@@ -748,7 +868,7 @@ class MovieRepositoryImplTest {
             Result.success(stalkerMoviePage(page = 4, itemCount = 14))
         )
 
-        createRepository().getMoviesByCategoryPage(7L, 42L, limit = 60, offset = 60).first()
+        createRepository().requestCategoryHydration(7L, 42L, VodCategoryHydrationRequest.NEXT_PAGE)
 
         verify(stalkerApiService).getVodStreamsPage(any(), any(), anyOrNull(), eq(4))
         verify(stalkerApiService, never()).getVodStreamsPage(any(), any(), anyOrNull(), eq(5))
@@ -848,12 +968,12 @@ class MovieRepositoryImplTest {
     }
 
     @Test
-    fun `searchMovies returns empty list when sqlite throws for malformed fts query`() = runTest {
+    fun `searchMovies falls back to paged browse rows when fts query throws`() = runTest {
         whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
         whenever(movieDao.search(eq(7L), any(), any())).thenReturn(
             flow { throw SQLiteException("malformed MATCH expression") }
         )
-        whenever(movieDao.searchFallback(eq(7L), any(), any())).thenReturn(
+        whenever(movieDao.getByProviderPage(eq(7L), any(), any())).thenReturn(
             flowOf(
                 listOf(
                     movieEntity(
@@ -1148,6 +1268,39 @@ class MovieRepositoryImplTest {
         verify(movieDao, never()).getByProviderCursorPage(any(), any())
     }
 
+    @Test
+    fun `browseMovies groups duplicates while using the cursor window`() = runTest {
+        whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+        whenever(movieDao.getCount(7L)).thenReturn(flowOf(2))
+        whenever(movieDao.getFreshCursorPage(7L, 40)).thenReturn(
+            listOf(
+                movieEntity(id = 101L, name = "Arrival HD", genre = "Sci-Fi", categoryId = 42L, rating = 7.9f)
+                    .copy(year = "2016", releaseDate = "2016-11-11", addedAt = 20L),
+                movieEntity(id = 102L, name = "Arrival 4K", genre = "Sci-Fi", categoryId = 42L, rating = 7.9f)
+                    .copy(year = "2016", releaseDate = "2016-11-11", addedAt = 10L)
+            )
+        )
+        whenever(favoriteDao.getAllByType(7L, ContentType.MOVIE.name)).thenReturn(flowOf(emptyList()))
+
+        val result = createRepository(
+            duplicateHandlingMode = VodDuplicateHandlingMode.SMART,
+            variantPreferenceMode = VodVariantPreferenceMode.BEST_QUALITY
+        ).browseMovies(
+            LibraryBrowseQuery(
+                providerId = 7L,
+                sortBy = LibrarySortBy.LIBRARY,
+                offset = 0,
+                limit = 20
+            )
+        ).first()
+
+        assertThat(result.totalCount).isEqualTo(1)
+        assertThat(result.items).hasSize(1)
+        assertThat(result.items.single().selectedVariantId).isEqualTo(102L)
+        verify(movieDao).getFreshCursorPage(7L, 40)
+        verify(movieDao, never()).getByProviderPage(any(), any(), any())
+    }
+
     private fun createRepository(
         duplicateHandlingMode: VodDuplicateHandlingMode = VodDuplicateHandlingMode.SHOW_ALL,
         variantPreferenceMode: VodVariantPreferenceMode = VodVariantPreferenceMode.BALANCED,
@@ -1180,6 +1333,7 @@ class MovieRepositoryImplTest {
     }
 
     private suspend fun stubProvider(provider: Provider) {
+        stalkerApiService.delegateSortedPagingToBasicStubs()
         whenever(providerDao.getById(provider.id)).thenReturn(provider.toEntity())
         val snapshot = provider.toProviderSnapshot()
         whenever(providerCapabilityResolver.snapshot(provider.id)).thenReturn(snapshot)

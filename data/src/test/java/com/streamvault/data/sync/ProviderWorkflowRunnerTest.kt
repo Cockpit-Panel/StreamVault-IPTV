@@ -48,6 +48,24 @@ class ProviderWorkflowRunnerTest {
     }
 
     @Test
+    fun `cooperative deferral clears the lease without publishing a failure and can immediately resume`() = runTest {
+        insertProvider()
+        val disposition = runner.execute(PROVIDER_ID, ProviderWorkflowPhase.EPG, ProviderWorkflowReason.PERIODIC) {
+            ProviderWorkflowOutcome.Deferred
+        }
+        assertThat(disposition).isEqualTo(ProviderWorkflowDisposition.RETRY)
+        val workflow = database.providerWorkflowDao().getWorkflow(PROVIDER_ID)!!
+        assertThat(workflow.state).isEqualTo(ProviderWorkflowState.PENDING)
+        assertThat(workflow.leaseToken).isNull()
+        assertThat(workflow.lastErrorCode).isNull()
+        assertThat(database.providerWorkflowDao().getPhases(PROVIDER_ID, workflow.generation).single().state)
+            .isEqualTo(ProviderWorkflowPhaseState.PENDING)
+        assertThat(runner.execute(PROVIDER_ID, ProviderWorkflowPhase.EPG, ProviderWorkflowReason.PERIODIC) {
+            ProviderWorkflowOutcome.Success()
+        }).isEqualTo(ProviderWorkflowDisposition.SUCCEEDED)
+    }
+
+    @Test
     fun `successful execution publishes the terminal phase and workflow`() = runTest {
         insertProvider()
 
@@ -131,6 +149,22 @@ class ProviderWorkflowRunnerTest {
         val workflow = dao.getWorkflow(PROVIDER_ID)!!
         assertThat(workflow.generation).isEqualTo(2L)
         assertThat(workflow.state).isEqualTo(ProviderWorkflowState.PENDING)
+    }
+
+    @Test
+    fun `superseded commit fence exits without publishing a retry or failure`() = runTest {
+        insertProvider()
+        val dao = database.providerWorkflowDao()
+        val disposition = runner.execute(PROVIDER_ID, ProviderWorkflowPhase.PRIMARY_CATALOG, ProviderWorkflowReason.PERIODIC) {
+            dao.request(providerId = PROVIDER_ID, phase = ProviderWorkflowPhase.PREPARE,
+                reason = ProviderWorkflowReason.CONFIG_CHANGE, now = System.currentTimeMillis(), supersede = true, force = true)
+            throw ProviderWorkflowSupersededException(PROVIDER_ID, 1)
+        }
+        assertThat(disposition).isEqualTo(ProviderWorkflowDisposition.SUPERSEDED)
+        val workflow = dao.getWorkflow(PROVIDER_ID)!!
+        assertThat(workflow.generation).isEqualTo(2L)
+        assertThat(workflow.state).isEqualTo(ProviderWorkflowState.PENDING)
+        assertThat(workflow.lastErrorCode).isNull()
     }
 
     @Test

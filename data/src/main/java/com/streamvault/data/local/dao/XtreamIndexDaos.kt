@@ -38,6 +38,30 @@ abstract class XtreamContentIndexDao {
         remoteId: String
     ): XtreamContentIndexEntity?
 
+    @Query(
+        """
+        SELECT * FROM xtream_content_index
+        WHERE provider_id = :providerId
+          AND content_type = :contentType
+          AND remote_id IN (:remoteIds)
+        """
+    )
+    abstract suspend fun getByRemoteIds(
+        providerId: Long,
+        contentType: String,
+        remoteIds: List<String>
+    ): List<XtreamContentIndexEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM xtream_content_index
+        WHERE provider_id = :providerId
+          AND content_type = :contentType
+          AND stale_state = 'ACTIVE'
+        """
+    )
+    abstract suspend fun countActiveRows(providerId: Long, contentType: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     abstract suspend fun upsert(entity: XtreamContentIndexEntity)
 
@@ -103,11 +127,47 @@ abstract class XtreamContentIndexDao {
     )
     abstract suspend fun markRowsStaleForProviderAndType(providerId: Long, contentType: String): Int
 
+    @Query("""
+        UPDATE xtream_content_index SET stale_state = 'ACTIVE', error_state = NULL
+        WHERE provider_id = :providerId AND content_type = :contentType AND (
+            (:contentType = 'MOVIE' AND local_content_id IN
+                (SELECT id FROM movies WHERE provider_id = :providerId AND category_id = :categoryId)) OR
+            (:contentType = 'SERIES' AND local_content_id IN
+                (SELECT id FROM series WHERE provider_id = :providerId AND category_id = :categoryId))
+        )
+    """)
+    abstract suspend fun markCategoryRowsFresh(providerId: Long, contentType: String, categoryId: Long): Int
+
     @Query("DELETE FROM xtream_content_index WHERE provider_id = :providerId")
     abstract suspend fun deleteByProvider(providerId: Long): Int
 
     @Query("DELETE FROM xtream_content_index WHERE provider_id = :providerId AND content_type = :contentType")
     abstract suspend fun deleteByProviderAndType(providerId: Long, contentType: String): Int
+
+    @Query("""
+        INSERT INTO xtream_content_index (
+            provider_id, content_type, remote_id, local_content_id, name,
+            category_id, category_name, image_url, container_extension, rating,
+            added_at, remote_updated_at, is_adult, indexed_at, detail_hydrated_at,
+            stale_state, error_state, sync_fingerprint
+        )
+        SELECT provider_id, 'LIVE', CAST(stream_id AS TEXT),
+            CASE WHEN id > 0 THEN id ELSE NULL END, name,
+            category_id, COALESCE(category_name, group_title), logo_url, NULL, 0,
+            0, 0, is_adult, :indexedAt, :indexedAt, 'ACTIVE', NULL, sync_fingerprint
+        FROM channels WHERE provider_id = :providerId
+    """)
+    protected abstract suspend fun insertLiveIndexFromChannels(providerId: Long, indexedAt: Long)
+
+    @Query("SELECT COUNT(*) FROM xtream_content_index WHERE provider_id = :providerId AND content_type = 'LIVE'")
+    protected abstract suspend fun countLiveIndex(providerId: Long): Int
+
+    @Transaction
+    open suspend fun replaceLiveIndexFromChannels(providerId: Long, indexedAt: Long): Int {
+        deleteByProviderAndType(providerId, "LIVE")
+        insertLiveIndexFromChannels(providerId, indexedAt)
+        return countLiveIndex(providerId)
+    }
 
     @Query(
         """
@@ -190,6 +250,33 @@ abstract class XtreamContentIndexDao {
     open suspend fun pruneOrphanLocalContentRows(): Int =
         pruneOrphanLiveRows() + pruneOrphanMovieRows() + pruneOrphanSeriesRows()
 
+    // Coverage uses indexed_at rather than stale_state so cached search results remain usable.
+    @Query("UPDATE xtream_content_index SET indexed_at = 0 WHERE provider_id = :providerId AND content_type = :contentType")
+    abstract suspend fun beginSnapshot(providerId: Long, contentType: String): Int
+
+    @Query("DELETE FROM xtream_content_index WHERE provider_id = :providerId AND content_type = :contentType AND indexed_at = 0")
+    protected abstract suspend fun deleteUnseenIndexRows(providerId: Long, contentType: String): Int
+
+    @Query("""DELETE FROM movies WHERE provider_id = :providerId AND CAST(stream_id AS TEXT) IN
+        (SELECT remote_id FROM xtream_content_index WHERE provider_id = :providerId AND content_type = 'MOVIE' AND indexed_at = 0)""")
+    protected abstract suspend fun deleteUnseenMovies(providerId: Long): Int
+
+    @Query("""DELETE FROM series WHERE provider_id = :providerId AND COALESCE(NULLIF(provider_series_id, ''), CAST(series_id AS TEXT)) IN
+        (SELECT remote_id FROM xtream_content_index WHERE provider_id = :providerId AND content_type = 'SERIES' AND indexed_at = 0)""")
+    protected abstract suspend fun deleteUnseenSeries(providerId: Long): Int
+
+    /** Only a complete successful snapshot may remove remotely deleted content. */
+    @Transaction
+    open suspend fun pruneCompletedSnapshot(providerId: Long, contentType: String): Int {
+        val deleted = when (contentType) {
+            "MOVIE" -> deleteUnseenMovies(providerId)
+            "SERIES" -> deleteUnseenSeries(providerId)
+            else -> error("Unsupported snapshot type")
+        }
+        deleteUnseenIndexRows(providerId, contentType)
+        return deleted
+    }
+
     @Transaction
     open suspend fun pruneStaleLocalContentRows(providerId: Long, contentType: String): Int {
         val deleted = when (contentType) {
@@ -212,6 +299,18 @@ interface XtreamIndexJobDao {
 
     @Query("SELECT * FROM xtream_index_jobs WHERE provider_id = :providerId AND section = :section")
     suspend fun get(providerId: Long, section: String): XtreamIndexJobEntity?
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM xtream_index_jobs
+            WHERE provider_id = :providerId
+              AND section IN ('LIVE', 'MOVIE', 'SERIES')
+              AND state IN ('QUEUED', 'RUNNING')
+        )
+        """
+    )
+    suspend fun hasPendingCatalogWork(providerId: Long): Boolean
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: XtreamIndexJobEntity)

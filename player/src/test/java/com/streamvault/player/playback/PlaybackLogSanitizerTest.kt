@@ -4,6 +4,21 @@ import com.google.common.truth.Truth.assertThat
 import org.junit.Test
 
 class PlaybackLogSanitizerTest {
+    @Test fun `compressed engine parameters are redacted from errors`() {
+        assertThat(PlaybackLogSanitizer.sanitizeMessage("HTTP error http://service/nzb/create?lz=secret&token=private"))
+            .isEqualTo("HTTP error http://service/nzb/create?lz=<redacted>&token=<redacted>")
+    }
+    @Test
+    fun `subtitle origin logging removes private path and query`() {
+        val sanitized = PlaybackLogSanitizer.sanitizeOrigin(
+            "https://subtitles.example.test/private/configured/path.srt?token=hidden"
+        )
+
+        assertThat(sanitized).isEqualTo("https://subtitles.example.test")
+        assertThat(sanitized).doesNotContain("private")
+        assertThat(sanitized).doesNotContain("hidden")
+    }
+
     @Test
     fun `redacts live username and password path segments`() {
         val sanitized = PlaybackLogSanitizer.sanitizeUrl(

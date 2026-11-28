@@ -2,6 +2,366 @@
 
 All notable product changes are recorded in this document.
 
+## [1.2.6]
+
+### Added
+- Added optional playback webhooks for movies, episodes and live TV, with start, pause, resume, stop, periodic progress and watched-threshold events, including known external IDs and separate series identities.
+- Added Settings → App & Remote → Playback webhooks with up to four named destinations, custom authentication headers, event and content filters, configurable progress intervals and watched thresholds, payload previews, native test events and delivery diagnostics. The feature is off by default and localized across all 38 advertised locales.
+- Added encrypted webhook configuration excluded from backups, independent destination delivery, expiring real-time updates and recoverable history delivery with bounded retries.
+- Added native JSON for home automation and custom receivers, plus Jellyfin and Yamtrack payload formats. Yamtrack episodes require actual episode IMDb/TVDB IDs; standalone Watcharr integration is not supported. See the [playback webhook guide](PLAYBACK_WEBHOOKS.md) for setup and receiver limitations.
+- Added URI-safe deep links for movies, series, episodes and live channels, allowing Android TV launchers to open details or start playback with resume or start-over behavior. See the [external launcher integration guide](EXTERNAL_LAUNCHER_INTEGRATION.md).
+- Added a Favorites preview channel for supported movies, series and live channels, with reactive updates, saved ordering, localized metadata and links that open the selected item.
+
+### Changed
+- Separated selected and focused states across navigation, Live TV, Movies, Series, Search, Settings and dialogs, with shared control styles, focus rings, and initial Play focus on movie and series detail pages.
+- Unified the playback channel and category browsers with matching compact panels, readable channel and category names, quieter archive indicators, and consistent selected and focused states across themes and right-to-left layouts.
+- Moved Adjust EPG Match from Guide Options into the TV Guide channel long-press menu, where it applies to the selected channel.
+- Restored the top featured card in the Modern Movies and Series libraries with independent settings for Hidden, Latest releases, Recently added (movies) / Recently updated (series), Continue watching, Feeling lucky and For you. Series also offers Up next, advancing at 90% completion or after an explicit watched mark. Recommendations use local genre affinity from history and the connected Trakt watchlist.
+- Added Favorites and custom-group actions to movie and series posters in the unified VOD tab's long-press menu.
+- Added a Continue Watching shelf to unified VOD and long-press removal across VOD, Movies and Series, including the Classic Movies and Series in-progress views. Confirming removal clears saved playback progress.
+
+### Fixed
+- Fixed the playback channel browser showing an empty or previous playlist for user-created groups, including the first custom group, and failing to recognize switches between custom groups.
+- Restored Left from the playback channel list opening Categories, while Back closes the browser.
+- Fixed Stalker movie and series indexing getting stranded after expired sessions or temporary failures; retries preserve page checkpoints, honor throttling cooldowns without spending category retry budget, and recover recognized legacy transient failures.
+- Fixed transient Stalker guide failures being recorded as unsupported, which could suppress later forced guide refreshes.
+- Improved Xtream recovery for partial category failures, including action-level HTTP 403 responses, by retrying from the saved category cursor while keeping account authentication errors terminal; catalog and XMLTV Retry-After deadlines now persist across restarts.
+- Fixed completed movies and episodes with no autoplay next item remaining on the final frame; playback now returns to the originating detail or, for direct local-catalog playback, opens the matching movie or series detail.
+- Improved OpenSubtitles searches for provider titles containing numbering or subtitle tags, with ID-first matching and a cleaned-title fallback.
+- Fixed SMB3 recording storage setup failing with "Session setup failed" in release builds by retaining the AES-CMAC provider required for SMB signing, alongside the existing MD4 authentication support.
+- Fixed hidden movie and series categories appearing in search results and Recently Added sections; fresh previews now exclude hidden categories before applying their result limit.
+- Fixed Live TV categories with more than 200 channels stopping at the first page; counts now show the full category total and scrolling loads the remaining channels.
+
+## [1.2.5]
+
+### Added
+- Added Live TV category and channel ordering for individual providers and combined profiles, with manual arrangements, alphabetical sorting, and recently or most watched channels.
+- Added QR pairing to reorder and pin Live TV categories and arrange their channels from a phone, with multi-select, position controls, undo and redo.
+- Added backup and restore support for category and channel order, including safe migration of existing combined profiles.
+- Added a redesigned Live TV overlay for Android TV with channel and programme information, a single D-pad action row, and on-screen DVR controls for rewind, play/pause, forward and jump to live.
+- Added Live TV subtitle and audio side sheets on Android TV, including subtitle tracks, real-time translation, subtitle delay and loading subtitles from the device.
+- Added localized "Closed Captions" naming for in-band CEA-608/708 caption tracks, numbered when a stream has more than one.
+- Added per-channel M3U request headers from Kodi/Xtream-style `url|Referer=...&User-Agent=...` suffixes, plus playlist-level and per-entry `user-agent` attributes, so channels that require a Referer or custom User-Agent can open.
+- Added Stremio add-on subtitle and Cast request-header messages across all 38 advertised locales.
+
+### Changed
+- Automatic sync now runs during playback and recording by default; the existing setting can still defer it, and saved preferences are preserved.
+- Live TV subtitle, audio and delay menus now open in the same end-edge side sheet as More, and the overlay idle timer pauses while a side sheet is open.
+- Raised the default Live TV overlay timeout from 4 to 6 seconds.
+- Recording action labels now use higher-contrast text and TV-readable typography.
+- Refined Turkish localization for Android TV, including IPTV/EPG terminology, plural and percentage formatting, and shorter labels for TV layouts.
+
+### Fixed
+- Fixed low-memory VOD playback ignoring explicit MEDIUM or LARGE buffer duration preferences; AUTO keeps its conservative low-memory policy.
+- Fixed manual Stalker and Xtream movie and series sync resuming an unfinished scan without revisiting already scanned categories; manual refresh now starts a new scan and reloads categories.
+- Fixed Xtream EPG indexing getting stuck after an interrupted sync by recovering orphaned workflow phases and persisting the result of forced EPG retries.
+- Improved Stremio account sync for large libraries by processing imports in batches, preserving partial progress for retries, and adding privacy-safe failure diagnostics. Failed syncs no longer update the last successful sync time.
+- Fixed Live TV overlay focus and Back handling on Android TV: Back and Info close an open tray before the overlay, focus returns to the pill that opened it, and focus no longer resets when buffering changes the track lists.
+- Fixed the Live TV side-sheet channel line reordering in right-to-left languages, and added a localized empty state when the audio sheet has no tracks.
+- Fixed downloads remaining pending indefinitely after repeated temporary failures; the final retry can now run and report a failure if it does not succeed.
+- Fixed the TV Guide showing no channels or stopping early when hidden categories occur before visible channels; guide controls now remain available in the empty state.
+- Fixed TV D-pad navigation getting trapped in Search, Guide category filter, and Category Controls fields; arrow keys now move the cursor within text and move focus to adjacent controls at text boundaries.
+- Fixed TV Guide focus returning to the first channel after leaving full-screen playback or loading more channels; the guide now restores the playing channel and keeps focus while paging.
+- Fixed TS and HLS recordings ending before their scheduled stop being reported as complete; early stream ends are retried and failed captures retain non-empty partial output for playback.
+- Fixed recording stop and foreground-timeout races overwriting terminal status, and made saved partial recordings playable from the recording browser.
+- Fixed Xtream live recordings being classified from stale container metadata instead of the resolved stream URL, which could select the HLS recorder for an MPEG-TS stream and leave a zero-byte recording.
+- Fixed downloaded external subtitles not being recognized or auto-selected when Media3 prefixes their track IDs during source merging.
+- Fixed TV focus jumping to Home when opening Downloads or switching Series and Movies to Saved/full-library browsing; focus now returns to screen content, with the active tab as a fallback.
+- Fixed M3U entries that pass request headers as Kodi/Xtream-style `url|Referer=...&User-Agent=...` suffixes being rejected during import instead of applied at playback.
+
+## [1.2.4]
+
+### Added
+- Added app-wide text sizing controls, defaulting to 100%, with options to follow the device setting or choose a custom size from 80% to 150%.
+- Added Trakt sign-in choices for browser authorization or device-code approval from a phone, with a QR code and encrypted recovery of pending approvals.
+- Expanded Stremio catalog support for live TV and custom media types, configurable catalog filters, add-on discovery, and an in-app programme guide.
+- Added Stremio account device linking, encrypted local credentials, linked add-on imports, and two-way library and viewing-progress sync, including watched episode state.
+- Added Home Continue Watching, Recently Watched and Up Next, Android TV Watch Next integration, resume/start-over/dismiss actions, library sorting, and season/show watched controls. Dismissed progress is preserved in backups.
+- Added per-series release tracking, an upcoming episode calendar, and periodic background notifications for new episodes.
+- Added support for Stremio stream metadata, inline and add-on subtitles, activity events, torrent handoff, external playback, and IPFS/IPNS HTTP gateway URLs.
+- Added an optional Stremio Service connection for archive, FTP and Usenet streams. The service runs separately from the Android app.
+- Added Stremio item deep links and localized new account, viewing and notification content in all 38 advertised locales.
+
+### Changed
+- Stremio library and playback history now retain add-on identity and exact video IDs across navigation, resume, backups and Android TV Watch Next.
+- Stremio live TV catalogs and programme guides are available under Extensions; they do not become IPTV provider channels in the main Live TV tab.
+
+### Fixed
+- Fixed Trakt sign-in staying pending when the browser does not return to StreamVault by adding a direct app handoff fallback.
+- Fixed Xtream movie and series refresh recovery: failed categories no longer loop without progress, retries resume from saved checkpoints, Settings returns control after work is queued, and deleted VOD items are reconciled only after a complete successful refresh.
+- Fixed archive seeks through Stremio Service by preventing an extra response byte from corrupting later requests on a reused connection.
+- Fixed VOD player controls disappearing while navigating with the remote; the idle timer now restarts after each key press.
+- Raised XMLTV ingestion limits for very large feeds to 2 GiB downloaded and 4 GiB decompressed while keeping parsing streamed.
+- Fixed torrent playback on Android devices with 16 KiB memory pages by updating bundled native libraries.
+- Fixed SMB recording playback by avoiding provider-stream resolution for app-private recording URIs.
+- Fixed the EPG phone pairing panel title and explanatory text rendering black in dark mode; its text now follows the active theme colors.
+
+## [1.2.3]
+
+### Added
+- Added support for launcher shortcuts to open the Downloads screen directly.
+- Added backup export selection so you can choose which sections to include when saving, sharing, or uploading a backup to Google Drive.
+- Added QR-based phone setup for EPG sources and Stremio add-ons, so their URLs can be submitted from a phone on the same local network.
+- Added recognition of Brazilian Portuguese sports listings, including matchups, broadcast notes, and Brazilian and South American competitions.
+
+### Changed
+- Improved M3U catch-up playback by preserving playlist replay modes and time corrections, supporting additional replay URL formats, and adding a configurable fallback query format. Eligible past guide programmes can now play when replay is advertised but the archive window is unspecified.
+- Channel, movie, series, and VOD category searches now ignore Latin accents (for example, “café” matches “cafe”). Existing catalogs upgrade automatically, with their content preserved.
+- Reduced HLS playback allocations and released obsolete live-stream cache data while preserving resources needed by playback and shared recordings.
+- Reduced background UI work during playback by stopping hidden playback controls from collecting state updates; reopening controls and open settings or chapter sheets continue receiving current values.
+- Improved playback interruption diagnostics to distinguish rebuffering from dropped frames and track interruption durations more accurately.
+- VOD timelines can now be scrubbed with the D-pad in 10-second steps; holding a direction previews repeated seeks, and releasing applies the selected position.
+
+### Fixed
+- Fixed live TV continuing to play in the background after leaving the player, including when exiting while a channel was still loading. Playback and the Android media session are now released immediately, and abandoned Home or Guide previews are closed.
+- Fixed Hardware Only video decoding being overridden after live TV stalls; recovery now preserves explicit audio and video decoder settings and excludes software video decoders in Hardware Only mode.
+- Fixed channel numbers appearing in Guide Favorites views and selected-channel details when Live TV numbering is set to Hidden.
+- Fixed external subtitles disappearing after playback retries, reconnects, buffering, or when replaying a movie: attached subtitles are restored with the rebuilt source, downloaded OpenSubtitles files are kept in durable app storage and remembered for that movie, and replaced subtitle files are cleaned up.
+- Fixed M3U catch-up URL generation for legacy date placeholders and additional provider path/query styles, and stopped offering archive playback when the configured fallback cannot build a URL.
+- Fixed the player showing a generic recording error when Android alarm access is missing; it now explains how to enable access and retry.
+- Fixed the temporary torrent cache clear action to confirm when the cache was cleared successfully.
+- Fixed deleted downloads leaving partial files behind after earlier failed attempts.
+- Fixed TV remote navigation on Downloads so playback and delete actions, confirmation buttons, and items remain reachable and focused.
+- Fixed interruptions during on-demand playback when an idle connection closes, by retrying the interrupted download in place.
+- Fixed Android TV guide publication failing when the platform rejects SQL filters on programme queries.
+- Fixed eligible live MPEG-TS channels remaining unavailable after an Android TV-input video surface was recreated; playback now makes one safe recovery attempt.
+- Fixed interrupted Stalker guide downloads being marked fresh and losing automatic retry; useful partial guide data is retained until a complete refresh succeeds.
+- Fixed automatic guide refreshes stopping after temporary HTTP errors such as 429 and 503; they now retain cached guide data and retry, while authentication failures remain terminal.
+- Fixed a Sports tab crash on Android 11 when initializing Brazilian Portuguese EPG title parsing.
+- Fixed HLS playback failing on master playlists with `EXT-X-MEDIA` rendition tags missing the required `NAME` attribute.
+- Fixed some more backup and restore bugs.
+- Fixed sports listings ending in `- VT` appearing as scheduled matches instead of replays, and localized the new league names in Sports.
+- Fixed automatic background EPG refreshes and freshness-repair jobs ignoring the defer-while-busy preference during playback, while preserving manual refreshes and explicit overlap settings.
+- Fixed M3U guide imports already in progress continuing after playback starts; they now defer safely, retain existing guide data, and can retry after playback stops.
+- Fixed automatic Xtream bulk live-channel imports continuing during playback; they now yield safely and can retry when idle without replacing the existing channel list with partial data.
+- Fixed Stalker automatic indexing missing live playback from the same provider when deciding whether to defer background work.
+- Fixed Android TV-input playback not being recognized by background-sync scheduling, allowing automatic catalog and guide work to run despite defer-while-busy settings.
+- Fixed incorrect frame-rate estimates for streams with missing frame-rate metadata or rounded video timestamps.
+- Fixed repeated live HLS rebuffering in manual buffer modes when playback started too close to the live edge.
+- Fixed long pauses between reads in Medium and Large buffer modes causing idle-sensitive live MPEG-TS connections to close.
+- Fixed raw MPEG-TS H.264 picture freezes caused by header-only decoder samples with duplicate timestamps.
+- Improved bounded recovery from temporarily unavailable or expired live HLS media segments while preserving terminal authentication errors.
+- Fixed optional HLS subtitle loading blocking audio/video prefetch on affected live streams.
+- Fixed live streams remaining stuck before the first frame by allowing one recovery attempt and reporting failure if startup still cannot complete, including Android TV-input playback.
+- Added one bounded recovery attempt when an eligible live MPEG-TS stream ends unexpectedly, including Android TV-input playback, while preserving normal end-of-playback behavior for finite content.
+- Fixed shared HLS recording restarts losing required encryption keys or initialization data.
+- Fixed SMB recording setup failing on authenticated shares in release builds by retaining the MD4 support required by NTLM during code shrinking.
+
+## [1.2.2]
+
+### Added
+- Added default-on content frame-rate matching for video playback, with a Playback setting to turn it off and device-supported display refresh-rate switching for smoother motion.
+- Added provider connection checks to Settings → Providers, separate from sync state and **In use**, with Online, Unavailable, Authentication required, and Unknown statuses, a last-checked time, and a manual recheck action. Checks run when the section opens and refresh when results are more than five minutes old.
+- Added time-based recording scheduling so live channels without EPG data can be recorded for a chosen start time and duration, with daily and weekly repeat options, from the player's recording menu.
+
+### Changed
+- Stalker setup now proceeds with HTTP portals without transport consent warnings.
+- Improved Stalker catalog sync for large libraries with bounded, resumable movie and series indexing that runs in parallel by default, optional Movies first or Series first ordering, and EPG work that can proceed independently.
+- Localized player recording notices and EPG recording messages across all supported locales.
+- Xtream series details now refresh every six hours and Stalker series details every 24 hours instead of every 14 days, so newly aired episodes appear promptly and incomplete episode caches repair themselves.
+- Reduced peak memory during large M3U syncs by using staged database keys for duplicate detection and paged series reconciliation; Xtream and Stalker sync paths are unchanged.
+
+### Fixed
+- Fixed Stalker setup interruptions from redundant transport warning popups; transport retries now continue automatically, with any unresolved challenge shown inline.
+- Fixed the backup restore sync dialog using mismatched colors; its surface, text, and checkbox now follow the active app theme, and **Sync selected** stays disabled until a provider is selected.
+- Fixed Live TV remaining stuck loading after deleting a provider and adding another by clearing and validating the saved active source.
+- Fixed missing episodes from providers that return nested episode arrays or season-keyed episode maps, which were previously skipped and left series with no episodes.
+- Fixed episodes disappearing when an episode's optional metadata block arrived in an unexpected shape: the episode is now kept and only the metadata is skipped.
+- Fixed series pages that stayed empty after a failed details request: a failure with no cached episodes now shows a localized error, and a series with no episodes shows a localized empty state.
+- Fixed grouped series with multiple versions: a failed version switch now keeps the current version on screen and reports the failure, the preferred version is saved only after it loads, and a series whose version fails to load now offers the other versions on the error screen.
+- Fixed selected subtitles reverting to off by saving track details before track-list refreshes and keeping the player's active preference in sync with manual selections.
+- Fixed a compile failure in the recording-by-time dialog that prevented the app from building after the recording scheduling update, which also blocked Settings backup export and import.
+- Fixed audio stopping after a while.
+- Fixed the player crashing when scheduling a recording (Schedule, Record Daily, or Record Weekly): the recording coordinator called itself instead of the scheduling use case, causing a stack overflow.
+- Fixed the notification permission prompt running the recording action before the permission result was known.
+
+## [1.2.1]
+
+### Changed
+- Removed Trakt badge from player when not logged in.
+- Crash diagnostics now retain the five most recent reports, removing the oldest as new reports are saved.
+
+### Fixed
+- QR pairing now routes Xtream `get.php` URLs with embedded credentials through the same URL setup flow as manual entry.
+- QR pairing now shows provider-specific setup errors, and presents Stalker transport or verification review as a continue-on-TV state with native setup dialogs.
+- Fixed aspect ratio button causing crash in VOD.
+- Fixed provider observation and switching crashes on devices where saved credentials cannot be decrypted by using redacted provider projections and returning credential errors from guide fallback requests.
+- Fixed credential encryption fallback changing key sources after an update: an existing software key remains preferred, encryption retries with the alternate key when either cipher fails, and provider credentials recovered through the alternate key are re-encrypted with the preferred key.
+- Fixed Settings Sync Now for Xtream providers so movie and series indexing is not cancelled by a competing section request, and progress remains visible until indexing finishes.
+- Fixed automatic sync for existing providers after upgrade: catalogs that predate the updated sync engine are caught up, and overdue checks are requested when the app opens or returns to the foreground.
+- Fixed scheduled index work when sync policies change, pending Live sections, and rebuilding an index for all provider sections.
+- Fixed complete M3U refreshes and manual guide sync so they reconcile the selected catalog sections and fetch fresh guide data.
+- Fixed Stalker VOD refreshes to invalidate completed category caches so newly added movies and series can be fetched.
+
+## [1.2.0]
+
+### Added
+
+- Added responsive portrait layouts across app tabs, with icon-only bottom navigation and a menu for additional destinations, while preserving the existing landscape TV layout.
+
+
+
+- Added a Sports tab populated with events from the EPG.
+  - Added support for built-in and custom sports API providers in Sports settings.
+- Added a localized security warning to QR phone pairing that explains provider credentials are sent unencrypted over the local network.
+- Clarified Extensions navigation and plugin installation actions, added Stremio onboarding, and replaced its blanket parental gate with an independent Hide Stremio Add-ons option under Privacy (off by default).
+- Added native Stremio add-on support with manifest URL installation, catalog browsing, cross-addon metadata/stream/subtitle resolution, direct and debrid HTTP(S) playback, resume history, and downloads for offline playback managed from the Downloads tab. Plugins and Stremio Add-ons are grouped under the Extensions navigation item.
+- Added Trakt account integration with secure sign-in, playback scrobbling, watched-history sync, watchlist and rating actions, custom lists, and Trending and Popular discovery matched by TMDB ID, with translated UI across supported locales.
+- Added six selectable UI themes: Forest, Sunset, Ocean, Rose, AMOLED Black, and Vintage.
+- Added OpenSubtitles search and subtitle downloads for VOD playback.
+- Added loading local SRT subtitle files from the device during VOD playback.
+- Added VOD subtitle settings for delay adjustment and reset, font size, and black background transparency, with an appearance preview and saved size and background preferences.
+- Added pinned subtitle languages so the pinned languages appear first, in the chosen order, in provider and OpenSubtitles subtitle lists; pinning only changes ordering, missing pinned languages are ignored, and the list is saved with settings and included in backups.
+- Added Previous and Next episode controls to the VOD overlay for series playback.
+- Added temporary automatic quality reduction for supported adaptive streams when decoding struggles, with gradual restoration and respect for manual quality choices.
+- Added playback quality controls with Auto, Data Saver, Balanced, and Custom profiles; resolution and bitrate limits by connection, provider, and title; temporary and saved limits; a playback prompt when no available rendition meets those limits, with a one-time override where allowed; and portable backup and restore support.
+- Added AVC/H.264 fallback for eligible HEVC episodes, preserving playback position, audio, subtitles, and episode history.
+- Added durable retries for failed Stalker live categories, scoped to the current provider configuration and visible categories, with retry promotion and cleanup committed atomically (Room migration v80 to v81).
+- Added SMB2/SMB3 share destinations for DVR recordings, with encrypted device-side credentials and in-app playback and deletion.
+- Added live recording controls and HLS capture while watching through a shared connection, including byte-range and fragmented MP4 streams.
+- Added Stalker provider setup from supported Stalker playback or export URLs in the URL tab by detecting the portal and MAC address.
+- Added global and per-title VOD audio and subtitle preferences to portable backups, while preserving compatibility with earlier backup files.
+- Added configurable automatic provider sync in Settings, with global defaults and per-provider overrides for content sections, catalog and guide intervals, network, charging, idle, and preferred run times. It is enabled by default for saved providers, with catalogs refreshed every 24 hours and guides every 6 hours, and shows refresh status and timestamps.
+- Added 12 new translations: Albanian, Bulgarian, Croatian, Filipino, Hindi, Macedonian, Malay, Persian, Serbian, Slovak, Thai, and Traditional Chinese (Taiwan), complete across the app and feature modules.
+
+### Fixed
+
+- Fixed Guide schedules briefly appearing and disappearing during background updates, and missing provider EPG requests for channels loaded after the first page.
+- Fixed Jellyfin Quick Connect QR links to use the Web Quick Connect route and safely encode the pairing code.
+- Fixed QR provider pairing session cleanup and request validation, including expired sessions, malformed or oversized submissions, slow clients, and duplicate submissions.
+- Fixed the VOD playback settings sheet remaining visible over picture-in-picture playback.
+- Fixed live channels in custom groups showing **Add** instead of **Remove** in the channel options dialog.
+- Fixed successful new-provider setup staying on Add Provider; new providers now navigate to Home, while edits return to the previous screen.
+- Fixed repeated stream restarts during network outages and unnecessary recovery from nonfatal audio errors.
+- Fixed stalled live playback recovery to refresh the live window without interrupting active network retries.
+- Fixed adaptive playback failing to try another available rendition after eligible server or missing-segment errors.
+- Fixed expiring stream links renewing only once or unnecessarily restarting unchanged playback.
+- Fixed manual video-quality selections resetting during stream renewal.
+- Fixed automatic movie and episode fallback overriding saved variants or manual video-quality choices.
+- Fixed movie fallback losing playback position or track preferences, and accepting incompatible sources or conflicting codec labels.
+- Fixed Xtream catch-up links opening live content instead of the selected archived program.
+- Fixed Xtream playlist setup ignoring the requested HLS or MPEG-TS format when playback format is set to Auto.
+- Fixed matching AVC/H.264 and HEVC/H.265 movie versions failing to group together.
+- Fixed newly imported movie summaries skipping detail loading.
+- Fixed provider diagnostics reporting movie catalogs as stale while their background index was queued, retrying, or running, including Stalker providers.
+- Fixed Stalker add-provider security and verification dialogs stretching to near full screen; they now size to their content and use a narrower width on compact screens.
+- Fixed Xtream series losing some or all of their episodes after another series was opened (#166). Episode ids are now unique per series instead of per provider, and series cached before the fix are re-fetched the next time they are opened.
+- Fixed M3U channels sharing a `tvg-id` but using different stream URLs or Acestream hashes from being incorrectly treated as the same channel (#231).
+- Fixed background movie refresh crashes when saved provider credentials cannot be decrypted.
+- Fixed Series browsing and background hydration continuing from cached catalog data when saved provider credentials cannot be decrypted.
+- Fixed cropped video during adaptive resolution changes on affected Android TV emulators.
+- Fixed backup imports rejecting internal restore checkpoints and episode conflict previews matching episodes without their parent-series identity.
+- Fixed backup export sharing to remove failed temporary files and share only completed exports.
+- Fixed Jellyfin scheduled sync repeatedly fetching movie and series catalogs without checking freshness.
+- Fixed scheduled Stalker index checks reading Xtream job state and enqueueing redundant index work.
+
+### Changed
+
+- Redesigned the QR phone setup website with a modern dark theme, violet accents, responsive provider forms, matching success and error screens, and right-to-left layout support.
+- Reused the standard provider setup progress dialog for QR-based additions and displayed live setup progress; localized the phone pairing form to the browser language.
+- Improved the VOD UI with consistent subtitle, audio, and OpenSubtitles side panels matching playback settings, separate Sources and Settings tabs, immediate access to provider, online, and device subtitles, and clearer remote navigation and track selection.
+- Modernized the visual design across Live TV, Movies & Series details and episode lists, search, split-screen setup and controls, and Settings detail pages and selection dialogs. Unified surfaces, spacing, shapes, and theme-aware colors while preserving the blue default, alternate themes, navigation, and feature placement; selection focus now uses a steady outline without scaling.
+- Raised M3U admission ceilings to 500,000 entries and 400,000 live channels or movies per provider.
+- Reduced duplicate category requests and per-row identity database work during Stalker provider setup, preserving portal verification and stable catalog IDs.
+- Added direct Stalker live-row decoding and bounded ingestion with isolated authorization retries; incomplete responses cannot promote a full catalog, and bootstrap prefixes do not certify bulk catalog fidelity.
+- Overlapped Stalker live-category and bulk requests when provider admission allows it; category fallback now streams isolated attempts, preserves failed scopes, stops bootstrap after its accepted prefix, and leaves incomplete live coverage eligible for durable refresh.
+- Improved Stalker VOD recovery and hydration: an empty first page retries through the paged API without accumulating a whole category, page provenance and durable continuation remain accurate, and category protection is read in the page commit transaction.
+- Fenced Stalker index row, checkpoint, metadata, and prune writes by the active provider-workflow lease; preserved mixed movie/native-series/VOD-derived-series classification and page ordering.
+- Updated scheduled sync for Xtream, Stalker, M3U, and Jellyfin to refresh stale sections for saved providers through their current sync paths, defer background work during playback or recording, and catch up when the device becomes idle.
+
+- Reworked Xtream Live sync with streamed decoding and bounded staging, and made bulk-first `AUTO` the normal-build default with category fallback for safety conditions and bulk failures.
+- Applied the Xtream live strategy to Add Provider and Settings refresh, including hidden-category routing and clearer sync progress.
+- Reduced repeated Xtream movie/series summary work with fingerprint checks and bounded resumable indexing; prioritized catalog work before guide refreshes and coalesced duplicate imports.
+- Improved playback buffer memory limits based on stream bitrate, device memory, and multiview usage.
+- Prioritized active playback over adjacent-item preloading and removed startup thumbnail warmup.
+- Improved seek previews with request-header support and cancellation when seeking or leaving the player.
+- Reduced audio output buffering for more responsive playback.
+- Restored automatic live playback speed adjustments to stay near the live edge.
+- Clarified in Settings that backup files contain provider passwords in readable form.
+- Updated all missing translations across the app and feature modules.
+
+## [1.0.19]
+
+### Added
+
+- Added exit icon in the top navbar.
+- Added a pop up warning when trying to exit a player (Off by default, can be toggled in settings).
+
+### Fixed
+
+- Fixed pressing OK in the live TV player activating the overlay back button and returning to the channel list.
+- Fixed live streams continuing to play in the background after leaving the player by returning the preview handoff to the surface it started from.
+- Fixed focused icon buttons turning fully white and hiding their icon.
+
+## [1.0.18]
+
+### Added
+
+- Added an optional Live TV clock overlay with configurable corner placement, size, digital/clean/serif fonts, and System, 12-hour, or 24-hour time formatting.
+- Added VOD chapter navigation with timeline markers, chapter selection, and previous/next chapter actions.
+- Added chapter skip actions for Intro, Opening, Recap, and Outro segments, with contextual labels and seek-to-end behavior.
+- Added chapter-aware series autoplay that presents the existing next-episode countdown when end credits begin, while preserving the end-of-video fallback for media without usable credit chapters.
+- Added adaptive startup bitrate selection using network-class defaults and recent bandwidth measurements.
+- Added selectable Classic blue, M3 purple, and Light app themes, with persistent settings and backup/restore support.
+- Added persistent VOD audio and subtitle track choices: selections are saved per movie, shared across all episodes in the same series, and used as a global fallback for other VOD titles when a matching track is available; language and label matching survives provider track-ID changes, and explicit subtitle-off choices are preserved.
+- Added an opt-in Live TV setting to auto-hide the category sidebar after selection, with Back-button and focus-aware restoration.
+- Added VOD category pinning for Movies and Series, with pin-first browsing, Android TV pin controls, and pinned category content shelves on the Home dashboard.
+- Added measured frame-rate and stream-bitrate diagnostics for IPTV playback, including MPEG-TS streams that omit these values from their metadata.
+- Added portal-backed Stalker VOD search with mixed movie/series results, persisted result IDs, paging, parental/hidden-category filtering, and a Browsing setting to disable it.
+- Added a Media3 `FrameExtractor` pilot for supported VOD seek thumbnails, while retaining `MediaMetadataRetriever` as a fallback for unsupported or failed sources.
+- Added bounded VOD and episode sliding-window preloading for current and adjacent series or catch-up items, with lifecycle cleanup, stale-session protection, and direct-playback fallback; ordinary live playback remains on its existing path.
+- Added native adaptive M3U playback metadata support for Kodi-style manifest and DRM directives, including DASH, HLS, and Smooth stream selection, per-entry headers, User-Agent and Referer handling, remote Widevine/PlayReady/ClearKey licenses, and static ClearKey keys.
+- Added restart-safe persistence for adaptive M3U playback configuration through the Room v77-to-v78 migration, preserving metadata across imports and playback resolution without logging raw key material.
+
+### Fixed
+
+- Fixed provider observation cache eviction when another provider configuration fails to decode, preventing removed providers from retaining stale configuration data if they are added again later.
+- Fixed an episode-completion `StackOverflowError` caused by playback history marking recursively invoking itself instead of the watched callback.
+- Fixed opening credits and post-credit scenes being treated as end credits, and tightened generic Credits detection to avoid triggering next-episode autoplay too early.
+- Fixed VOD “More Like This” movie posters opening movie information instead of starting playback directly.
+- Fixed native EPG resolution for large channel lineups by chunking program lookups to stay below SQLite bind-variable limits on older Android devices.
+- Fixed EPG collisions for channels sharing an EPG identifier by keying resolved guide data by the provider stream ID when available, while preserving legacy EPG-ID fallback queries.
+- Fixed grouped VOD browse pagination and infinite scroll by using cursor windows, deduplicating before offset/limit application, and handling zero-timestamp catalog entries consistently.
+- Fixed provider configuration decoding after typed-provider migrations that omitted the embedded configuration type, preserving access to existing provider settings and credentials.
+- Fixed Stalker compatibility discovery treating every tokenless HTTP 200 response as a rate limit; generic endpoint or recipe responses now continue through fallback discovery.
+- Fixed Stalker VOD playback on portals that reject bare movie commands by resolving movie file rows and trying validated `/media/file_<fileId>.mpg` fallback commands while preserving existing playback behavior.
+- Fixed Stalker VOD category layout drift by retargeting stale stored category types before synchronization instead of forcing an unnecessary catalog re-download.
+- Fixed Stalker guide synchronization continuing through dead per-channel EPG endpoints after both bulk and first per-channel responses are confirmed empty.
+- Fixed Stalker channel logos returned as bare or portal-relative paths by resolving them against the portal logo directory, including channels imported before the fix.
+- Fixed Xtream series showing an empty episode list after re-entering: a hydrated series whose local episodes went missing is now re-fetched, and re-hydration no longer replaces a larger cached episode set with a smaller, partially re-scraped provider response.
+- Fixed adaptive M3U metadata being dropped between playlist parsing, import staging, catalog synchronization, and channel or movie playback reconstruction.
+- Fixed Xtream Codes and Xtream M3U URL setup crashing on devices with a broken hardware-backed Keystore (such as some budget Android TV boxes): credential encryption now falls back to a software key instead of aborting when the device cannot generate a hardware key.
+- Fixed a freshly-added EPG source resolving to no matches after assignment by downloading it once on assignment before re-resolving the provider's guide mappings, so the source has programme data available when it is first used.
+
+### Changed
+
+- Redesigned Settings around focused pages: Playback now separates audio, subtitles, network, controls, timers, and compatibility; Browsing is replaced by Live TV, Movies & Series, and App & Remote.
+- Added consistent settings cards, readable value rows, a single activation target for switches, proper category icons, and adaptive TV/compact navigation. Back restores the overview position and selected page.
+- Organized recording, backup, and support actions into dedicated pages, and moved Xtream text compatibility from Privacy to Providers without changing stored preferences or playback behavior.
+- Improved long-running app responsiveness by sharing memoized provider observation streams, reusing redacted configuration projections across collectors, moving snapshot reads and decoding off the main thread, and removing per-screen repository subscriptions from the app shell.
+- Updated the AndroidX Media3 playback stack from 1.9.2 to 1.11.0:
+  - Improved external subtitle loading and preferred subtitle-language selection, while keeping optional subtitle I/O failures non-fatal to playback.
+  - Updated the bundled FFmpeg decoder artifact to the matching Media3 release.
+  - Inherited playback reliability fixes for decoder recovery and prewarming, codec reuse and flushing, audio-output retries, low-memory load control, and HLS, DASH, and MPEG-TS seeking and timeline handling.
+  - Inherited subtitle timing and parser fixes for TTML and VobSub content.
+  - Inherited compatibility improvements for HLS Content Steering, DASH/HLS metadata, AV1 and Dolby Vision, VVC, Matroska, and MP4 formats when supported by the device.
+  - Reduced unnecessary artwork metadata extraction during playback to lower memory use on TV devices.
+- Improved Android TV navigation, focus handling, and Back-button behavior across Live TV, player controls, provider setup, and Settings.
+- Polished TV Guide settings inputs with visible theme-aware field boundaries, readable placeholder and entered text, and predictable keyboard dismissal from touch, mouse, and TV controls.
+- Redesigned the VOD playback controls UI, including the control layout, actions, and navigation behavior.
+- Improved playback quick-action readability by using shared theme-aware content colors across focused and unfocused controls, keeping contrast consistent across all playback buttons.
+- Improved Live TV control reliability, including timeshift seeking and rewind interactions.
+- Improved reliability when configuring providers, importing settings, and preserving playback preferences.
+- Updated Italian translations across the app and feature modules, including previously missing strings and corrected resource ownership.
+- Improved Stalker EPG synchronization by increasing channel batch sizes from 500 to 5,000, reducing request overhead for large channel lineups while retaining bounded processing.
+- Reduced storage usage by limiting the shared HTTP cache to 16 MiB and pruning past EPG entries after 12 hours when a provider does not require a longer catch-up window.
+- Improved device orientation behavior by allowing portrait rotation on phones and tablets while keeping Android TV and Fire TV interfaces locked to landscape.
+- Improved grouped VOD deduplication performance by moving movie and series presentation work off the main thread, adding bounded normalization caches, and avoiding unnecessary ICU normalization for ASCII titles.
+- Improved Stalker authentication resilience by stopping repeated handshakes after explicit soft-throttle signals, reusing short-lived encrypted sessions across provider instances and process restarts, and restoring session cookies for resumed API requests.
+- Improved Stalker on-demand guide loading by preferring numeric short-EPG lookups, pacing prefetch requests, and publishing guide results in bounded chunks.
+- Reduced repeated empty Stalker guide requests by sharing provider-scoped, expiring empty-key cache state between the Guide and Home now-playing fallbacks.
+- Improved new Stalker provider onboarding by importing a capped live preview and category shells first, then scheduling a generation-aware background sync for the complete catalog and guide.
+
 ## [1.0.17]
 
 ### Added

@@ -9,7 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import com.streamvault.core.ui.components.dialogs.AppDialog as Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
@@ -18,8 +18,8 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.streamvault.app.R
-import com.streamvault.app.ui.theme.OnSurface
-import com.streamvault.app.ui.theme.SurfaceElevated
+import com.streamvault.core.ui.theme.OnSurface
+import com.streamvault.core.ui.theme.SurfaceElevated
 import com.streamvault.domain.repository.M3uClassificationTarget
 
 @Composable

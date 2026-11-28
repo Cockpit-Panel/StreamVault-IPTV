@@ -66,6 +66,7 @@ data class LegacyProvider(
     val channelLogoSourcePolicy: ChannelLogoSourcePolicy = ChannelLogoSourcePolicy.SUPPLIER_PREFERRED,
     val xtreamFastSyncEnabled: Boolean = true,
     val xtreamLiveSyncMode: ProviderXtreamLiveSyncMode = ProviderXtreamLiveSyncMode.AUTO,
+    val preferredLiveStreamFormat: LiveStreamFormatMode? = null,
     val m3uVodClassificationEnabled: Boolean = false,
     val catalogLayout: CatalogLayout = CatalogLayout.SPLIT,
     val catalogLayoutDetectionVersion: Int = 0,
@@ -106,6 +107,12 @@ enum class ProviderEpgSyncMode {
 enum class StalkerCatalogMode {
     ON_DEMAND,
     BACKGROUND_INDEX
+}
+
+enum class StalkerCatalogLoadOrder {
+    PARALLEL,
+    MOVIES_FIRST,
+    SERIES_FIRST
 }
 
 enum class StalkerReadiness {

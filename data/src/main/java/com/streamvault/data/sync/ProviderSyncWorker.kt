@@ -1,6 +1,7 @@
 package com.streamvault.data.sync
 
 import android.content.Context
+import kotlinx.coroutines.asContextElement
 import android.database.sqlite.SQLiteException
 import android.util.Log
 import androidx.work.BackoffPolicy
@@ -61,6 +62,7 @@ internal suspend fun reconcileTargetedProviderStatus(
     syncManager: ProviderSyncCommands,
     provider: com.streamvault.data.local.entity.ProviderEntity,
     result: com.streamvault.domain.model.Result<Unit>,
+    activateOnSuccess: Boolean = true,
     currentTimeMillis: Long = System.currentTimeMillis()
 ) {
     when (result) {
@@ -86,9 +88,13 @@ internal suspend fun reconcileTargetedProviderStatus(
                 )
                 return
             }
+            val currentProvider = providerDao.getById(provider.id) ?: provider
             providerDao.update(
                 provider.copy(
-                    isActive = true,
+                    // A periodic sync must never change the user's selected provider. The
+                    // explicit targeted-resume path may activate its provider, while all other
+                    // successful syncs retain the current persisted selection.
+                    isActive = activateOnSuccess || currentProvider.isActive,
                     status = finalStatus,
                     lastSyncedAt = currentTimeMillis
                 )
@@ -116,6 +122,7 @@ internal fun shouldRunPersistedIndexJob(
     successTtlMillis: Long
 ): Boolean {
     if (job == null) return true
+    if (job.state == "FAILED_PERMANENT") return false
     if (job.state in setOf("QUEUED", "PARTIAL", "STALE", "FAILED_RETRYABLE")) return true
     if (job.state == "RUNNING") {
         return !isFreshRunningIndexJob(job.updatedAt, now, staleRunningAfterMillis)
@@ -145,6 +152,7 @@ class ProviderSyncWorker(
     @EntryPoint
     @InstallIn(SingletonComponent::class)
     interface ProviderSyncWorkerEntryPoint {
+        fun automaticSyncRunner(): AutomaticSyncRunner
         fun providerDao(): ProviderDao
         fun channelDao(): ChannelDao
         fun categoryDao(): CategoryDao
@@ -162,7 +170,11 @@ class ProviderSyncWorker(
         fun databaseTransactionRunner(): DatabaseTransactionRunner
     }
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = kotlinx.coroutines.withContext(
+        AutomaticSyncExecution.idleSatisfied.asContextElement(inputData.getBoolean("idle_constraint", false))
+    ) { runProviderWork() }
+
+    private suspend fun runProviderWork(): Result {
         return try {
             val entryPoint = EntryPointAccessors.fromApplication(
                 applicationContext,
@@ -205,14 +217,16 @@ class ProviderSyncWorker(
             val providers = if (requestedProviderId != INVALID_PROVIDER_ID) {
                 entryPoint.providerDao().getById(requestedProviderId)?.let(::listOf).orEmpty()
             } else {
-                entryPoint.providerDao().getAllSync()
+                val automaticProviderId = inputData.getLong("automatic_provider_id", INVALID_PROVIDER_ID)
+                if (automaticProviderId > 0L) entryPoint.providerDao().getById(automaticProviderId)?.let(::listOf).orEmpty()
+                else entryPoint.providerDao().getAllSync()
             }
             if (providers.isEmpty()) {
-                return if (sawRetryableFailure) Result.retry() else Result.success()
+                return if (sawRetryableFailure && !inputData.getBoolean("foreground_check", false)) Result.retry() else Result.success()
             }
 
             var sawPermanentFailure = false
-            providers.filterNot { it.id in providerIdsWithPendingEdits }.forEach { provider ->
+            providers.filterNot { it.id in providerIdsWithPendingEdits }.sortedByDescending { it.isActive }.forEach { provider ->
                 val disposition = entryPoint.providerWorkflowRunner().execute(
                     providerId = provider.id,
                     phase = ProviderWorkflowPhase.PRIMARY_CATALOG,
@@ -227,20 +241,41 @@ class ProviderSyncWorker(
                         onboardingDao = entryPoint.xtreamLiveOnboardingDao()
                     )
                     val result = if (requestedProviderId == provider.id) {
-                        entryPoint.syncCommands().sync(
-                            provider.id,
-                            force = false,
-                            trackInitialLiveOnboarding = trackInitialLiveOnboarding
-                        )
-                    } else if (provider.type == ProviderType.XTREAM_CODES) {
-                        syncXtreamProviderIfStale(entryPoint, provider)
-                    } else if (provider.type == ProviderType.STALKER_PORTAL) {
-                        syncStalkerProviderIfStale(entryPoint, provider)
+                        if (inputData.getBoolean(KEY_STALKER_BOOTSTRAP_RESUME, false)) {
+                            entryPoint.syncCommands().resumeStalkerBootstrap(provider.id)
+                        } else {
+                            entryPoint.syncCommands().resumePrimaryCatalog(
+                                provider.id,
+                                trackInitialLiveOnboarding = trackInitialLiveOnboarding
+                            )
+                        }
+                    } else if (trackInitialLiveOnboarding) {
+                        // Interrupted setup is recovery, independent of automatic refresh policy.
+                        entryPoint.syncCommands().resumePrimaryCatalog(provider.id, true)
                     } else {
-                        entryPoint.syncCommands().sync(provider.id, force = false)
+                        try {
+                            entryPoint.automaticSyncRunner().check(provider.id)
+                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            // The pipeline cancels/joins its own reader and writer before this
+                            // control signal arrives. External worker cancellation stays cancellation.
+                            kotlinx.coroutines.currentCoroutineContext().let { context ->
+                                if (!context[kotlinx.coroutines.Job]!!.isActive) throw cancelled
+                            }
+                            if (!cancelled.isXtreamLivePlaybackDeferral()) throw cancelled
+                            entryPoint.automaticSyncRunner().reportIndexWaiting(provider.id,
+                                com.streamvault.domain.sync.AutomaticSyncOutcome.WAITING_PLAYBACK)
+                            Log.i(TAG, "Automatic bulk live catalog yielded before commit")
+                            return@execute ProviderWorkflowOutcome.Deferred
+                        }
                     }
-                    if (requestedProviderId == provider.id) {
-                        reconcileTargetedProviderStatusFenced(entryPoint, provider, result)
+                    if (requestedProviderId != provider.id && entryPoint.automaticSyncRunner().retryCheck(provider.id)) sawRetryableFailure = true
+                    if (requestedProviderId == provider.id || (trackInitialLiveOnboarding && !provider.isActive)) {
+                        reconcileTargetedProviderStatusFenced(
+                            entryPoint = entryPoint,
+                            provider = provider,
+                            result = result,
+                            activateOnSuccess = requestedProviderId == provider.id
+                        )
                     }
                     when (result) {
                         is com.streamvault.domain.model.Result.Success ->
@@ -271,16 +306,12 @@ class ProviderSyncWorker(
                 }
             }
 
-            when {
-                sawRetryableFailure -> Result.retry()
-                sawPermanentFailure -> Result.failure()
-                else -> Result.success()
-            }
+            providerCheckWorkResult(inputData.getBoolean("foreground_check", false), sawRetryableFailure, sawPermanentFailure)
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (e: Exception) {
             Log.e(TAG, "Provider sync worker failed", e)
-            if (shouldRetry(e)) Result.retry() else Result.failure()
+            providerCheckWorkResult(inputData.getBoolean("foreground_check", false), shouldRetry(e), !shouldRetry(e))
         }
     }
 
@@ -339,11 +370,25 @@ class ProviderSyncWorker(
     private suspend fun reconcileTargetedProviderStatusFenced(
         entryPoint: ProviderSyncWorkerEntryPoint,
         provider: ProviderEntity,
-        result: com.streamvault.domain.model.Result<Unit>
+        result: com.streamvault.domain.model.Result<Unit>,
+        activateOnSuccess: Boolean = true
     ) {
         entryPoint.databaseTransactionRunner().inTransaction {
             entryPoint.providerWorkflowCommitFence().assertCanCommit(provider.id)
-            reconcileTargetedProviderStatus(entryPoint, provider, result)
+            val activeProviderId = entryPoint.providerDao().getAllSync()
+                .firstOrNull { it.isActive }
+                ?.id
+            reconcileTargetedProviderStatus(
+                providerDao = entryPoint.providerDao(),
+                channelDao = entryPoint.channelDao(),
+                categoryDao = entryPoint.categoryDao(),
+                syncMetadataRepository = entryPoint.syncMetadataRepository(),
+                syncManager = entryPoint.syncCommands(),
+                provider = provider,
+                result = result,
+                activateOnSuccess = activateOnSuccess &&
+                    (activeProviderId == null || activeProviderId == provider.id)
+            )
         }
     }
 
@@ -510,6 +555,7 @@ class ProviderSyncWorker(
         private const val UNIQUE_LAUNCH_STALE_WORK_NAME = "provider-sync-launch-stale-check"
         private const val KEY_PROVIDER_ID = "provider_id"
         private const val KEY_PROVIDER_CONFIG_REVISION = "provider_config_revision"
+        private const val KEY_STALKER_BOOTSTRAP_RESUME = "stalker_bootstrap_resume"
         private const val INVALID_PROVIDER_ID = -1L
         private const val INVALID_REVISION = -1L
         private const val STALE_CONFIG_SYNC_MILLIS = 60_000L
@@ -517,7 +563,7 @@ class ProviderSyncWorker(
         private const val CONFIG_CHANGE_PRIORITY = 100
 
         fun enqueuePeriodic(context: Context) {
-            val request = PeriodicWorkRequestBuilder<ProviderSyncWorker>(6, TimeUnit.HOURS)
+            val request = PeriodicWorkRequestBuilder<ProviderSyncWorker>(1, TimeUnit.HOURS)
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -533,8 +579,28 @@ class ProviderSyncWorker(
 
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 UNIQUE_WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
+            )
+        }
+
+        fun enqueueIdleCatchUp(context: Context) {
+            val request = OneTimeWorkRequestBuilder<ProviderSyncWorker>()
+                .setConstraints(automaticSyncConstraints(com.streamvault.domain.sync.AutomaticSyncSettings()))
+                .setInitialDelay(2, TimeUnit.SECONDS)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork("provider-sync-idle-check", ExistingWorkPolicy.KEEP, request)
+        }
+
+        fun enqueueForegroundCheck(context: Context) {
+            val request = OneTimeWorkRequestBuilder<ProviderSyncWorker>()
+                .setInputData(workDataOf("foreground_check" to true))
+                .setConstraints(automaticSyncConstraints(com.streamvault.domain.sync.AutomaticSyncSettings()))
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                // Keep an in-flight check, but do not lose a policy edit that arrives
+                // after that check read its policy. Foreground checks never back off.
+                "provider-sync-foreground-check", ExistingWorkPolicy.APPEND_OR_REPLACE, request
             )
         }
 
@@ -561,9 +627,47 @@ class ProviderSyncWorker(
             )
         }
 
+        fun enqueueAutomaticCheck(context: Context, providerId: Long, policy: com.streamvault.domain.sync.AutomaticSyncSettings) {
+            val request = OneTimeWorkRequestBuilder<ProviderSyncWorker>()
+                .setInputData(workDataOf("automatic_provider_id" to providerId, "idle_constraint" to policy.deviceIdleOnly))
+                .setConstraints(automaticSyncConstraints(policy))
+                .apply { if (!policy.deviceIdleOnly) setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.MINUTES) }
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork("provider-automatic-check-$providerId", ExistingWorkPolicy.KEEP, request)
+        }
+
         fun enqueueProvider(context: Context, providerId: Long) {
             val request = OneTimeWorkRequestBuilder<ProviderSyncWorker>()
                 .setInputData(workDataOf(KEY_PROVIDER_ID to providerId))
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .setRequiresBatteryNotLow(true)
+                        .build()
+                )
+                .setBackoffCriteria(
+                    BackoffPolicy.EXPONENTIAL,
+                    WorkRequest.MIN_BACKOFF_MILLIS,
+                    TimeUnit.MILLISECONDS
+                )
+                .build()
+
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                providerWorkUniqueName(providerId),
+                providerWorkExistingPolicy(supersede = false),
+                request
+            )
+        }
+
+        fun enqueueStalkerBootstrapResume(context: Context, providerId: Long) {
+            if (providerId <= 0L) return
+            val request = OneTimeWorkRequestBuilder<ProviderSyncWorker>()
+                .setInputData(
+                    workDataOf(
+                        KEY_PROVIDER_ID to providerId,
+                        KEY_STALKER_BOOTSTRAP_RESUME to true
+                    )
+                )
                 .setConstraints(
                     Constraints.Builder()
                         .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -622,135 +726,6 @@ class ProviderSyncWorker(
         }
     }
 
-    private suspend fun syncXtreamProviderIfStale(
-        entryPoint: ProviderSyncWorkerEntryPoint,
-        provider: com.streamvault.data.local.entity.ProviderEntity
-    ): com.streamvault.domain.model.Result<Unit> {
-        val now = System.currentTimeMillis()
-        if (shouldTrackInitialLiveOnboarding(provider, entryPoint.xtreamLiveOnboardingDao())) {
-            return entryPoint.syncCommands().sync(
-                provider.id,
-                force = false,
-                trackInitialLiveOnboarding = true
-            )
-        }
-        val metadata = entryPoint.syncMetadataRepository().getMetadata(provider.id)
-        val liveStale = ContentCachePolicy.shouldRefresh(
-            metadata?.lastLiveSuccess ?: 0L,
-            ContentCachePolicy.CATALOG_TTL_MILLIS,
-            now
-        )
-        val epgStale = providerEpgSyncMode(entryPoint, provider.id) != ProviderEpgSyncMode.SKIP &&
-            ContentCachePolicy.shouldRefresh(
-                metadata?.lastEpgSuccess ?: 0L,
-                ContentCachePolicy.EPG_TTL_MILLIS,
-                now
-            )
-        val movieIndexDue = shouldRunIndexJob(entryPoint, provider.id, ContentType.MOVIE, now)
-        val seriesIndexDue = shouldRunIndexJob(entryPoint, provider.id, ContentType.SERIES, now)
-
-        if (!provider.isActive) {
-            return com.streamvault.domain.model.Result.success(Unit)
-        }
-
-        if (liveStale) {
-            when (val liveResult = entryPoint.syncCommands().retrySection(
-                provider.id,
-                SyncRepairSection.LIVE,
-                syncReason = XtreamLiveSyncReason.BACKGROUND_STALE
-            )) {
-                is com.streamvault.domain.model.Result.Error -> return liveResult
-                else -> Unit
-            }
-        }
-        if (epgStale) {
-            when (val epgResult = entryPoint.syncCommands().syncEpg(provider.id, force = false)) {
-                is com.streamvault.domain.model.Result.Error -> return epgResult
-                else -> Unit
-            }
-        }
-        if (movieIndexDue) {
-            entryPoint.syncCommands().scheduleXtreamIndexSync(provider.id, ContentType.MOVIE)
-        }
-        if (seriesIndexDue) {
-            entryPoint.syncCommands().scheduleXtreamIndexSync(provider.id, ContentType.SERIES)
-        }
-        return com.streamvault.domain.model.Result.success(Unit)
-    }
-
-    private suspend fun shouldRunIndexJob(
-        entryPoint: ProviderSyncWorkerEntryPoint,
-        providerId: Long,
-        section: ContentType,
-        now: Long
-    ): Boolean {
-        return shouldRunPersistedIndexJob(
-            job = entryPoint.xtreamIndexJobDao().get(providerId, section.name),
-            now = now,
-            staleRunningAfterMillis = STALE_RUNNING_JOB_MILLIS,
-            successTtlMillis = ContentCachePolicy.CATALOG_TTL_MILLIS
-        )
-    }
-
-    private suspend fun syncStalkerProviderIfStale(
-        entryPoint: ProviderSyncWorkerEntryPoint,
-        provider: com.streamvault.data.local.entity.ProviderEntity
-    ): com.streamvault.domain.model.Result<Unit> {
-        val now = System.currentTimeMillis()
-        val metadata = entryPoint.syncMetadataRepository().getMetadata(provider.id)
-        val liveStale = ContentCachePolicy.shouldRefresh(
-            metadata?.lastLiveSuccess ?: 0L,
-            ContentCachePolicy.CATALOG_TTL_MILLIS,
-            now
-        )
-        val epgStale = providerEpgSyncMode(entryPoint, provider.id) != ProviderEpgSyncMode.SKIP &&
-            ContentCachePolicy.shouldRefresh(
-                metadata?.lastEpgSuccess ?: 0L,
-                ContentCachePolicy.EPG_TTL_MILLIS,
-                now
-            )
-        val movieIndexDue = shouldRunIndexJob(entryPoint, provider.id, ContentType.MOVIE, now)
-        val seriesIndexDue = shouldRunIndexJob(entryPoint, provider.id, ContentType.SERIES, now)
-
-        if (!provider.isActive) {
-            return com.streamvault.domain.model.Result.success(Unit)
-        }
-
-        if (liveStale) {
-            when (val liveResult = entryPoint.syncCommands().retrySection(provider.id, SyncRepairSection.LIVE)) {
-                is com.streamvault.domain.model.Result.Error -> return liveResult
-                else -> Unit
-            }
-        }
-        if (movieIndexDue) {
-            entryPoint.syncCommands().scheduleStalkerIndexSync(provider.id, ContentType.MOVIE)
-        }
-        if (seriesIndexDue) {
-            entryPoint.syncCommands().scheduleStalkerIndexSync(provider.id, ContentType.SERIES)
-        }
-        if (epgStale) {
-            entryPoint.syncCommands().scheduleBackgroundEpgSync(provider.id)
-        }
-        return com.streamvault.domain.model.Result.success(Unit)
-    }
-
-    private suspend fun providerEpgSyncMode(
-        entryPoint: ProviderSyncWorkerEntryPoint,
-        providerId: Long
-    ): ProviderEpgSyncMode {
-        val stored = entryPoint.providerSnapshotDao().getConfig(providerId)
-            ?: return ProviderEpgSyncMode.SKIP
-        return when (val configuration = entryPoint.providerConfigurationCodec().decode(
-            stored.type,
-            stored.encryptedConfigJson
-        )) {
-            is com.streamvault.domain.model.XtreamConfig -> configuration.epgSyncMode
-            is com.streamvault.domain.model.M3uConfig -> configuration.epgSyncMode
-            is com.streamvault.domain.model.StalkerConfig -> configuration.epgSyncMode
-            is com.streamvault.domain.model.JellyfinConfig -> ProviderEpgSyncMode.SKIP
-        }
-    }
-
     private suspend fun reconcileTargetedProviderStatus(
         entryPoint: ProviderSyncWorkerEntryPoint,
         provider: com.streamvault.data.local.entity.ProviderEntity,
@@ -766,4 +741,16 @@ class ProviderSyncWorker(
             result = result
         )
     }
+}
+
+/** Provider outcomes are durable; a foreground event must not poison its appended successor. */
+internal fun providerCheckWorkResult(
+    foreground: Boolean,
+    retryableFailure: Boolean,
+    permanentFailure: Boolean
+): androidx.work.ListenableWorker.Result = when {
+    foreground -> androidx.work.ListenableWorker.Result.success()
+    retryableFailure -> androidx.work.ListenableWorker.Result.retry()
+    permanentFailure -> androidx.work.ListenableWorker.Result.failure()
+    else -> androidx.work.ListenableWorker.Result.success()
 }

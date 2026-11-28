@@ -235,7 +235,10 @@ data class ChannelEntity(
     @ColumnInfo(name = "logical_group_id") val logicalGroupId: String = "",
     @ColumnInfo(name = "error_count") val errorCount: Int = 0,
     @ColumnInfo(name = "quality_options_json") val qualityOptionsJson: String? = null,
-    @ColumnInfo(name = "sync_fingerprint") val syncFingerprint: String = ""
+    @ColumnInfo(name = "playback_metadata_json") val playbackMetadataJson: String? = null,
+    @ColumnInfo(name = "sync_fingerprint") val syncFingerprint: String = "",
+    @ColumnInfo(name = "catch_up_type") val catchUpType: String? = null,
+    @ColumnInfo(name = "catch_up_correction_seconds") val catchUpCorrectionSeconds: Int = 0
 )
 
 data class ChannelBrowseEntity(
@@ -259,7 +262,9 @@ data class ChannelBrowseEntity(
     @ColumnInfo(name = "is_adult") val isAdult: Boolean = false,
     @ColumnInfo(name = "is_user_protected") val isUserProtected: Boolean = false,
     @ColumnInfo(name = "logical_group_id") val logicalGroupId: String = "",
-    @ColumnInfo(name = "error_count") val errorCount: Int = 0
+    @ColumnInfo(name = "error_count") val errorCount: Int = 0,
+    @ColumnInfo(name = "catch_up_type") val catchUpType: String? = null,
+    @ColumnInfo(name = "catch_up_correction_seconds") val catchUpCorrectionSeconds: Int = 0
 )
 
 data class ChannelGuideLookupEntity(
@@ -290,6 +295,29 @@ data class ChannelPreferenceEntity(
     @ColumnInfo(name = "channel_id") val channelId: Long,
     @ColumnInfo(name = "aspect_ratio") val aspectRatio: String? = null,
     @ColumnInfo(name = "audio_video_offset_ms") val audioVideoOffsetMs: Int? = null,
+    @ColumnInfo(name = "updated_at") val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "playback_quality_preferences",
+    primaryKeys = ["provider_id", "scope_type", "scope_key"],
+    foreignKeys = [ForeignKey(
+        entity = ProviderEntity::class,
+        parentColumns = ["id"],
+        childColumns = ["provider_id"],
+        onDelete = ForeignKey.CASCADE
+    )],
+    indices = [Index(value = ["provider_id"])]
+)
+data class PlaybackQualityPreferenceEntity(
+    @ColumnInfo(name = "provider_id") val providerId: Long,
+    @ColumnInfo(name = "scope_type") val scopeType: String,
+    @ColumnInfo(name = "scope_key") val scopeKey: String,
+    @ColumnInfo(name = "identity_version", defaultValue = "1") val identityVersion: Int = 1,
+    @ColumnInfo(name = "height_override") val heightOverride: String,
+    @ColumnInfo(name = "max_video_height") val maxVideoHeight: Int?,
+    @ColumnInfo(name = "bitrate_override") val bitrateOverride: String,
+    @ColumnInfo(name = "max_video_bitrate_bps") val maxVideoBitrateBps: Long?,
     @ColumnInfo(name = "updated_at") val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -380,7 +408,8 @@ data class MovieEntity(
     @ColumnInfo(name = "added_at") val addedAt: Long = 0L,
     @ColumnInfo(name = "cache_state") val cacheState: String = "DETAIL_HYDRATED",
     @ColumnInfo(name = "detail_hydrated_at") val detailHydratedAt: Long = 0L,
-    @ColumnInfo(name = "remote_stale_at") val remoteStaleAt: Long = 0L
+    @ColumnInfo(name = "remote_stale_at") val remoteStaleAt: Long = 0L,
+    @ColumnInfo(name = "playback_metadata_json") val playbackMetadataJson: String? = null
 )
 
 data class MovieBrowseEntity(
@@ -474,19 +503,31 @@ data class SeriesBrowseEntity(
     @ColumnInfo(name = "episode_playback_template_url") val episodePlaybackTemplateUrl: String? = null
 )
 
-@Fts4(contentEntity = ChannelEntity::class)
+@Fts4(
+    contentEntity = ChannelEntity::class,
+    tokenizer = "unicode61",
+    tokenizerArgs = ["remove_diacritics=1"]
+)
 @Entity(tableName = "channels_fts")
 data class ChannelFtsEntity(
     val name: String
 )
 
-@Fts4(contentEntity = MovieEntity::class)
+@Fts4(
+    contentEntity = MovieEntity::class,
+    tokenizer = "unicode61",
+    tokenizerArgs = ["remove_diacritics=1"]
+)
 @Entity(tableName = "movies_fts")
 data class MovieFtsEntity(
     val name: String
 )
 
-@Fts4(contentEntity = SeriesEntity::class)
+@Fts4(
+    contentEntity = SeriesEntity::class,
+    tokenizer = "unicode61",
+    tokenizerArgs = ["remove_diacritics=1"]
+)
 @Entity(tableName = "series_fts")
 data class SeriesFtsEntity(
     val name: String
@@ -511,7 +552,8 @@ data class SeriesFtsEntity(
     indices = [
         Index(value = ["series_id"]),
         Index(value = ["provider_id"]),
-        Index(value = ["provider_id", "episode_id"], unique = true)
+        // Scoped to the series: synthesized episode ids (season * 10000 + episode) repeat across series.
+        Index(value = ["provider_id", "series_id", "episode_id"], unique = true)
     ]
 )
 data class EpisodeEntity(
@@ -619,7 +661,10 @@ data class ChannelImportStageEntity(
     @ColumnInfo(name = "is_adult") val isAdult: Boolean = false,
     @ColumnInfo(name = "logical_group_id") val logicalGroupId: String = "",
     @ColumnInfo(name = "error_count") val errorCount: Int = 0,
-    @ColumnInfo(name = "sync_fingerprint") val syncFingerprint: String = ""
+    @ColumnInfo(name = "playback_metadata_json") val playbackMetadataJson: String? = null,
+    @ColumnInfo(name = "sync_fingerprint") val syncFingerprint: String = "",
+    @ColumnInfo(name = "catch_up_type") val catchUpType: String? = null,
+    @ColumnInfo(name = "catch_up_correction_seconds") val catchUpCorrectionSeconds: Int = 0
 )
 
 @Entity(
@@ -660,6 +705,7 @@ data class MovieImportStageEntity(
     @ColumnInfo(name = "youtube_trailer") val youtubeTrailer: String? = null,
     @ColumnInfo(name = "is_adult") val isAdult: Boolean = false,
     @ColumnInfo(name = "sync_fingerprint") val syncFingerprint: String = "",
+    @ColumnInfo(name = "playback_metadata_json") val playbackMetadataJson: String? = null,
     @ColumnInfo(name = "added_at") val addedAt: Long = 0L
 )
 
@@ -830,7 +876,9 @@ data class VirtualGroupEntity(
     @ColumnInfo(name = "icon_emoji") val iconEmoji: String? = null,
     val position: Int = 0,
     @ColumnInfo(name = "created_at") val createdAt: Long = System.currentTimeMillis(),
-    @ColumnInfo(name = "content_type") val contentType: ContentType = ContentType.LIVE
+    @ColumnInfo(name = "content_type") val contentType: ContentType = ContentType.LIVE,
+    @ColumnInfo(name = "identity_key", defaultValue = "''")
+    val identityKey: String = java.util.UUID.randomUUID().toString()
 )
 
 data class CategoryCount(

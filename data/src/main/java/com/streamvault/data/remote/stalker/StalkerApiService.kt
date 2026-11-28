@@ -1,5 +1,7 @@
 package com.streamvault.data.remote.stalker
 
+import com.streamvault.domain.model.StalkerCompatibilityRegistry
+
 import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.StalkerAuthMode
 import com.streamvault.domain.model.StalkerBootstrapRecipe
@@ -242,6 +244,31 @@ data class StalkerPagedItems(
         get() = !isTruncated && if (hasAdvertisedTotal) page >= totalPages else items.isEmpty()
 }
 
+/** Optional transport capability for probing raw portal page numbers, including `p=0`. */
+interface StalkerRawVodPageApi {
+    suspend fun getVodStreamsPageAtPortalPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        portalPage: Int,
+        searchQuery: String? = null
+    ): Result<StalkerPagedItems>
+
+    /**
+     * Raw page fetch with an explicit ordering hint (for example `added`). Transports that
+     * cannot honor it keep the portal's default order by delegating to the basic overload.
+     */
+    suspend fun getVodStreamsPageAtPortalPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        portalPage: Int,
+        searchQuery: String?,
+        sortBy: String?
+    ): Result<StalkerPagedItems> =
+        getVodStreamsPageAtPortalPage(session, profile, categoryId, portalPage, searchQuery)
+}
+
 data class StalkerSeriesDetails(
     val series: StalkerItemRecord,
     val seasons: List<StalkerSeasonRecord>,
@@ -298,6 +325,9 @@ interface StalkerApiService {
     /** Removes all in-memory transport/session state owned by one provider. */
     fun invalidateSessionScopes(providerId: Long) = Unit
 
+    /** Restores persisted session transport state before a resumed request. */
+    fun restoreSession(session: StalkerSession, profile: StalkerDeviceProfile) = Unit
+
     suspend fun getLiveCategories(
         session: StalkerSession,
         profile: StalkerDeviceProfile
@@ -314,6 +344,21 @@ interface StalkerApiService {
         profile: StalkerDeviceProfile,
         onItem: suspend (StalkerItemRecord) -> Unit
     ): Result<Int>
+
+    /** Streams one live category a page at a time; the default keeps older test transports compatible. */
+    suspend fun streamLiveStreamsByCategory(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String,
+        onItem: suspend (StalkerItemRecord) -> Unit
+    ): Result<Int> = when (val result = getLiveStreams(session, profile, categoryId)) {
+        is Result.Success -> {
+            result.data.forEach { onItem(it) }
+            Result.success(result.data.size)
+        }
+        is Result.Error -> Result.error(result.message, result.exception)
+        is Result.Loading -> Result.error("Unexpected loading state")
+    }
 
     suspend fun getVodCategories(
         session: StalkerSession,
@@ -333,6 +378,36 @@ interface StalkerApiService {
         page: Int
     ): Result<StalkerPagedItems>
 
+    suspend fun getVodStreamsPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        searchQuery: String?
+    ): Result<StalkerPagedItems> = getVodStreamsPage(session, profile, categoryId, page)
+
+    /**
+     * Paged VOD fetch with an explicit ordering hint (for example `added`). Transports that
+     * cannot honor it keep the portal's default order by delegating to the basic overload.
+     */
+    suspend fun getVodStreamsPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        searchQuery: String?,
+        sortBy: String?
+    ): Result<StalkerPagedItems> = getVodStreamsPage(session, profile, categoryId, page, searchQuery)
+
+    /** Returns the playable file rows exposed when opening a video-club movie. */
+    suspend fun getVodFiles(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        movieId: String
+    ): Result<List<StalkerItemRecord>> {
+        return Result.error("VOD file lookup is not supported by this transport.")
+    }
+
     suspend fun getSeriesCategories(
         session: StalkerSession,
         profile: StalkerDeviceProfile
@@ -351,6 +426,14 @@ interface StalkerApiService {
         page: Int
     ): Result<StalkerPagedItems>
 
+    suspend fun getSeriesPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        sortBy: String?
+    ): Result<StalkerPagedItems> = getSeriesPage(session, profile, categoryId, page)
+
     suspend fun getSeriesDetails(
         session: StalkerSession,
         profile: StalkerDeviceProfile,
@@ -361,6 +444,13 @@ interface StalkerApiService {
         session: StalkerSession,
         profile: StalkerDeviceProfile,
         seriesId: String
+    ): Result<StalkerSeriesDetails> = getSeriesDetails(session, profile, seriesId)
+
+    suspend fun getSeriesDetailsInCategory(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        seriesId: String,
+        categoryId: String
     ): Result<StalkerSeriesDetails> = getSeriesDetails(session, profile, seriesId)
 
     suspend fun getShortEpg(

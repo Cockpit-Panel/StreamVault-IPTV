@@ -1,5 +1,7 @@
 package com.streamvault.data.remote.stalker
 
+import com.streamvault.domain.model.StalkerCompatibilityRegistry
+
 import android.util.Log
 import com.google.gson.JsonObject as GsonJsonObject
 import com.google.gson.JsonParser
@@ -89,11 +91,12 @@ class OkHttpStalkerApiService @Inject constructor(
     private val json: Json,
     private val transportFactory: StalkerTransportFactory = StalkerTransportFactory(okHttpClient),
     private val requestCoordinator: StalkerRequestCoordinator = StalkerRequestCoordinator()
-) : StalkerApiService {
+) : StalkerApiService, StalkerRawVodPageApi {
     private class DirectCreateLinkResponse(val playbackUrl: String) : IOException()
 
     private data class SessionScope(
         val cookieJar: InMemoryStalkerCookieJar = InMemoryStalkerCookieJar(),
+        @Volatile var restoredCookieHeader: String = "",
         @Volatile var macQueryRequired: Boolean = false,
         @Volatile var lastAccessAt: Long = System.currentTimeMillis()
     )
@@ -174,6 +177,7 @@ class OkHttpStalkerApiService @Inject constructor(
                     val attemptProfile = profile.withRecipe(recipe, effectiveAuthMode)
                     val sessionScope = sessionScopeFor(attemptProfile)
                     sessionScope.cookieJar.clear()
+                    sessionScope.restoredCookieHeader = ""
                     val cookieJar = sessionScope.cookieJar
                     // Compatibility discovery is per authentication scope. A portal may
                     // change its request contract between profiles/endpoints, so do not
@@ -208,7 +212,21 @@ class OkHttpStalkerApiService @Inject constructor(
                     val token = handshakePayload.findString("token")
                         ?.takeIf { it.isNotBlank() }
                         ?: run {
-                            lastError = IOException("Portal handshake did not return a token.")
+                            // A tokenless 200 is ambiguous: it may be a soft throttle, but it
+                            // may also be an incompatible endpoint or a portal response that
+                            // needs another discovery recipe. Explicit throttle markers are
+                            // handled by ensureNoPortalError(); keep the generic case eligible
+                            // for endpoint/recipe fallback.
+                            val missingToken = IOException("Portal handshake did not return a token.")
+                            failedHandshakeAttempts += handshakeAttemptKey
+                            StalkerTelemetry.authenticationAttempt(
+                                profile.providerId,
+                                recipe.compatibilityProfileId,
+                                endpointFamily,
+                                "HANDSHAKE",
+                                authenticationFailureOutcome(missingToken)
+                            )
+                            lastError = preferredAuthenticationFailure(lastError, missingToken)
                             continue
                         }
                     val handshakeRandom = handshakePayload.findString("random").orEmpty()
@@ -694,6 +712,27 @@ class OkHttpStalkerApiService @Inject constructor(
         )
     }
 
+    override suspend fun streamLiveStreamsByCategory(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String,
+        onItem: suspend (StalkerItemRecord) -> Unit
+    ): Result<Int> = runApiCall("Failed to load live channels", maxAttempts = 1) {
+        streamPagedItems(
+            session = session,
+            profile = profile,
+            baseQuery = mapOf(
+                "type" to "itv",
+                "action" to "get_ordered_list",
+                "JsHttpRequest" to "1-xml",
+                "force_ch_link_check" to "0",
+                "fav" to "0",
+                "genre" to categoryId
+            ),
+            onItem = onItem
+        )
+    }
+
     override suspend fun getVodCategories(
         session: StalkerSession,
         profile: StalkerDeviceProfile
@@ -733,18 +772,109 @@ class OkHttpStalkerApiService @Inject constructor(
         profile: StalkerDeviceProfile,
         categoryId: String?,
         page: Int
+    ): Result<StalkerPagedItems> = getVodStreamsPage(
+        session = session,
+        profile = profile,
+        categoryId = categoryId,
+        page = page,
+        searchQuery = null
+    )
+
+    override suspend fun getVodStreamsPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        searchQuery: String?
+    ): Result<StalkerPagedItems> = getVodStreamsPage(
+        session = session,
+        profile = profile,
+        categoryId = categoryId,
+        page = page,
+        searchQuery = searchQuery,
+        sortBy = null
+    )
+
+    override suspend fun getVodStreamsPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        searchQuery: String?,
+        sortBy: String?
     ): Result<StalkerPagedItems> = runApiCall("Failed to load movies") {
         fetchPagedItemPage(
             session = session,
             profile = profile,
             page = page,
-            baseQuery = buildMap {
-                put("type", "vod")
-                put("action", "get_ordered_list")
-                put("JsHttpRequest", "1-xml")
-                categoryId?.takeIf { it.isNotBlank() }?.let { put("category", it) }
-            }
+            baseQuery = vodOrderedListQuery(categoryId, searchQuery, sortBy)
         )
+    }
+
+    override suspend fun getVodStreamsPageAtPortalPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        portalPage: Int,
+        searchQuery: String?
+    ): Result<StalkerPagedItems> = getVodStreamsPageAtPortalPage(
+        session = session,
+        profile = profile,
+        categoryId = categoryId,
+        portalPage = portalPage,
+        searchQuery = searchQuery,
+        sortBy = null
+    )
+
+    override suspend fun getVodStreamsPageAtPortalPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        portalPage: Int,
+        searchQuery: String?,
+        sortBy: String?
+    ): Result<StalkerPagedItems> = runApiCall("Failed to load movies") {
+        fetchPagedItemPage(
+            session = session,
+            profile = profile,
+            page = portalPage,
+            allowPageZero = true,
+            baseQuery = vodOrderedListQuery(categoryId, searchQuery, sortBy)
+        )
+    }
+
+    private fun vodOrderedListQuery(
+        categoryId: String?,
+        searchQuery: String?,
+        sortBy: String?
+    ): Map<String, String> = buildMap {
+        put("type", "vod")
+        put("action", "get_ordered_list")
+        put("JsHttpRequest", "1-xml")
+        categoryId?.takeIf { it.isNotBlank() }?.let { put("category", it) }
+        searchQuery?.trim()?.takeIf { it.isNotBlank() }?.let { put("search", it) }
+        sortBy?.trim()?.takeIf { it.isNotBlank() }?.let { put("sortby", it) }
+    }
+
+    override suspend fun getVodFiles(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        movieId: String
+    ): Result<List<StalkerItemRecord>> = runApiCall("Failed to load movie files") {
+        fetchPagedItemPage(
+            session = session,
+            profile = profile,
+            page = 1,
+            baseQuery = mapOf(
+                "type" to "vod",
+                "action" to "get_ordered_list",
+                "movie_id" to movieId,
+                "season_id" to "0",
+                "episode_id" to "0",
+                "row" to "0",
+                "JsHttpRequest" to "1-xml"
+            )
+        ).items
     }
 
     override suspend fun getSeriesCategories(
@@ -786,6 +916,14 @@ class OkHttpStalkerApiService @Inject constructor(
         profile: StalkerDeviceProfile,
         categoryId: String?,
         page: Int
+    ): Result<StalkerPagedItems> = getSeriesPage(session, profile, categoryId, page, sortBy = null)
+
+    override suspend fun getSeriesPage(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        categoryId: String?,
+        page: Int,
+        sortBy: String?
     ): Result<StalkerPagedItems> = runApiCall("Failed to load series") {
         fetchPagedItemPage(
             session = session,
@@ -796,6 +934,7 @@ class OkHttpStalkerApiService @Inject constructor(
                 put("action", "get_ordered_list")
                 put("JsHttpRequest", "1-xml")
                 categoryId?.takeIf { it.isNotBlank() }?.let { put("category", it) }
+                sortBy?.takeIf { it.isNotBlank() }?.let { put("sortby", it) }
             }
         )
     }
@@ -822,68 +961,71 @@ class OkHttpStalkerApiService @Inject constructor(
         contentType = "vod"
     )
 
+    override suspend fun getSeriesDetailsInCategory(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        seriesId: String,
+        categoryId: String
+    ): Result<StalkerSeriesDetails> = getSeriesDetailsForType(session, profile, seriesId, "series", categoryId)
+
     private suspend fun getSeriesDetailsForType(
         session: StalkerSession,
         profile: StalkerDeviceProfile,
         seriesId: String,
-        contentType: String
+        contentType: String,
+        categoryId: String? = null
     ): Result<StalkerSeriesDetails> = runApiCall("Failed to load series details") {
+        val seasonQuery = buildMap {
+            put("type", contentType)
+            put("action", "get_ordered_list")
+            put("JsHttpRequest", "1-xml")
+            put("movie_id", seriesId)
+            categoryId?.takeIf { it.isNotBlank() }?.let { put("category", it) }
+            put("p", "1")
+            if (contentType == "vod") {
+                put("season_id", "0")
+                put("episode_id", "0")
+            }
+        }
         val seriesPayload = requestJson(
             url = session.loadUrl,
             profile = profile,
             referer = session.portalReferer,
             token = session.token,
-            query = mapOf(
-                "type" to contentType,
-                "action" to "get_ordered_list",
-                "JsHttpRequest" to "1-xml",
-                "movie_id" to seriesId,
-                "season_id" to "0",
-                "episode_id" to "0"
-            )
+            query = seasonQuery
         )
         val seedEntries = seriesPayload.extractItemEntries().toMutableList()
-        if (contentType == "vod") {
-            val seedFingerprints = mutableSetOf(
-                seedEntries.joinToString("|") { it.findString("id").orEmpty() }
+        val seedFingerprints = mutableSetOf(
+            seedEntries.joinToString("|") { it.findString("id").orEmpty() }
+        )
+        val seedTotalPages = seriesPayload.totalPages()
+        if (seedTotalPages > MAX_PAGE_COUNT) {
+            throw StalkerApiError.CatalogTruncated(
+                advertisedTotalPages = seedTotalPages,
+                pageLimit = MAX_PAGE_COUNT
             )
-            val seedTotalPages = seriesPayload.totalPages()
-            if (seedTotalPages > MAX_PAGE_COUNT) {
-                throw StalkerApiError.CatalogTruncated(
-                    advertisedTotalPages = seedTotalPages,
-                    pageLimit = MAX_PAGE_COUNT
+        }
+        for (page in 2..seedTotalPages) {
+            val pagePayload = requestJson(
+                url = session.loadUrl,
+                profile = profile,
+                referer = session.portalReferer,
+                token = session.token,
+                query = seasonQuery + ("p" to page.toString())
+            )
+            val pageEntries = pagePayload.extractItemEntries()
+            val fingerprint = pageEntries.joinToString("|") { it.findString("id").orEmpty() }
+            if (fingerprint.isNotEmpty() && !seedFingerprints.add(fingerprint)) {
+                throw StalkerApiError.Malformed(
+                    "Portal repeated a series-detail page while loading page $page."
                 )
             }
-            for (page in 2..seedTotalPages) {
-                val pagePayload = requestJson(
-                    url = session.loadUrl,
-                    profile = profile,
-                    referer = session.portalReferer,
-                    token = session.token,
-                    query = mapOf(
-                        "type" to contentType,
-                        "action" to "get_ordered_list",
-                        "JsHttpRequest" to "1-xml",
-                        "movie_id" to seriesId,
-                        "season_id" to "0",
-                        "episode_id" to "0",
-                        "p" to page.toString()
-                    )
+            if (pageEntries.isEmpty() && page < seedTotalPages) {
+                throw StalkerApiError.Malformed(
+                    "Portal returned an empty series-detail page before its advertised end."
                 )
-                val pageEntries = pagePayload.extractItemEntries()
-                val fingerprint = pageEntries.joinToString("|") { it.findString("id").orEmpty() }
-                if (fingerprint.isNotEmpty() && !seedFingerprints.add(fingerprint)) {
-                    throw StalkerApiError.Malformed(
-                        "Portal repeated a series-detail page while loading page $page."
-                    )
-                }
-                if (pageEntries.isEmpty() && page < seedTotalPages) {
-                    throw StalkerApiError.Malformed(
-                        "Portal returned an empty series-detail page before its advertised end."
-                    )
-                }
-                seedEntries += pageEntries
             }
+            seedEntries += pageEntries
         }
         val seriesItems = seriesPayload.toItemRecords(profile.timezone.toPortalZoneId())
         val series = seriesItems.firstOrNull { item -> !item.looksLikeSeasonShell() }
@@ -909,6 +1051,7 @@ class OkHttpStalkerApiService @Inject constructor(
         val paginationEvidence = mutableListOf<StalkerEpisodePaginationEvidence>()
         val seasons = if (seasonRows.isNotEmpty()) {
             seasonRows.mapIndexed { index, (seasonId, entry) ->
+                entry.toSeasonShellRecord(index + 1)?.let { return@mapIndexed it }
                 val pages = fetchSeriesEpisodePages(
                     session = session,
                     profile = profile,
@@ -937,24 +1080,7 @@ class OkHttpStalkerApiService @Inject constructor(
             }
         } else if (shellSeasonRows.isNotEmpty()) {
             shellSeasonRows.map { (seasonId, entry) ->
-                val episodesPayload = requestJson(
-                    url = session.loadUrl,
-                    profile = profile,
-                    referer = session.portalReferer,
-                    token = session.token,
-                    query = mapOf(
-                        "type" to contentType,
-                        "action" to "get_ordered_list",
-                        "JsHttpRequest" to "1-xml",
-                        "movie_id" to seriesId,
-                        "season_id" to seasonId,
-                        "episode_id" to "0"
-                    )
-                )
-                entry.toSeasonRecord(
-                    episodeEntries = episodesPayload.extractItemEntries(),
-                    fallbackSeasonNumber = seasonId.toIntOrNull()
-                )
+                requireNotNull(entry.toSeasonShellRecord(seasonId.toIntOrNull() ?: 1))
             }
         } else {
             listOf(
@@ -1261,13 +1387,25 @@ class OkHttpStalkerApiService @Inject constructor(
         return session.loadUrl
     }
 
-    override fun currentCookieHeader(session: StalkerSession): String =
-        sessionScopes[session.sessionScopeKey]
-            ?.also { scope -> scope.lastAccessAt = System.currentTimeMillis() }
-            ?.cookieJar
-            ?.cookieHeaderFor(session.loadUrl)
-            .orEmpty()
-            .ifBlank { session.serverCookieHeader }
+    override fun currentCookieHeader(session: StalkerSession): String {
+        val scope = sessionScopes[session.sessionScopeKey]
+            ?.also { it.lastAccessAt = System.currentTimeMillis() }
+        return mergeCookieHeaders(
+            scope?.cookieJar?.cookieHeaderFor(session.loadUrl).orEmpty(),
+            scope?.restoredCookieHeader.orEmpty(),
+            session.serverCookieHeader
+        )
+    }
+
+    override fun restoreSession(session: StalkerSession, profile: StalkerDeviceProfile) {
+        val scopeKey = session.sessionScopeKey.takeIf { it.isNotBlank() } ?: sessionScopeKey(profile)
+        val scope = sessionScopes.computeIfAbsent(scopeKey) {
+            SessionScope(lastAccessAt = System.currentTimeMillis())
+        }
+        scope.lastAccessAt = System.currentTimeMillis()
+        scope.restoredCookieHeader = session.serverCookieHeader
+        scopeAliases[sessionScopeAliasKey(profile)] = scopeKey
+    }
 
     override fun invalidateSessionScopes(providerId: Long) {
         val prefix = "provider:$providerId|"
@@ -1349,15 +1487,84 @@ class OkHttpStalkerApiService @Inject constructor(
         return items
     }
 
+    /** Streams one category with the same page validation used by complete catalog reads. */
+    private suspend fun streamPagedItems(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        baseQuery: Map<String, String>,
+        onItem: suspend (StalkerItemRecord) -> Unit
+    ): Int {
+        val zoneId = profile.timezone.toPortalZoneId()
+        val fingerprints = mutableSetOf<String>()
+        var page = 1
+        var advertisedTotalPages: Int? = null
+        var reachedEnd = false
+        var itemCount = 0
+
+        while (page <= MAX_PAGE_COUNT) {
+            val payload = requestJson(
+                url = session.loadUrl,
+                profile = profile,
+                referer = session.portalReferer,
+                token = session.token,
+                query = baseQuery + ("p" to page.toString())
+            )
+            val entries = payload.extractItemEntries()
+            val fingerprint = entries.joinToString("|") { entry ->
+                listOf(
+                    entry.findString("id").orEmpty(),
+                    entry.findString("ch_id").orEmpty(),
+                    entry.findString("video_id").orEmpty(),
+                    entry.findString("name").orEmpty()
+                ).joinToString(":")
+            }
+            if (page > 1 && fingerprint.isNotEmpty() && !fingerprints.add(fingerprint)) {
+                throw StalkerApiError.Malformed("Portal repeated a catalog page while loading page $page.")
+            }
+            if (fingerprint.isNotEmpty()) fingerprints += fingerprint
+
+            val reportedTotalPages = payload.advertisedTotalPages()
+            if (advertisedTotalPages != null && reportedTotalPages != null &&
+                advertisedTotalPages != reportedTotalPages
+            ) {
+                throw StalkerApiError.Malformed("Portal changed its advertised catalog page count while loading page $page.")
+            }
+            advertisedTotalPages = advertisedTotalPages ?: reportedTotalPages
+            if (entries.isEmpty() && reportedTotalPages != null && page < reportedTotalPages) {
+                throw StalkerApiError.Malformed("Portal returned an empty catalog page before its advertised end.")
+            }
+
+            entries.mapNotNull { it.toItemRecord(zoneId) }.forEach { item ->
+                onItem(item)
+                itemCount++
+            }
+            reachedEnd = when {
+                entries.isEmpty() -> true
+                reportedTotalPages != null -> page >= reportedTotalPages
+                else -> false
+            }
+            if (reachedEnd) break
+            page++
+        }
+        if (!reachedEnd) {
+            throw StalkerApiError.CatalogTruncated(
+                advertisedTotalPages = (advertisedTotalPages ?: page).coerceAtLeast(page),
+                pageLimit = MAX_PAGE_COUNT
+            )
+        }
+        return itemCount
+    }
+
     private suspend fun fetchPagedItemPage(
         session: StalkerSession,
         profile: StalkerDeviceProfile,
         baseQuery: Map<String, String>,
-        page: Int
+        page: Int,
+        allowPageZero: Boolean = false
     ): StalkerPagedItems {
         // The aggregate safety limit belongs to bulk loads. A single-page request must preserve
         // the requested cursor so a resumed catalog can move past the historical page-200 cap.
-        val safePage = page.coerceAtLeast(1)
+        val safePage = page.coerceAtLeast(if (allowPageZero) 0 else 1)
         val payload = requestJson(
             url = session.loadUrl,
             profile = profile,
@@ -1745,6 +1952,9 @@ class OkHttpStalkerApiService @Inject constructor(
             reader.isLenient = true
             try {
                 streamStalkerItems(reader, profile.timezone.toPortalZoneId(), onItem).also { itemCount ->
+                    if (reader.peek() != JsonToken.END_DOCUMENT) {
+                        throw StalkerApiError.Malformed("Portal returned trailing live catalog data.")
+                    }
                     recordResolvedLoadUrl(request, response, profile)
                     captureResponseCookies(response, profile)
                     StalkerTelemetry.httpResponse(
@@ -1808,8 +2018,7 @@ class OkHttpStalkerApiService @Inject constructor(
                     // an item record before falling back to skip, so these catalogs are not
                     // silently dropped on the streaming path.
                     if (reader.peek() == JsonToken.BEGIN_OBJECT) {
-                        val element = JsonParser.parseReader(reader)
-                        val item = element.asJsonObjectOrNull()?.toItemRecord(zoneId)
+                        val item = readLiveItem(reader, zoneId)
                         if (item != null) {
                             onItem(item)
                             count++
@@ -1833,8 +2042,7 @@ class OkHttpStalkerApiService @Inject constructor(
         reader.beginArray()
         while (reader.hasNext()) {
             if (reader.peek() == JsonToken.BEGIN_OBJECT) {
-                val element = JsonParser.parseReader(reader)
-                val item = element.asJsonObjectOrNull()?.toItemRecord(zoneId)
+                val item = readLiveItem(reader, zoneId)
                 if (item != null) {
                     onItem(item)
                     count++
@@ -2075,6 +2283,7 @@ class OkHttpStalkerApiService @Inject constructor(
         if (findBoolean("not_valid_token") == true) {
             throw invalidTokenError()
         }
+        explicitRateLimitError()?.let { throw it }
         // Some Ministra/Stalker families return workflow failures as a scalar `js`
         // payload instead of the usual `{ "js": { "error": ... } }` envelope.
         // Treat that scalar as a portal outcome so create_link cannot degrade
@@ -2093,6 +2302,50 @@ class OkHttpStalkerApiService @Inject constructor(
         val message = rootObjectOrNull()?.findString("msg")
             ?: findString("msg")
         message?.let { authorizationMessage(it)?.let { error -> throw error } }
+    }
+
+    /**
+     * A tokenless HTTP 200 is not, by itself, evidence of throttling. Only classify a
+     * response as a soft rate limit when the portal provides an explicit signal.
+     */
+    private fun JsonElement.explicitRateLimitError(): StalkerApiError.RateLimited? {
+        val payload = payloadObjectOrNull() ?: return null
+        val message = listOf("error", "msg", "message", "reason", "detail")
+            .mapNotNull { key -> payload.findString(key) }
+            .firstOrNull()
+        val retryAfterMillis = payload.retryAfterMillisOrNull()
+        val hasRetryAfter = listOf(
+            "retry_after",
+            "retry-after",
+            "retryAfter",
+            "retry_after_ms",
+            "retryAfterMillis"
+        ).any { key -> payload.containsKey(key) }
+        val hasRateLimitFlag = listOf("rate_limit", "rate_limited", "ratelimited", "throttled", "throttle")
+            .any { key ->
+                payload.findBoolean(key) == true ||
+                    payload.findString(key)?.lowercase(Locale.ROOT) in setOf(
+                        "rate_limit",
+                        "rate_limited",
+                        "ratelimited",
+                        "throttled",
+                        "throttle",
+                        "true",
+                        "1",
+                        "yes"
+                    )
+            }
+        val hasRateLimitCode = listOf("status", "code", "http_status", "httpStatus")
+            .any { key -> payload.findString(key)?.toIntOrNull() == 429 }
+        val hasRateLimitText = message?.isExplicitRateLimitMessage() == true
+        if (!hasRetryAfter && !hasRateLimitFlag && !hasRateLimitCode && !hasRateLimitText) {
+            return null
+        }
+        return StalkerApiError.RateLimited(
+            message = message ?: "Portal handshake was rate limited.",
+            httpStatus = 200,
+            retryAfterMillis = retryAfterMillis
+        )
     }
 
     /**
@@ -2354,6 +2607,8 @@ class OkHttpStalkerApiService @Inject constructor(
         if (raw.isBlank() || isPlaceholderErrorValue(raw)) return null
         val normalized = raw.lowercase(Locale.ROOT)
         return when {
+            raw.isExplicitRateLimitMessage() ->
+                StalkerApiError.RateLimited(message = raw, httpStatus = 200)
             normalized == "nothing_to_play" || normalized.contains("nothing to play") ->
                 StalkerApiError.ContentUnavailable(portalReason = "nothing_to_play")
             listOf("not valid mac", "invalid mac").any(normalized::contains) ->
@@ -2383,6 +2638,7 @@ class OkHttpStalkerApiService @Inject constructor(
 
     private suspend inline fun <T> runApiCall(
         message: String,
+        maxAttempts: Int = MAX_OPERATION_ATTEMPTS,
         crossinline block: suspend () -> T
     ): Result<T> {
         var attempt = 0
@@ -2402,7 +2658,7 @@ class OkHttpStalkerApiService @Inject constructor(
                 // individual API operation would defeat that cooldown.
                 val retryable = typed is StalkerApiError.Transport ||
                     (typed is StalkerApiError.Server && (typed.httpStatus ?: 500) >= 500)
-                if (!retryable || attempt >= MAX_OPERATION_ATTEMPTS) {
+                if (!retryable || attempt >= maxAttempts) {
                     return Result.error(typed.message ?: message, typed)
                 }
                 val exponential = 250L shl (attempt - 1)
@@ -2578,10 +2834,13 @@ class OkHttpStalkerApiService @Inject constructor(
         val requestPriority = when {
             request.url.queryParameter("action").equals("create_link", ignoreCase = true) ->
                 StalkerNetworkPriority.INTERACTIVE
-            currentCoroutineContext()[StalkerRequestPriorityContext]?.priority in setOf(
-                com.streamvault.domain.model.StalkerRequestPriority.EPG,
-                com.streamvault.domain.model.StalkerRequestPriority.BACKGROUND_INDEX
-            ) -> StalkerNetworkPriority.BACKGROUND
+            request.url.queryParameter("action").equals("get_short_epg", ignoreCase = true) ->
+                StalkerNetworkPriority.PREFETCH
+            currentCoroutineContext()[StalkerRequestPriorityContext]?.priority ==
+                com.streamvault.domain.model.StalkerRequestPriority.BACKGROUND_INDEX ->
+                StalkerNetworkPriority.INDEX
+            currentCoroutineContext()[StalkerRequestPriorityContext]?.priority ==
+                com.streamvault.domain.model.StalkerRequestPriority.EPG -> StalkerNetworkPriority.BACKGROUND
             currentCoroutineContext()[StalkerRequestPriorityContext]?.priority ==
                 com.streamvault.domain.model.StalkerRequestPriority.VISIBLE_PREVIEW ->
                 StalkerNetworkPriority.PREFETCH
@@ -2590,7 +2849,7 @@ class OkHttpStalkerApiService @Inject constructor(
             else -> StalkerNetworkPriority.FOREGROUND
         }
         val permit = requestCoordinator.acquireNetworkPermit(profile.providerId, requestPriority)
-        var nonRateLimitedResponseObserved = false
+        var successfulResponseObserved = false
         return try {
             val baseClient = stalkerHttpClientFor(profile, request.url.toString())
             val remainingMillis = profile.discoveryRuntime.remainingMillis()
@@ -2602,16 +2861,17 @@ class OkHttpStalkerApiService @Inject constructor(
                     .build()
             }
             withCancellableStalkerCall(client.newCall(request)) { response ->
-                if (response.code != 429) {
-                    nonRateLimitedResponseObserved = true
+                if (response.isSuccessful) {
+                    successfulResponseObserved = true
                     requestCoordinator.recordNetworkSuccess(permit)
                 }
                 block(response)
-            }
+            }.also { requestCoordinator.recordIndexResponse(permit) }
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            if (!nonRateLimitedResponseObserved) {
+            requestCoordinator.recordIndexResponse(permit, error)
+            if (!successfulResponseObserved) {
                 requestCoordinator.recordNetworkFailure(permit, error)
             }
             if (error is StalkerApiError.TransportConsentRequired) throw error
@@ -2719,13 +2979,33 @@ class OkHttpStalkerApiService @Inject constructor(
         profile.macAddress.takeIf { it.isNotBlank() }?.let { cookies["mac"] = encode(it) }
         profile.locale.takeIf { it.isNotBlank() }?.let { cookies["stb_lang"] = encode(it) }
         profile.timezone.takeIf { it.isNotBlank() }?.let { cookies["timezone"] = encode(it) }
-        cookieJarFor(profile).cookieHeaderFor(url).split(';')
-            .mapNotNull { part ->
-                val key = part.substringBefore('=', missingDelimiterValue = "").trim()
-                val value = part.substringAfter('=', missingDelimiterValue = "").trim()
-                key.takeIf { it.isNotBlank() && value.isNotBlank() }?.let { it to value }
-        }.forEach { (key, value) ->
-            cookies.putIfAbsent(key, value)
+        val sessionScope = sessionScopeFor(profile)
+        listOf(
+            sessionScope.cookieJar.cookieHeaderFor(url),
+            sessionScope.restoredCookieHeader
+        ).forEach { header ->
+            header.split(';')
+                .mapNotNull { part ->
+                    val key = part.substringBefore('=', missingDelimiterValue = "").trim()
+                    val value = part.substringAfter('=', missingDelimiterValue = "").trim()
+                    key.takeIf { it.isNotBlank() && value.isNotBlank() }?.let { it to value }
+                }.forEach { (key, value) ->
+                    cookies.putIfAbsent(key, value)
+                }
+        }
+        return cookies.entries.joinToString("; ") { (key, value) -> "$key=$value" }
+    }
+
+    private fun mergeCookieHeaders(vararg headers: String): String {
+        val cookies = linkedMapOf<String, String>()
+        headers.forEach { header ->
+            header.split(';')
+                .mapNotNull { part ->
+                    val key = part.substringBefore('=', missingDelimiterValue = "").trim()
+                    val value = part.substringAfter('=', missingDelimiterValue = "").trim()
+                    key.takeIf { it.isNotBlank() && value.isNotBlank() }?.let { it to value }
+                }
+                .forEach { (key, value) -> cookies.putIfAbsent(key, value) }
         }
         return cookies.entries.joinToString("; ") { (key, value) -> "$key=$value" }
     }
@@ -2848,7 +3128,8 @@ class OkHttpStalkerApiService @Inject constructor(
             )
             in 500..599 -> StalkerApiError.Server(
                 message = "Portal request failed with HTTP $code.",
-                httpStatus = code
+                httpStatus = code,
+                retryAfterMillis = retryAfterMillis
             )
             else -> StalkerApiError.BlockedOrConfiguration(
                 message = "Portal request failed with HTTP $code."
@@ -2870,11 +3151,8 @@ class OkHttpStalkerApiService @Inject constructor(
 
     private fun sessionScopeFor(profile: StalkerDeviceProfile): SessionScope {
         val now = System.currentTimeMillis()
-        val key = if (profile.authEpoch > 0L) {
-            sessionScopeKey(profile)
-        } else {
-            scopeAliases[sessionScopeAliasKey(profile)] ?: sessionScopeKey(profile)
-        }
+        val key = scopeAliases[sessionScopeAliasKey(profile)]
+            ?: sessionScopeKey(profile)
         val scope = sessionScopes.computeIfAbsent(key) { SessionScope(lastAccessAt = now) }
         scope.lastAccessAt = now
         if (sessionScopes.size > MAX_SESSION_SCOPES) {
@@ -3192,7 +3470,21 @@ class OkHttpStalkerApiService @Inject constructor(
         )
     }
 
-    private fun GsonJsonObject.toItemRecord(zoneId: ZoneId): StalkerItemRecord? {
+    internal fun readLiveItem(reader: JsonReader, zoneId: ZoneId, direct: Boolean = true): StalkerItemRecord? {
+        if (!direct) return JsonParser.parseReader(reader).asJsonObjectOrNull()?.toItemRecord(zoneId)
+        val fields = StalkerLiveRowReader.read(reader)
+        return toLiveItemRecord(zoneId, fields::string, fields::boolean, fields::alternateCommands)
+    }
+
+    private fun GsonJsonObject.toItemRecord(zoneId: ZoneId): StalkerItemRecord? =
+        toLiveItemRecord(zoneId, { findString(it) }, { findBoolean(it) }, { extractAlternateCommands() })
+
+    private fun toLiveItemRecord(
+        zoneId: ZoneId,
+        findString: (String) -> String?,
+        findBoolean: (String) -> Boolean?,
+        alternateCommands: () -> List<Pair<String, String>>
+    ): StalkerItemRecord? {
         val id = findString("id")
             ?: findString("ch_id")
             ?: findString("video_id")
@@ -3212,10 +3504,9 @@ class OkHttpStalkerApiService @Inject constructor(
             allowRemotePvr = findBoolean("allow_remote_pvr") == true || findString("allow_remote_pvr") == "1",
             archiveAvailable = findBoolean("archive") == true || findString("archive") == "1"
         )
-        val alternateCommands = extractAlternateCommands()
         val descriptor = buildStalkerPlaybackDescriptor(
             primaryCmd = findString("cmd"),
-            alternateCommands = alternateCommands,
+            alternateCommands = alternateCommands(),
             capabilities = capabilities
         )
         return StalkerItemRecord(
@@ -3432,6 +3723,7 @@ class OkHttpStalkerApiService @Inject constructor(
                 title = "$seasonName Episode $episodeNumber",
                 episodeNumber = episodeNumber,
                 seasonNumber = fallbackSeasonNumber,
+                playbackSelector = episodeNumber,
                 cmd = findString("cmd"),
                 coverUrl = sanitizeUrl(findString("screenshot_uri")) ?: sanitizeUrl(findString("cover")),
                 plot = findString("description") ?: findString("plot"),
@@ -3574,6 +3866,38 @@ class OkHttpStalkerApiService @Inject constructor(
     private fun JsonObject.findInt(key: String): Int? {
         val element = this[key] as? JsonPrimitive ?: return null
         return element.contentOrNull?.trim()?.toIntOrNull()
+    }
+
+    private fun JsonObject.retryAfterMillisOrNull(): Long? {
+        val milliseconds = listOf("retry_after_ms", "retryAfterMillis")
+            .firstOrNull { key -> containsKey(key) }
+            ?.let { key -> findString(key) }
+            ?.toLongOrNull()
+            ?.coerceAtLeast(0L)
+        if (milliseconds != null) return milliseconds
+        return listOf("retry_after", "retry-after", "retryAfter")
+            .firstOrNull { key -> containsKey(key) }
+            ?.let { key -> findString(key) }
+            ?.toLongOrNull()
+            ?.coerceAtLeast(0L)
+            ?.times(1000L)
+    }
+
+    private fun String.isExplicitRateLimitMessage(): Boolean {
+        val normalized = lowercase(Locale.ROOT)
+            .replace('_', ' ')
+            .replace('-', ' ')
+        return normalized == "429" || listOf(
+            "rate limit",
+            "rate limited",
+            "ratelimited",
+            "too many requests",
+            "request throttled",
+            "throttled",
+            "throttle",
+            "http 429",
+            "status 429"
+        ).any(normalized::contains)
     }
 
     private fun GsonJsonObject.findString(key: String): String? {

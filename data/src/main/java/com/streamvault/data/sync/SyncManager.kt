@@ -1,5 +1,7 @@
 package com.streamvault.data.sync
 
+import com.streamvault.data.BuildConfig
+
 import android.content.Context
 import android.util.Log
 import com.streamvault.data.local.DatabaseTransactionRunner
@@ -15,6 +17,7 @@ import com.streamvault.data.local.dao.ProviderDao
 import com.streamvault.data.local.dao.ProviderWorkflowDao
 import com.streamvault.data.local.dao.SeriesCategoryHydrationDao
 import com.streamvault.data.local.dao.SeriesDao
+import com.streamvault.data.local.dao.StalkerLiveCategoryRetryDao
 import com.streamvault.data.local.dao.TmdbIdentityDao
 import com.streamvault.data.local.dao.VodCategoryHydrationDao
 import com.streamvault.data.local.dao.VodCatalogEntryDao
@@ -39,6 +42,7 @@ import com.streamvault.data.remote.stalker.StalkerApiService
 import com.streamvault.data.remote.stalker.StalkerApiError
 import com.streamvault.data.remote.stalker.StalkerPlaybackMode
 import com.streamvault.data.remote.stalker.StalkerProvider
+import com.streamvault.data.remote.stalker.StalkerAdvancedOptionsCodec
 import com.streamvault.data.remote.stalker.StalkerVodCatalogItem
 import com.streamvault.data.remote.stalker.StalkerRemoteIdentityResolver
 import com.streamvault.data.remote.stalker.StalkerRequestCoordinator
@@ -194,6 +198,7 @@ class SyncManager @Inject constructor(
     private val tmdbIdentityDao: TmdbIdentityDao,
     private val xtreamContentIndexDao: XtreamContentIndexDao,
     private val xtreamIndexJobDao: XtreamIndexJobDao,
+    private val stalkerLiveCategoryRetryDao: StalkerLiveCategoryRetryDao,
     private val stalkerIndexJobStore: StalkerIndexJobStore,
     private val xtreamLiveOnboardingDao: XtreamLiveOnboardingDao,
     private val episodeDao: EpisodeDao,
@@ -221,15 +226,17 @@ class SyncManager @Inject constructor(
     private val providerSyncWorkScheduler: ProviderSyncWorkScheduler,
     private val m3uClassificationDao: M3uClassificationDao? = null,
     private val m3uClassificationRepository: M3uClassificationRepository? = null,
-    private val pendingBackupRestoreCoordinator: PendingBackupRestoreCoordinator? = null
+    private val pendingBackupRestoreCoordinator: PendingBackupRestoreCoordinator? = null,
+    private val xtreamRetryDeadlineStore: XtreamRetryDeadlineStore? = null
 ) : ProviderSyncCommands, CatalogHydrationCommands, ProviderSyncStateSource, ProviderSyncLifecycle {
     private val syncProviderSnapshotAdapter = SyncProviderSnapshotAdapter(providerSnapshotRepository)
     private val syncStatusPublicationCoordinator = SyncStatusPublicationCoordinator(
         syncMetadataRepository = syncMetadataRepository,
-        syncProgressBus = syncProgressBus
+        syncProgressBus = syncProgressBus,
+        transactionRunner = transactionRunner
     )
     private val syncErrorSanitizer = SyncErrorSanitizer()
-    private val xtreamAdaptiveSyncPolicy = XtreamAdaptiveSyncPolicy()
+    private val xtreamAdaptiveSyncPolicy = XtreamAdaptiveSyncPolicy(xtreamRetryDeadlineStore)
     private val syncCatalogStore = SyncCatalogStore(
         channelDao = channelDao,
         movieDao = movieDao,
@@ -252,9 +259,7 @@ class SyncManager @Inject constructor(
     private val stalkerIndexContinuationCoordinator by lazy {
         StalkerIndexContinuationCoordinator(
             stalkerIndexJobStore = stalkerIndexJobStore,
-            loadCategories = { providerId, contentType ->
-                categoryDao.getByProviderAndTypeSync(providerId, contentType.name)
-            },
+            loadCategories = ::stalkerIndexCategoriesForSection,
             loadHydration = stalkerIndexCheckpointStore::getHydrationSnapshot,
             visibleCategories = { providerId, contentType, categories, api ->
                 visibleStalkerIndexCategories(
@@ -266,7 +271,7 @@ class SyncManager @Inject constructor(
             loadProvider = ::loadCompatibilityProvider,
             loadStalkerProviders = {
                 providerDao.getAllSync()
-                    .filter { provider -> provider.type == ProviderType.STALKER_PORTAL }
+                    .filter { provider -> provider.type == ProviderType.STALKER_PORTAL && !providerSyncWorkScheduler.isAutomaticStalkerIndex(provider.id) }
                     .map { provider -> provider.id }
             },
             deleteLegacyJobs = { providerId -> xtreamIndexJobDao.deleteByProvider(providerId) },
@@ -280,7 +285,9 @@ class SyncManager @Inject constructor(
                 )
             },
             scheduleBackgroundEpg = providerSyncWorkScheduler::scheduleBackgroundEpg,
-            log = { message -> Log.i(TAG, message) }
+            log = { message -> Log.i(TAG, message) },
+            guideRowCount = programDao::countByProvider,
+            recoverBackgroundEpg = { providerSyncWorkScheduler.scheduleBackgroundEpg(it, force = true) }
         )
     }
     private val stalkerIncrementalIndexExecutor by lazy {
@@ -288,26 +295,40 @@ class SyncManager @Inject constructor(
             operations = CallbackStalkerIncrementalIndexOperations(
                 StalkerIncrementalIndexCallbacks(
                     runtimeProfile = { CatalogSyncRuntimeProfile.from(applicationContext) },
-                    allVisibleCategories = { providerId, contentType ->
-                        allVisibleStalkerIndexCategories(
-                            providerId = providerId,
-                            contentType = contentType,
-                            categories = categoryDao.getByProviderAndTypeSync(providerId, contentType.name)
-                        )
-                    },
+                    allVisibleCategories = ::stalkerIndexCategoriesForSection,
                     visibleCategories = { contentType, categories, api ->
                         visibleStalkerIndexCategories(contentType, categories, api)
                     },
                     getJob = { providerId, contentType -> stalkerIndexJobStore.get(providerId, contentType) },
                     getHydration = stalkerIndexCheckpointStore::getHydrationSnapshot,
                     currentIndexedRowCount = ::currentStalkerIndexedRowCount,
-                    pruneStaleRows = { providerId, contentType ->
-                        xtreamContentIndexDao.pruneStaleLocalContentRows(providerId, contentType.name)
+                    categoriesWithLocalRows = { providerId, contentType ->
+                        val counts = mutableMapOf<Long, Int>()
+                        if (contentType == ContentType.MOVIE) {
+                            movieDao.getCategoryCounts(providerId).first().forEach { count ->
+                                counts[count.categoryId] = (counts[count.categoryId] ?: 0) + count.item_count
+                            }
+                        } else if (contentType == ContentType.SERIES) {
+                            seriesDao.getCategoryCounts(providerId).first().forEach { count ->
+                                counts[count.categoryId] = (counts[count.categoryId] ?: 0) + count.item_count
+                            }
+                        }
+                        counts
                     },
-                    updateSummaryMetadata = ::updateStalkerSummaryMetadata,
+                    pruneStaleRows = { providerId, contentType ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            xtreamContentIndexDao.pruneStaleLocalContentRows(providerId, contentType.name)
+                        }
+                    },
+                    updateSummaryMetadata = { providerId, contentType, indexedRows, finalState, now ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            updateStalkerSummaryMetadata(providerId, contentType, indexedRows, finalState, now)
+                        }
+                    },
                     fetchSummaryPage = { provider, api, contentType, categoryId, page ->
                         withStalkerFetchPermit(provider, contentType, categoryId, page) {
                             fetchStalkerSummaryPageWithRecovery(
+                                provider = provider,
                                 api = api,
                                 contentType = contentType,
                                 categoryId = categoryId,
@@ -318,12 +339,38 @@ class SyncManager @Inject constructor(
                     },
                     fetchWildcardPage = { provider, api, contentType, categoryId, page ->
                         withStalkerFetchPermit(provider, contentType, categoryId, page) {
-                            fetchStalkerWildcardSummaryPageWithRecovery(api, contentType, categoryId, page)
+                            fetchStalkerWildcardSummaryPageWithRecovery(provider, api, contentType, categoryId, page)
                         }
                     },
-                    markAttemptStarted = stalkerIndexCheckpointStore::markAttemptStarted,
-                    markAttemptSucceeded = stalkerIndexCheckpointStore::markAttemptSucceeded,
-                    markAttemptFailed = stalkerIndexCheckpointStore::markAttemptFailed,
+                    markAttemptStarted = { providerId, contentType, categoryId, hydration, attemptedPage, now ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            stalkerIndexCheckpointStore.markAttemptStarted(
+                                providerId, contentType, categoryId, hydration, attemptedPage, now
+                            )
+                        }
+                    },
+                    markAttemptSucceeded = { providerId, contentType, categoryId, hydration, attemptedPage,
+                                             now, itemCount, totalPages, pageSize, advertisedTotalItems,
+                                             advertisedTotalPages, pageComplete, truncated,
+                                             terminationReason, pageFingerprint ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            stalkerIndexCheckpointStore.markAttemptSucceeded(
+                                providerId, contentType, categoryId, hydration, attemptedPage, now,
+                                itemCount, totalPages, pageSize, advertisedTotalItems,
+                                advertisedTotalPages, pageComplete, truncated, terminationReason,
+                                pageFingerprint
+                            )
+                        }
+                    },
+                    markAttemptFailed = { providerId, contentType, categoryId, hydration, attemptedPage,
+                                          now, message, retryable, pageFingerprint, deferredUntilMs ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            stalkerIndexCheckpointStore.markAttemptFailed(
+                                providerId, contentType, categoryId, hydration, attemptedPage, now,
+                                message, retryable, pageFingerprint, deferredUntilMs
+                            )
+                        }
+                    },
                     upsertMovieSummaryBatch = { providerId, movies, indexedAt ->
                         upsertXtreamMovieSummaryBatch(providerId, movies, indexedAt, restoreWatchProgress = false)
                     },
@@ -340,9 +387,23 @@ class SyncManager @Inject constructor(
                         StalkerIndexRecoveryPolicy.failureState(error, ::sanitizeThrowableMessage)
                     },
                     progress = ::progress,
-                    restoreMovieWatchProgress = { providerId -> movieDao.restoreWatchProgress(providerId) },
-                    upsertJob = catalogIndexJobStore::upsert,
-                    log = { message -> Log.i(TAG, message) }
+                    restoreMovieWatchProgress = { providerId ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            movieDao.restoreWatchProgress(providerId)
+                        }
+                    },
+                    upsertJob = { update ->
+                        inFencedStalkerIndexTransaction(update.providerId) {
+                            catalogIndexJobStore.upsert(update)
+                        }
+                    },
+                    log = { message -> Log.i(TAG, message) },
+                    commitCatalogPage = ::commitStalkerCatalogPage,
+                    preserveCategoryRows = { providerId, type, categoryId ->
+                        inFencedStalkerIndexTransaction(providerId) {
+                            xtreamContentIndexDao.markCategoryRowsFresh(providerId, type.name, categoryId)
+                        }
+                    }
                 )
             )
         )
@@ -351,6 +412,18 @@ class SyncManager @Inject constructor(
         XtreamIncrementalIndexExecutor(
             operations = CallbackXtreamIncrementalIndexOperations(
                 XtreamIncrementalIndexCallbacks(
+                    beginSnapshot = { providerId, type ->
+                        transactionRunner.inTransaction {
+                            providerWorkflowCommitFence.assertCanCommit(providerId)
+                            xtreamContentIndexDao.beginSnapshot(providerId, type.name)
+                        }
+                    },
+                    finishSnapshot = { providerId, type ->
+                        transactionRunner.inTransaction {
+                            providerWorkflowCommitFence.assertCanCommit(providerId)
+                            xtreamContentIndexDao.pruneCompletedSnapshot(providerId, type.name)
+                        }
+                    },
                     getCategories = { providerId, contentType ->
                         categoryDao.getByProviderAndTypeSync(providerId, contentType.name)
                     },
@@ -521,7 +594,12 @@ class SyncManager @Inject constructor(
             },
             progress = ::progress,
             sanitizeThrowableMessage = ::sanitizeThrowableMessage,
-            userMessage = { error, fallback -> syncErrorSanitizer.userMessage(error, fallback) }
+            userMessage = { error, fallback -> syncErrorSanitizer.userMessage(error, fallback) },
+            hasPendingIndex = { providerId, section ->
+                xtreamIndexJobDao.get(providerId, section.name)?.state in setOf(
+                    "QUEUED", "RUNNING", "PARTIAL", "STALE", "FAILED_RETRYABLE"
+                )
+            }
         )
     }
     private val stalkerCatalogSectionExecutor by lazy {
@@ -560,7 +638,15 @@ class SyncManager @Inject constructor(
                     itemsIndexed = itemsIndexed
                 )
             },
-            progress = ::progress
+            progress = ::progress,
+            hasPendingIndex = { providerId, section ->
+                stalkerIndexJobStore.get(providerId, section)?.state in setOf(
+                    com.streamvault.domain.model.StalkerIndexState.QUEUED,
+                    com.streamvault.domain.model.StalkerIndexState.RUNNING,
+                    com.streamvault.domain.model.StalkerIndexState.RETRY_WAIT
+                )
+            },
+            invalidateUnifiedVod = { providerId -> vodCategoryHydrationDao.deleteByProvider(providerId) }
         )
     }
     private val xtreamCatalogExecutor by lazy {
@@ -571,6 +657,11 @@ class SyncManager @Inject constructor(
             channelDao = channelDao,
             categoryDao = categoryDao,
             xtreamLiveOnboardingDao = xtreamLiveOnboardingDao,
+            configurationGeneration = { provider ->
+                syncProviderSnapshotAdapter.getSnapshot(provider.id)
+                    ?.takeIf { it.configuration == syncProviderSnapshotAdapter.toSnapshot(provider).configuration }
+                    ?.configurationGeneration
+            },
             syncCatalogStore = syncCatalogStore,
             sectionExecutor = xtreamCatalogSectionExecutor,
             liveStrategy = xtreamLiveStrategy,
@@ -621,6 +712,8 @@ class SyncManager @Inject constructor(
             categoryRecoverySupport = xtreamSupport,
             sectionExecutor = stalkerCatalogSectionExecutor,
             readinessTracker = stalkerReadinessTracker,
+            stalkerRequestCoordinator = stalkerRequestCoordinator,
+            liveCategoryRetryDao = stalkerLiveCategoryRetryDao,
             createProvider = ::createStalkerSyncProvider,
             syncProviderEpg = providerEpgExecutor::syncStalkerProviderEpg,
             progress = ::progress,
@@ -631,6 +724,17 @@ class SyncManager @Inject constructor(
             sanitizeThrowableMessage = ::sanitizeThrowableMessage,
             requiredHiddenCategoryIds = { providerId, type ->
                 pendingBackupRestoreCoordinator?.requiredHiddenCategoryIds(providerId, type).orEmpty()
+            },
+            prepareVodCatalog = { provider, fresh, sections, onProgress ->
+                coroutineScope {
+                    sections.map { type -> async {
+                        withStalkerIndexSectionLock(provider.id, type) {
+                            stalkerIncrementalIndexExecutor.prepareCatalog(
+                                provider, createStalkerSyncProvider(provider), type, fresh, onProgress
+                            )
+                        }
+                    } }.awaitAll()
+                }
             }
         )
     }
@@ -751,8 +855,20 @@ class SyncManager @Inject constructor(
             categoryFailureWarning = ::categoryFailureWarning,
             liveCategorySequentialModeWarning = LIVE_CATEGORY_SEQUENTIAL_MODE_WARNING,
             isCurrentlyLowOnMemory = applicationContext::isCurrentlyLowOnMemoryForSync,
-            stageChannelItems = catalogStager::stageChannelItems,
-            emitProgress = ::emitProviderProgress
+            stageChannelItems = { id, items, seen, categories, session ->
+                catalogStager.stageChannelItems(id, items, seen, categories, session, useLiveAdmissionCount = true)
+            },
+            emitProgress = ::emitProviderProgress,
+            beforeBulkLiveBatch = { providerId ->
+                if (kotlin.coroutines.coroutineContext[ProviderWorkflowExecutionContext]?.lease?.phase ==
+                    com.streamvault.data.local.entity.ProviderWorkflowPhase.PRIMARY_CATALOG &&
+                    AutomaticSyncExecution.automatic.get() == true &&
+                    shouldYieldXtreamLiveBatch(true,
+                        preferencesRepository.automaticSyncConfiguration.first().forProvider(providerId).deferWhileBusy,
+                        com.streamvault.domain.sync.AutomaticSyncActivity.hasPlayback)) {
+                    throw XtreamLivePlaybackDeferredException()
+                }
+            }
         )
     }
 
@@ -819,11 +935,13 @@ class SyncManager @Inject constructor(
         runCatching { providerSyncWorkScheduler.cancelStalkerIndex(providerId) }
             .onFailure { error -> Log.w(TAG, "Failed to cancel Stalker index work: ${sanitizeThrowableMessage(error)}") }
         withProviderLock(providerId) {
-            resetState(providerId)
-            stalkerReadinessTracker.clear(providerId)
-            xtreamAdaptiveSyncPolicy.forgetProvider(providerId)
-            syncCatalogStore.clearProviderStaging(providerId)
-            epgRepository.onProviderDeleted(providerId)
+            providerWorkLocks.withStalkerGuideLock(providerId) {
+                resetState(providerId)
+                stalkerReadinessTracker.clear(providerId)
+                xtreamAdaptiveSyncPolicy.forgetProvider(providerId)
+                syncCatalogStore.clearProviderStaging(providerId)
+                epgRepository.onProviderDeleted(providerId)
+            }
         }
         providerSyncLocks.forgetProvider(providerId)
         providerWorkLocks.forgetProvider(providerId)
@@ -831,6 +949,12 @@ class SyncManager @Inject constructor(
         stalkerRequestCoordinator.forgetProvider(providerId)
         StalkerTrafficCoordinator.forgetProvider(providerId)
         StalkerProvider.clearCachesForProvider(providerId)
+    }
+
+    override fun scheduleAutomaticSyncCheck() { ProviderSyncWorker.enqueueForegroundCheck(applicationContext) }
+
+    override fun scheduleManualEpgSync(providerId: Long) {
+        providerSyncWorkScheduler.scheduleManualEpg(providerId)
     }
 
     override fun scheduleBackgroundEpgSync(providerId: Long) {
@@ -919,10 +1043,9 @@ class SyncManager @Inject constructor(
         section: ContentType,
         categoryId: Long
     ) {
-        // Interactive repositories hydrate the requested category directly. Retained as a
-        // source-compatible no-op while callers migrate to the request coordinator.
         if (providerId <= 0L || categoryId == Long.MIN_VALUE) return
         if (section != ContentType.MOVIE && section != ContentType.SERIES) return
+        StalkerCatalogPriority.select(providerId, section, categoryId)
     }
 
     override suspend fun syncEpg(
@@ -933,10 +1056,15 @@ class SyncManager @Inject constructor(
         val providerEntity = providerDao.getById(providerId)
             ?: return com.streamvault.domain.model.Result.error("Provider $providerId not found")
 
-        return withProviderLock(providerId) {
+        val sync: suspend () -> Result<Unit> = {
             val freshProviderEntity = providerDao.getById(providerId)
-                ?: return@withProviderLock com.streamvault.domain.model.Result.error("Provider $providerId not found")
-            syncEpgLocked(freshProviderEntity, force, onProgress)
+            if (freshProviderEntity == null) Result.error("Provider $providerId not found")
+            else syncEpgLocked(freshProviderEntity, force, onProgress)
+        }
+        return if (providerEntity.type == ProviderType.STALKER_PORTAL) {
+            providerWorkLocks.withStalkerGuideLock(providerId, sync)
+        } else {
+            withProviderLock(providerId, sync)
         }
     }
 
@@ -1008,6 +1136,14 @@ class SyncManager @Inject constructor(
             )
             com.streamvault.domain.model.Result.success(Unit)
         } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                updateXtreamEpgJobState(
+                    provider = provider,
+                    state = "FAILED_RETRYABLE",
+                    now = System.currentTimeMillis(),
+                    lastAttemptAt = startedAt
+                )
+            }
             resetState(providerId)
             throw e
         } catch (e: Exception) {
@@ -1046,10 +1182,10 @@ class SyncManager @Inject constructor(
         return Result.error(reason)
     }
 
-    private suspend fun failSectionResolution(
+    private suspend fun <T> failSectionResolution(
         providerId: Long,
         reason: String
-    ): com.streamvault.domain.model.Result<Unit> {
+    ): com.streamvault.domain.model.Result<T> {
         updateSyncStatusMetadata(providerId = providerId, status = "FAILED_PERMANENT")
         publishSyncState(providerId, SyncState.Error(reason))
         return Result.error(reason)
@@ -1092,13 +1228,32 @@ class SyncManager @Inject constructor(
         epgSyncModeOverride: ProviderEpgSyncMode?,
         onProgress: ((String) -> Unit)?,
         trackInitialLiveOnboarding: Boolean
+    ): com.streamvault.domain.model.Result<Unit> = sync(
+        providerId = providerId,
+        force = force,
+        movieFastSyncOverride = movieFastSyncOverride,
+        epgSyncModeOverride = epgSyncModeOverride,
+        onProgress = onProgress,
+        trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+        bootstrap = false
+    )
+
+    override suspend fun sync(
+        providerId: Long,
+        force: Boolean,
+        movieFastSyncOverride: Boolean?,
+        epgSyncModeOverride: ProviderEpgSyncMode?,
+        onProgress: ((String) -> Unit)?,
+        trackInitialLiveOnboarding: Boolean,
+        bootstrap: Boolean
     ): com.streamvault.domain.model.Result<Unit> = syncWithProviderOverride(
         providerId = providerId,
         force = force,
         movieFastSyncOverride = movieFastSyncOverride,
         epgSyncModeOverride = epgSyncModeOverride,
         onProgress = onProgress,
-        trackInitialLiveOnboarding = trackInitialLiveOnboarding
+        trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+        bootstrap = bootstrap
     )
 
     /**
@@ -1114,11 +1269,138 @@ class SyncManager @Inject constructor(
         trackInitialLiveOnboarding: Boolean,
         providerOverride: Provider?,
         afterCatalogApply: (suspend () -> Unit)?
-    ): com.streamvault.domain.model.Result<Unit> = withProviderLock(providerId) lock@{
+    ): com.streamvault.domain.model.Result<Unit> = syncWithProviderOverride(
+        providerId = providerId,
+        force = force,
+        movieFastSyncOverride = movieFastSyncOverride,
+        epgSyncModeOverride = epgSyncModeOverride,
+        onProgress = onProgress,
+        trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+        providerOverride = providerOverride,
+        afterCatalogApply = afterCatalogApply,
+        bootstrap = false
+    )
+
+    override suspend fun syncWithProviderOverride(
+        providerId: Long,
+        force: Boolean,
+        movieFastSyncOverride: Boolean?,
+        epgSyncModeOverride: ProviderEpgSyncMode?,
+        onProgress: ((String) -> Unit)?,
+        trackInitialLiveOnboarding: Boolean,
+        providerOverride: Provider?,
+        afterCatalogApply: (suspend () -> Unit)?,
+        bootstrap: Boolean
+    ): com.streamvault.domain.model.Result<Unit> = syncProviderInternal(
+        providerId, force, movieFastSyncOverride, epgSyncModeOverride, onProgress,
+        trackInitialLiveOnboarding, providerOverride, afterCatalogApply, bootstrap
+    )
+
+    override suspend fun resumePrimaryCatalog(providerId: Long, trackInitialLiveOnboarding: Boolean): Result<Unit> =
+        syncProviderInternal(providerId, false, null, null, null, trackInitialLiveOnboarding, null, null, false, resumeOnly = true)
+
+    override suspend fun resumeStalkerBootstrap(providerId: Long): Result<Unit> {
+        val provider = loadCompatibilityProvider(providerId)
+            ?: return Result.error("Provider $providerId has no typed configuration")
+        if (provider.type != ProviderType.STALKER_PORTAL) {
+            return Result.error("Provider $providerId is not a Stalker portal")
+        }
+
+        if ((syncMetadataRepository.getMetadata(providerId)?.lastLiveSuccess ?: 0L) <= 0L) {
+            val live = syncSection(
+                providerId = providerId,
+                section = SyncRepairSection.LIVE
+            )
+            if (live is Result.Error) return live
+            if (live is Result.Loading) return Result.error("Stalker live bootstrap resume did not complete")
+            if ((syncMetadataRepository.getMetadata(providerId)?.lastLiveSuccess ?: 0L) <= 0L) {
+                return Result.error("Stalker live bootstrap resume did not complete")
+            }
+        }
+
+        withStalkerSummaryLock(providerId, ContentType.MOVIE) {
+            warmStalkerCategoryHeads(provider)
+        }
+
+        // Live is complete before the page-one VOD sweep. Start the full VOD walk only after
+        // these category heads are committed, so they are immediately usable and Live setup
+        // does not compete with the catalog crawl.
+        scheduleStalkerIndexSync(providerId, section = null, force = false)
+
+        when (provider.epgSyncMode) {
+            ProviderEpgSyncMode.UPFRONT,
+            ProviderEpgSyncMode.BACKGROUND -> scheduleBackgroundEpgSync(providerId)
+            ProviderEpgSyncMode.SKIP -> Unit
+        }
+        return Result.success(Unit)
+    }
+
+    /** Caller owns the provider lane; sections share wire admission but keep their own cursors. */
+    private suspend fun warmStalkerCategoryHeads(provider: Provider, sections: List<ContentType>? = null) {
+        val headSections = sections ?: if (provider.catalogLayout == CatalogLayout.UNIFIED_VOD) {
+            listOf(ContentType.MOVIE)
+        } else listOf(ContentType.MOVIE, ContentType.SERIES)
+        coroutineScope {
+            headSections.map { contentType -> async {
+                withStalkerIndexSectionLock(provider.id, contentType) {
+                    runSuspendCatching {
+                        stalkerIncrementalIndexExecutor.processCategoryHeads(
+                            provider, createStalkerSyncProvider(provider), contentType, null
+                        )
+                    }.exceptionOrNull()?.let { error ->
+                        Log.w(TAG, "Initial Stalker ${contentType.name} category heads failed for provider ${provider.id}: ${sanitizeThrowableMessage(error)}")
+                    }
+                }
+            } }.awaitAll()
+        }
+    }
+
+    private suspend fun syncProviderInternal(
+        providerId: Long,
+        force: Boolean,
+        movieFastSyncOverride: Boolean?,
+        epgSyncModeOverride: ProviderEpgSyncMode?,
+        onProgress: ((String) -> Unit)?,
+        trackInitialLiveOnboarding: Boolean,
+        providerOverride: Provider?,
+        afterCatalogApply: (suspend () -> Unit)?,
+        bootstrap: Boolean,
+        resumeOnly: Boolean = false
+    ): Result<Unit> = withProviderLock(providerId) lock@{
         var progressSession: SyncProgressSession? = null
         try {
             val providerEntity = providerDao.getById(providerId)
                 ?: return@lock com.streamvault.domain.model.Result.error("Provider $providerId not found")
+
+            if (resumeOnly) Log.i(TAG, "Primary resume provider=$providerId active=${providerEntity.isActive} status=${providerEntity.status}")
+            if (resumeOnly && providerEntity.type == ProviderType.XTREAM_CODES &&
+                providerEntity.status in setOf(com.streamvault.domain.model.ProviderStatus.ACTIVE, com.streamvault.domain.model.ProviderStatus.PARTIAL) &&
+                xtreamLiveOnboardingDao.getIncompleteByProvider(providerId) == null
+            ) {
+                val metadata = syncMetadataRepository.getMetadata(providerId)
+                // A launch recovery worker can observe onboarding mid-sync and then wait on
+                // this provider lock. If the foreground import completes while it waits, a
+                // category fallback may leave the overall sync PARTIAL even though it committed
+                // the full live catalog. Treat that completed onboarding as a reason to
+                // coalesce the queued resume, provided the durable live snapshot is complete.
+                val onboardingCompletedWhileQueued = trackInitialLiveOnboarding
+                if (metadata != null &&
+                    (metadata.lastSyncStatus == "SUCCESS" || onboardingCompletedWhileQueued) &&
+                    !ContentCachePolicy.shouldRefresh(metadata.lastLiveSuccess, ContentCachePolicy.CATALOG_TTL_MILLIS, System.currentTimeMillis()) &&
+                    metadata.lastLiveSync <= metadata.lastLiveSuccess &&
+                    channelDao.countByProvider(providerId) == metadata.liveCount
+                ) {
+                    Log.i(
+                        TAG,
+                        if (onboardingCompletedWhileQueued) {
+                            "Xtream primary resume coalesced provider=$providerId; onboarding completed while queued."
+                        } else {
+                            "Xtream primary resume coalesced provider=$providerId."
+                        }
+                    )
+                    return@lock Result.success(Unit)
+                }
+            }
 
             require(providerOverride == null || providerOverride.id == providerId) {
                 "Provider override must match the requested provider ID."
@@ -1149,6 +1431,7 @@ class SyncManager @Inject constructor(
                             force = force,
                             onProgress = onProgress,
                             trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+                            bootstrap = bootstrap,
                             deferProviderStateUntilCatalogCommit = providerOverride != null,
                             afterCatalogApply = catalogCommitGate::apply
                         )
@@ -1209,7 +1492,12 @@ class SyncManager @Inject constructor(
     override suspend fun rebuildXtreamIndex(
         providerId: Long,
         onProgress: ((String) -> Unit)?
-    ): com.streamvault.domain.model.Result<Unit> = withProviderLock(providerId) lock@{
+    ): Result<Unit> = rebuildIndex(providerId, onProgress).map { Unit }
+
+    override suspend fun rebuildIndex(
+        providerId: Long,
+        onProgress: ((String) -> Unit)?
+    ): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> = withProviderLock(providerId) lock@{
         val providerEntity = providerDao.getById(providerId)
             ?: return@lock com.streamvault.domain.model.Result.error("Provider $providerId not found")
         if (providerEntity.type != ProviderType.XTREAM_CODES) {
@@ -1253,7 +1541,6 @@ class SyncManager @Inject constructor(
                     )
                     0
                 }
-                scheduleXtreamIndexSync(providerId, ContentType.MOVIE, force = true)
 
                 xtreamCatalogSectionExecutor.syncCategoryShell(
                     provider = provider,
@@ -1274,7 +1561,9 @@ class SyncManager @Inject constructor(
                     )
                     0
                 }
-                scheduleXtreamIndexSync(providerId, ContentType.SERIES, force = true)
+                // Replace the previous chain once. A provider-wide worker handles both
+                // rebuilt sections without the Series request cancelling Movies.
+                scheduleXtreamIndexSync(providerId, section = null, force = true)
 
                 syncStatusPublicationCoordinator.markMovieIndexRebuildAttempt(providerId, now)
             }
@@ -1290,7 +1579,9 @@ class SyncManager @Inject constructor(
                     SyncState.Partial("Index rebuild queued with warnings", warnings)
                 }
             )
-            com.streamvault.domain.model.Result.success(Unit)
+            Result.success(com.streamvault.domain.sync.ProviderSectionSyncResult(
+                partial = warnings.isNotEmpty(), warnings = warnings, queued = true
+            ))
         } catch (e: CancellationException) {
             resetState(providerId)
             throw e
@@ -1311,7 +1602,50 @@ class SyncManager @Inject constructor(
         movieFastSyncOverride: Boolean?,
         syncReason: XtreamLiveSyncReason,
         onProgress: ((String) -> Unit)?
-    ): com.streamvault.domain.model.Result<Unit> = withProviderLock(providerId) lock@{
+    ): com.streamvault.domain.model.Result<Unit> = when (val result = executeSection(
+        providerId, section, movieFastSyncOverride, syncReason, onProgress, retryFailedCategoriesOnly = true
+    )) {
+        is Result.Success -> Result.success(Unit)
+        is Result.Error -> result
+        Result.Loading -> Result.Loading
+    }
+
+    override suspend fun syncSection(
+        providerId: Long,
+        section: SyncRepairSection,
+        onProgress: ((String) -> Unit)?
+    ): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> = executeSection(
+        providerId, section, null, XtreamLiveSyncReason.MANUAL_SETTINGS, onProgress,
+        retryFailedCategoriesOnly = false
+    )
+
+    override suspend fun refreshPlaylistCatalog(providerId: Long, onProgress: ((String) -> Unit)?): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> =
+        refreshPlaylist(providerId, live = true, movies = true, onProgress = onProgress)
+
+    override suspend fun refreshScheduledPlaylist(providerId: Long, live: Boolean, movies: Boolean): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> =
+        refreshPlaylist(providerId, live, movies, null)
+
+    private suspend fun refreshPlaylist(providerId: Long, live: Boolean, movies: Boolean, onProgress: ((String) -> Unit)?): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> = withProviderLock(providerId) {
+        val provider = loadCompatibilityProvider(providerId) ?: return@withProviderLock Result.error("Provider configuration is unavailable")
+        try {
+            val outcome = m3uCatalogExecutor.refreshCatalog(provider, live, movies, onProgress)
+            Result.success(com.streamvault.domain.sync.ProviderSectionSyncResult(partial = outcome.partial, warnings = outcome.warnings, catalogChanged = true))
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { Result.error(syncErrorSanitizer.userMessage(error, "Playlist refresh failed"), error) }
+    }
+
+    override suspend fun refreshScheduledSection(providerId: Long, section: SyncRepairSection): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> = executeSection(
+        providerId, section, null, XtreamLiveSyncReason.BACKGROUND_STALE, null, retryFailedCategoriesOnly = false
+    )
+
+    private suspend fun executeSection(
+        providerId: Long,
+        section: SyncRepairSection,
+        movieFastSyncOverride: Boolean?,
+        syncReason: XtreamLiveSyncReason,
+        onProgress: ((String) -> Unit)?,
+        retryFailedCategoriesOnly: Boolean
+    ): Result<com.streamvault.domain.sync.ProviderSectionSyncResult> = withProviderLock(providerId) lock@{
         val providerEntity = providerDao.getById(providerId)
             ?: return@lock com.streamvault.domain.model.Result.error("Provider $providerId not found")
 
@@ -1323,6 +1657,28 @@ class SyncManager @Inject constructor(
 
         val progressSession = beginProgressSession(providerId)
         publishSyncState(providerId, SyncState.Syncing("Retrying ${section.name}..."))
+        var epgAttemptAt = 0L
+        var epgHasRetryableFailure = false
+
+        suspend fun updateEpgJobState(
+            state: String,
+            now: Long,
+            indexedRows: Int? = null,
+            lastSuccessAt: Long? = null,
+            lastError: String? = null
+        ) {
+            if (section != SyncRepairSection.EPG) return
+            updateXtreamEpgJobState(
+                provider = provider,
+                state = state,
+                now = now,
+                indexedRows = indexedRows,
+                lastAttemptAt = epgAttemptAt.takeIf { it > 0L },
+                lastSuccessAt = lastSuccessAt,
+                lastError = lastError
+            )
+        }
+
         try {
             val persistedSnapshot = syncProviderSnapshotAdapter.getSnapshot(providerId)
                 ?: syncProviderSnapshotAdapter.toSnapshot(provider)
@@ -1337,20 +1693,67 @@ class SyncManager @Inject constructor(
                 persistedSnapshot
             }
             val sectionResult = withContext(Dispatchers.IO) {
-                syncCoordinator.syncSection(
+                if (section == SyncRepairSection.EPG) {
+                    epgAttemptAt = System.currentTimeMillis()
+                    updateEpgJobState("RUNNING", epgAttemptAt)
+                }
+                if (section == SyncRepairSection.EPG && !retryFailedCategoriesOnly) {
+                    when (val guide = syncCoordinator.syncGuide(ProviderGuideSyncRequest(
+                        snapshot = snapshot,
+                        force = true,
+                        now = epgAttemptAt,
+                        onProgress = onProgress
+                    ))) {
+                        is CapabilityResolution.Available -> {
+                            epgHasRetryableFailure = guide.capability.hasRetryableFailure
+                            CapabilityResolution.Available(SyncOutcome(
+                                partial = guide.capability.hasRetryableFailure || guide.capability.warnings.isNotEmpty(),
+                                warnings = guide.capability.warnings
+                            ))
+                        }
+                        is CapabilityResolution.Unsupported -> guide
+                        is CapabilityResolution.Restricted -> guide
+                        is CapabilityResolution.ConfigurationError -> guide
+                    }
+                } else syncCoordinator.syncSection(
                     SectionProviderSyncRequest(
                         snapshot = snapshot,
                         section = section,
                         syncReason = syncReason,
-                        onProgress = onProgress
+                        onProgress = onProgress,
+                        retryFailedCategoriesOnly = retryFailedCategoriesOnly
                     )
                 )
             }
             val outcome = when (sectionResult) {
                 is CapabilityResolution.Available -> sectionResult.capability
-                is CapabilityResolution.Unsupported -> return@lock failSectionResolution(providerId, sectionResult.reason)
-                is CapabilityResolution.Restricted -> return@lock failSectionResolution(providerId, sectionResult.reason)
-                is CapabilityResolution.ConfigurationError -> return@lock failSectionResolution(providerId, sectionResult.reason)
+                is CapabilityResolution.Unsupported -> {
+                    updateEpgJobState("FAILED_PERMANENT", System.currentTimeMillis(), lastError = sectionResult.reason)
+                    return@lock failSectionResolution(providerId, sectionResult.reason)
+                }
+                is CapabilityResolution.Restricted -> {
+                    updateEpgJobState("FAILED_PERMANENT", System.currentTimeMillis(), lastError = sectionResult.reason)
+                    return@lock failSectionResolution(providerId, sectionResult.reason)
+                }
+                is CapabilityResolution.ConfigurationError -> {
+                    updateEpgJobState("FAILED_PERMANENT", System.currentTimeMillis(), lastError = sectionResult.reason)
+                    return@lock failSectionResolution(providerId, sectionResult.reason)
+                }
+            }
+            if (section == SyncRepairSection.EPG) {
+                val finishedAt = System.currentTimeMillis()
+                val epgJobState = when {
+                    epgHasRetryableFailure -> "FAILED_RETRYABLE"
+                    outcome.warnings.isNotEmpty() -> "PARTIAL"
+                    else -> "SUCCESS"
+                }
+                updateEpgJobState(
+                    state = epgJobState,
+                    now = finishedAt,
+                    indexedRows = programDao.countByProvider(providerId),
+                    lastSuccessAt = finishedAt.takeIf { epgJobState == "SUCCESS" },
+                    lastError = outcome.warnings.takeIf { it.isNotEmpty() }?.joinToString("; ")
+                )
             }
             updateSyncStatusMetadata(
                 providerId = providerId,
@@ -1366,13 +1769,31 @@ class SyncManager @Inject constructor(
                     SyncState.Success()
                 }
             )
-            com.streamvault.domain.model.Result.success(Unit)
+            Result.success(com.streamvault.domain.sync.ProviderSectionSyncResult(
+                partial = outcome.partial || outcome.activation == SyncActivation.PRESERVED_ACTIVE_CATALOG,
+                warnings = outcome.warnings,
+                queued = outcome.activation == SyncActivation.DEFERRED_TO_FOLLOW_UP,
+                catalogChanged = outcome.activation == SyncActivation.ACTIVATED_CATALOG
+            ))
         } catch (e: CancellationException) {
+            if (section == SyncRepairSection.EPG) {
+                withContext(NonCancellable) {
+                    updateEpgJobState("FAILED_RETRYABLE", System.currentTimeMillis())
+                }
+            }
             resetState(providerId)
             throw e
         } catch (e: Exception) {
             val safeMessage = syncErrorSanitizer.userMessage(e, "Retry failed")
             Log.e(TAG, "Section retry failed for provider $providerId [$section]: ${syncErrorSanitizer.throwableMessage(e)}")
+            if (section == SyncRepairSection.EPG) {
+                updateEpgJobState(
+                    state = if (isRetryableEpgException(e)) "FAILED_RETRYABLE" else "FAILED_PERMANENT",
+                    now = System.currentTimeMillis(),
+                    indexedRows = programDao.countByProvider(providerId),
+                    lastError = safeMessage
+                )
+            }
             updateSyncStatusMetadata(providerId = providerId, status = syncFailureStatus(provider, e))
             publishSyncState(providerId, SyncState.Error(safeMessage, e))
             com.streamvault.domain.model.Result.error(safeMessage, e)
@@ -1386,6 +1807,8 @@ class SyncManager @Inject constructor(
         section: ContentType?,
         force: Boolean,
         maxCategoriesPerSection: Int?,
+        maxRowsPerSection: Int?,
+        maxDurationMillis: Long?,
         onProgress: ((String) -> Unit)?
     ): com.streamvault.domain.model.Result<Unit> = withProviderLock(providerId) lock@{
         val providerEntity = providerDao.getById(providerId)
@@ -1412,6 +1835,10 @@ class SyncManager @Inject constructor(
         val warnings = mutableListOf<String>()
         val failures = mutableListOf<Throwable>()
         sections.forEach { contentType ->
+            if ((AutomaticSyncExecution.automatic.get() == true)) {
+                val policy = preferencesRepository.automaticSyncConfiguration.first().forProvider(providerId)
+                if (!policy.enabled || (contentType == ContentType.MOVIE && !policy.movies) || (contentType == ContentType.SERIES && !policy.series) || (contentType == ContentType.LIVE && !policy.live)) return@forEach
+            }
             val job = xtreamIndexJobDao.get(providerId, contentType.name)
             if (!force && !catalogIndexJobStore.shouldRunSummary(job)) {
                 return@forEach
@@ -1425,6 +1852,8 @@ class SyncManager @Inject constructor(
                         api,
                         contentType,
                         maxCategoriesPerSection,
+                        maxRowsPerSection,
+                        maxDurationMillis,
                         onProgress
                     )
                     ContentType.VOD,
@@ -1434,7 +1863,7 @@ class SyncManager @Inject constructor(
             if (failure != null) {
                 val state = XtreamIndexRecoveryPolicy.failureState(failure)
                 val currentJob = xtreamIndexJobDao.get(providerId, contentType.name)
-                if (currentJob?.state != "PARTIAL") {
+                if (currentJob?.state != "PARTIAL" || state == "FAILED_PERMANENT") {
                     val failureAt = System.currentTimeMillis()
                     upsertXtreamIndexJob(
                         providerId = providerId,
@@ -1475,17 +1904,21 @@ class SyncManager @Inject constructor(
         section: ContentType?,
         force: Boolean,
         maxCategoriesPerSection: Int?,
-        onProgress: ((String) -> Unit)?
+        onProgress: ((String) -> Unit)?,
+        maxPagesPerSection: Int?,
+        categoryHeadsOnly: Boolean,
+        scheduleContinuation: Boolean
     ): com.streamvault.domain.model.Result<Unit> {
         return withStalkerSummaryLock(providerId, section) lock@{
-        val playbackDelayMillis = if (StalkerTrafficCoordinator.isPlaybackActive(providerId)) 2_000L else 0L
+        val playbackDelayMillis = if (StalkerTrafficCoordinator.shouldDeferIndexForPlayback(providerId)) 15 * 60_000L else 0L
         if (playbackDelayMillis > 0L) {
             Log.i(TAG, "Deferring Stalker catalog work for provider $providerId because playback is active.")
             scheduleStalkerIndexSync(
                 providerId = providerId,
                 section = null,
                 force = force,
-                initialDelaySeconds = ((playbackDelayMillis + 999L) / 1000L).coerceAtLeast(1L)
+                initialDelaySeconds = ((playbackDelayMillis + 999L) / 1000L).coerceAtLeast(1L),
+                appendSuccessor = true
             )
             return@lock com.streamvault.domain.model.Result.success(Unit)
         }
@@ -1498,76 +1931,80 @@ class SyncManager @Inject constructor(
 
         val provider = loadCompatibilityProvider(providerId)
             ?: return@lock Result.error("Provider $providerId has no typed configuration")
+        val automaticPolicy = if ((AutomaticSyncExecution.automatic.get() == true)) preferencesRepository.automaticSyncConfiguration.first().forProvider(providerId) else null
+        val effectiveSection = section ?: automaticPolicy?.let {
+            when { it.movies && !it.series -> ContentType.MOVIE; it.series && !it.movies -> ContentType.SERIES; else -> null }
+        }
         val api = createStalkerSyncProvider(provider)
-        val decision = stalkerIndexContinuationCoordinator.chooseNextSection(
-            provider = provider,
-            api = api,
-            requestedSection = section,
-            force = force,
-            now = System.currentTimeMillis()
-        )
-        val contentType = decision.contentType
-        if (contentType == null) {
-            Log.i(TAG, "Stalker catalog worker skipped provider $providerId: ${decision.reason}")
-            if (decision.retryDelaySeconds > 0L) {
-                scheduleStalkerIndexSync(
-                    providerId = providerId,
-                    section = null,
-                    force = false,
-                    initialDelaySeconds = decision.retryDelaySeconds,
-                    appendSuccessor = true
-                )
-            } else {
+            val candidates = (effectiveSection?.let { listOf(it) }
+                ?: listOf(ContentType.MOVIE, ContentType.SERIES)).filter { type ->
+                (type != ContentType.SERIES || provider.catalogLayout != CatalogLayout.UNIFIED_VOD) &&
+                    (automaticPolicy == null || if (type == ContentType.MOVIE) automaticPolicy.movies else automaticPolicy.series)
+            }
+            suspend fun process(type: ContentType): Throwable? =
+                withStalkerIndexSectionLock(provider.id, type) {
+                    val decision = stalkerIndexContinuationCoordinator.chooseNextSection(
+                        provider, api, type, force, System.currentTimeMillis())
+                    if (decision.contentType != type) return@withStalkerIndexSectionLock null
+                    runSuspendCatching {
+                        if (categoryHeadsOnly) stalkerIncrementalIndexExecutor.processCategoryHeads(provider, api, type, onProgress)
+                        else stalkerIncrementalIndexExecutor.processSummary(provider, api, type, Int.MAX_VALUE,
+                            onProgress, maxPages = maxPagesPerSection)
+                    }.exceptionOrNull()
+                }
+            val failures = executeStalkerCatalogSections(
+                sections = candidates,
+                order = StalkerAdvancedOptionsCodec.decode(provider.stalkerAdvancedOptionsJson).catalogLoadOrder,
+                headsOnly = categoryHeadsOnly,
+                isPending = { stalkerIndexContinuationCoordinator.isSectionPending(provider, api, it) },
+                process = ::process
+            )
+            if (scheduleContinuation) {
+                stalkerIndexContinuationCoordinator.scheduleNextSection(provider, api)
                 stalkerIndexContinuationCoordinator.scheduleEpgIfCatalogIdle(provider)
             }
-            return@lock com.streamvault.domain.model.Result.success(Unit)
+            return@lock (failures.firstOrNull()?.let {
+                Result.error(sanitizeThrowableMessage(it), it)
+            } ?: Result.success(Unit)).alsoApplyPendingRestore(providerId)
         }
-        Log.i(TAG, "Stalker catalog worker selected ${contentType.name} for provider $providerId: ${decision.reason}")
+    }
 
-        val warnings = mutableListOf<String>()
-        val failures = mutableListOf<Throwable>()
-        var sawRetryableFailure = false
-        val categoryLimit = maxCategoriesPerSection?.coerceAtLeast(1) ?: STALKER_INDEX_CATEGORY_SLICE_SIZE
-        val failure = runSuspendCatching {
-            stalkerIncrementalIndexExecutor.processSummary(
-                provider = provider,
-                api = api,
-                contentType = contentType,
-                maxCategories = categoryLimit,
-                onProgress = onProgress
-            )
-        }.exceptionOrNull()
-        if (failure != null) {
-            val failedAt = System.currentTimeMillis()
-            val state = StalkerIndexRecoveryPolicy.failureState(failure, ::sanitizeThrowableMessage)
-            upsertXtreamIndexJob(
-                providerId = providerId,
-                section = contentType.name,
-                state = state,
-                now = failedAt,
-                lastAttemptAt = failedAt,
-                lastError = sanitizeThrowableMessage(failure)
-            )
-            failures += failure
-            sawRetryableFailure = sawRetryableFailure || state != "FAILED_PERMANENT"
-            warnings += "${contentType.name.lowercase().replaceFirstChar { it.titlecase() }} indexing failed: ${sanitizeThrowableMessage(failure)}"
-        }
-
-        val result = if (warnings.isNotEmpty()) {
-            val message = warnings.joinToString("; ")
-            val cause = failures.firstOrNull()
-            val exception = if (sawRetryableFailure) IOException(message, cause) else IllegalStateException(message, cause)
-            com.streamvault.domain.model.Result.error(warnings.first(), exception)
-        } else {
-            stalkerIndexContinuationCoordinator.scheduleNextSection(provider, api)
-            stalkerIndexContinuationCoordinator.scheduleEpgIfCatalogIdle(provider)
-            com.streamvault.domain.model.Result.success(Unit)
-        }
-        result.alsoApplyPendingRestore(providerId)
+    private suspend fun commitStalkerCatalogPage(
+        provider: Provider,
+        categoryId: Long,
+        page: com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>
+    ) {
+        if (provider.catalogLayout != CatalogLayout.UNIFIED_VOD) return
+        val items = page.items.filterIsInstance<StalkerVodCatalogItem>()
+        inFencedStalkerIndexTransaction(provider.id) {
+            val current = vodCategoryHydrationDao.get(provider.id, categoryId)
+            val entries = items.mapIndexed { index, entry ->
+                when (val item = entry.item) {
+                    is VodCatalogItem.MovieItem -> VodCatalogEntryEntity(provider.id, categoryId, entry.rawItemId,
+                        ContentType.MOVIE, item.movie.streamId, page.page, index)
+                    is VodCatalogItem.SeriesItem -> VodCatalogEntryEntity(provider.id, categoryId, entry.rawItemId,
+                        ContentType.SERIES, item.series.seriesId, page.page, index)
+                }
+            }
+            vodCatalogEntryDao.replacePage(provider.id, categoryId, page.page, entries)
+            // An interactive category request may have advanced while this page was in flight.
+            if ((current?.lastSuccessfulPage ?: 0) > page.page) return@inFencedStalkerIndexTransaction
+            vodCategoryHydrationDao.upsert(VodCategoryHydrationEntity(
+                providerId = provider.id, categoryId = categoryId,
+                lastLoadedPage = page.page, lastAttemptedPage = page.page, lastSuccessfulPage = page.page,
+                totalPages = page.totalPages, advertisedTotalItems = page.advertisedTotalItems,
+                advertisedTotalPages = page.advertisedTotalPages, pageSize = page.pageSize,
+                itemCount = vodCatalogEntryDao.countByCategory(provider.id, categoryId),
+                isComplete = page.isComplete && !page.isTruncated,
+                hasMovies = current?.hasMovies == true || items.any { it.item is VodCatalogItem.MovieItem },
+                hasSeries = current?.hasSeries == true || items.any { it.item is VodCatalogItem.SeriesItem },
+                lastHydratedAt = System.currentTimeMillis(), lastStatus = if (page.isTruncated) "TRUNCATED" else "SUCCESS"
+            ))
         }
     }
 
     private suspend fun fetchStalkerSummaryPageWithRecovery(
+        provider: Provider,
         api: StalkerProvider,
         contentType: ContentType,
         categoryId: Long,
@@ -1575,10 +2012,13 @@ class SyncManager @Inject constructor(
         splitVod: Boolean = false
     ): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> {
         suspend fun fetch(): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> {
+            if (contentType == ContentType.MOVIE && provider.catalogLayout == CatalogLayout.UNIFIED_VOD) {
+                return if (BuildConfig.STALKER_ADAPTIVE_INDEXING) {
+                    api.getUnifiedVodPage(categoryId, page, sortBy = StalkerProvider.WILDCARD_INDEX_SORT)
+                } else api.getUnifiedVodPage(categoryId, page)
+            }
             if (splitVod && contentType == ContentType.MOVIE) {
-                val seriesCategoryId = api.projectVodCategoryToSeries(categoryId)
-                    ?: return Result.error("Unable to resolve VOD-derived Series category")
-                return api.getSplitVodPage(categoryId, seriesCategoryId, page)
+                return api.getSplitVodPage(categoryId, page, sortBy = StalkerProvider.WILDCARD_INDEX_SORT)
             }
             return fetchStalkerSummaryPage(api, contentType, categoryId, page)
         }
@@ -1596,78 +2036,48 @@ class SyncManager @Inject constructor(
         if (page != 1 || recovered !is Result.Success || recovered.data.items.isNotEmpty()) {
             return recovered
         }
-        val fallback = fetchStalkerSummaryFirstPageFallback(api, contentType, categoryId)
-        return if (fallback is Result.Success && fallback.data.items.isNotEmpty()) {
-            Log.i(
-                TAG,
-                "Recovered empty paged Stalker ${contentType.name} first page with non-paged fallback for category $categoryId"
-            )
-            fallback
-        } else if (fallback is Result.Error && fallback.exception is StalkerApiError.CatalogTruncated) {
-            val truncation = fallback.exception as StalkerApiError.CatalogTruncated
-            Result.success(
-                com.streamvault.data.remote.stalker.StalkerPagedResult(
-                    items = emptyList(),
-                    page = 1,
-                    totalPages = truncation.pageLimit,
-                    pageSize = 0,
-                    hasAdvertisedTotal = true,
-                    advertisedTotalPages = truncation.advertisedTotalPages,
-                    isTruncated = true,
-                    terminationReason = "page_limit"
-                )
-            )
-        } else {
-            recovered
+        // Some portals return an empty first response transiently. Keep the historical
+        // second-request recovery, but retry only this page: getVodStreams/getSeriesList
+        // use the same ordered-list route and otherwise accumulate the whole category,
+        // losing the real page and coverage receipt. getSeriesListPage retains its native
+        // series -> VOD is_series compatibility fallback on each bounded attempt.
+        val retry = fetch()
+        return when (retry) {
+            is Result.Success -> {
+                if (retry.data.items.isNotEmpty()) {
+                    Log.i(
+                        TAG,
+                        "Recovered empty paged Stalker ${contentType.name} first page with a bounded page retry for category $categoryId"
+                    )
+                }
+                retry
+            }
+            is Result.Error -> retry
+            is Result.Loading -> Result.error("Unexpected loading state from Stalker first-page retry")
         }
-    }
-
-    private suspend fun fetchStalkerSummaryFirstPageFallback(
-        api: StalkerProvider,
-        contentType: ContentType,
-        categoryId: Long
-    ): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> = when (contentType) {
-        ContentType.MOVIE -> when (val result = api.getVodStreams(categoryId)) {
-            is Result.Success -> Result.success(
-                com.streamvault.data.remote.stalker.StalkerPagedResult(
-                    items = result.data,
-                    page = 1,
-                    totalPages = 1,
-                    pageSize = result.data.size
-                )
-            )
-            is Result.Error -> Result.error(result.message, result.exception)
-            is Result.Loading -> Result.error("Unexpected loading state from Stalker movie first-page fallback")
-        }
-        ContentType.SERIES -> when (val result = api.getSeriesList(categoryId)) {
-            is Result.Success -> Result.success(
-                com.streamvault.data.remote.stalker.StalkerPagedResult(
-                    items = result.data,
-                    page = 1,
-                    totalPages = 1,
-                    pageSize = result.data.size
-                )
-            )
-            is Result.Error -> Result.error(result.message, result.exception)
-            is Result.Loading -> Result.error("Unexpected loading state from Stalker series first-page fallback")
-        }
-        else -> Result.error("Unsupported Stalker summary first-page fallback section: $contentType")
     }
 
     private suspend fun fetchStalkerWildcardSummaryPageWithRecovery(
+        provider: Provider,
         api: StalkerProvider,
         contentType: ContentType,
         categoryId: Long,
         page: Int
     ): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> {
-        val initial = fetchStalkerWildcardSummaryPage(api, contentType, categoryId, page)
+        suspend fun fetch(): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> =
+            if (contentType == ContentType.MOVIE && provider.catalogLayout == CatalogLayout.UNIFIED_VOD) {
+                api.getUnifiedVodPageUsingItemCategories(categoryId, page)
+            } else {
+                fetchStalkerWildcardSummaryPage(api, contentType, categoryId, page)
+            }
+        val initial = fetch()
         if (initial is Result.Error && StalkerIndexRecoveryPolicy.isLikelyAuthFailure(initial.message, initial.exception)) {
             Log.w(
                 TAG,
                 "Retrying Stalker wildcard ${contentType.name} page $page after auth refresh for category $categoryId"
             )
             api.invalidateAuthentication()
-            return fetchStalkerWildcardSummaryPage(api, contentType, categoryId, page)
+            return fetch()
         }
         return initial
     }
@@ -1706,8 +2116,12 @@ class SyncManager @Inject constructor(
         categoryId: Long,
         page: Int
     ): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> = when (contentType) {
-        ContentType.MOVIE -> api.getVodStreamsPage(categoryId, page)
-        ContentType.SERIES -> api.getSeriesListPage(categoryId, page)
+        ContentType.MOVIE -> if (BuildConfig.STALKER_ADAPTIVE_INDEXING) {
+            api.getVodStreamsPage(categoryId, page, sortBy = StalkerProvider.WILDCARD_INDEX_SORT)
+        } else api.getVodStreamsPage(categoryId, page)
+        ContentType.SERIES -> if (BuildConfig.STALKER_ADAPTIVE_INDEXING) {
+            api.getNativeSeriesListPage(categoryId, page, sortBy = StalkerProvider.WILDCARD_INDEX_SORT)
+        } else api.getSeriesListPage(categoryId, page)
         else -> Result.error("Unsupported Stalker summary page section: $contentType")
     }
 
@@ -1718,7 +2132,7 @@ class SyncManager @Inject constructor(
         page: Int
     ): Result<com.streamvault.data.remote.stalker.StalkerPagedResult<out Any>> = when (contentType) {
         ContentType.MOVIE -> api.getVodStreamsPageUsingItemCategories(categoryId, page)
-        ContentType.SERIES -> api.getSeriesListPage(categoryId, page)
+        ContentType.SERIES -> api.getNativeSeriesListPageUsingItemCategories(categoryId, page)
         else -> Result.error("Unsupported Stalker wildcard summary page section: $contentType")
     }
 
@@ -1736,6 +2150,23 @@ class SyncManager @Inject constructor(
         }
     }
 
+    private suspend fun stalkerIndexCategoriesForSection(
+        providerId: Long,
+        section: ContentType
+    ): List<CategoryEntity> {
+        val catalogLayout = providerSnapshotRepository?.getSnapshot(providerId)?.accountRuntime?.catalogLayout
+            ?: loadCompatibilityProvider(providerId)?.catalogLayout
+        val categoryType = if (
+            section == ContentType.MOVIE &&
+            catalogLayout == CatalogLayout.UNIFIED_VOD
+        ) ContentType.VOD else section
+        return allVisibleStalkerIndexCategories(
+            providerId = providerId,
+            contentType = categoryType,
+            categories = categoryDao.getByProviderAndTypeSync(providerId, categoryType.name)
+        )
+    }
+
     private suspend fun visibleStalkerIndexCategories(
         contentType: ContentType,
         categories: List<CategoryEntity>,
@@ -1743,7 +2174,7 @@ class SyncManager @Inject constructor(
     ): List<CategoryEntity> {
         val visible = categories
         if (visible.isEmpty()) return emptyList()
-        val normalCategories = visible.filterNot { category -> api.isWildcardCategory(contentType, category.categoryId) }
+        val normalCategories = visible.filterNot { category -> api.isWildcardCategory(category.type, category.categoryId) }
         return if (normalCategories.isNotEmpty()) normalCategories else visible
     }
 
@@ -1778,6 +2209,19 @@ class SyncManager @Inject constructor(
         )
     }
 
+    /**
+     * Keep Stalker index writes inside the workflow generation that fetched them. The fence and
+     * mutation share one Room transaction, so a configuration supersession cannot slip between
+     * the ownership check and a checkpoint, prune, or job-state write.
+     */
+    private suspend fun <T> inFencedStalkerIndexTransaction(
+        providerId: Long,
+        block: suspend () -> T
+    ): T = transactionRunner.inTransaction {
+        providerWorkflowCommitFence.assertCanCommit(providerId)
+        block()
+    }
+
     private suspend fun upsertXtreamMovieSummaryBatch(
         providerId: Long,
         movies: List<Movie>,
@@ -1785,26 +2229,59 @@ class SyncManager @Inject constructor(
         restoreWatchProgress: Boolean = true
     ): Int {
         if (movies.isEmpty()) return 0
-        val incoming = movies.map { movie -> movie.toEntity().copy(cacheState = "SUMMARY_ONLY", detailHydratedAt = 0L, remoteStaleAt = 0L) }
+        val incoming = movies.map { movie ->
+            movie.toEntity().copy(
+                cacheState = "SUMMARY_ONLY",
+                detailHydratedAt = 0L,
+                remoteStaleAt = 0L
+            ).let { summary -> summary.copy(syncFingerprint = XtreamSummaryFingerprint.movie(summary)) }
+        }
         val existingByStreamId = loadMoviesByStreamIds(providerId, incoming.map { it.streamId })
         val merged = incoming.map { summary ->
             val existing = existingByStreamId[summary.streamId]
             mergeMovieSummary(existing, summary)
         }
-        transactionRunner.inTransaction {
-            movieDao.insertAll(merged)
-            val persistedByStreamId = loadMoviesByStreamIds(providerId, merged.map { it.streamId })
-            xtreamContentIndexDao.upsertAll(
-                merged.map { movie ->
-                    val persisted = persistedByStreamId[movie.streamId] ?: movie
-                    movie.toXtreamIndexRow(providerId, persisted.id, indexedAt)
+        val updatedMovies = merged.filter { movie -> existingByStreamId[movie.streamId] != movie }
+        val indexRowsBefore = loadXtreamIndexRows(
+            providerId,
+            ContentType.MOVIE,
+            merged.map { it.streamId.toString() }
+        )
+        val movieIndexChanged = merged.any { movie ->
+            val localId = existingByStreamId[movie.streamId]?.id ?: movie.id
+            val row = movie.toXtreamIndexRow(providerId, localId, indexedAt)
+            val existing = indexRowsBefore[row.remoteId]
+            existing == null || existing.indexedAt == 0L || existing.copy(indexedAt = row.indexedAt) != row
+        }
+        if (updatedMovies.isNotEmpty() || movieIndexChanged) {
+            transactionRunner.inTransaction {
+                providerWorkflowCommitFence.assertCanCommit(providerId)
+                if (updatedMovies.isNotEmpty()) movieDao.insertAll(updatedMovies)
+                val newlyInsertedStreamIds = updatedMovies
+                    .filter { existingByStreamId[it.streamId] == null }
+                    .map { it.streamId }
+                val insertedByStreamId = if (newlyInsertedStreamIds.isEmpty()) {
+                    emptyMap()
+                } else {
+                    loadMoviesByStreamIds(providerId, newlyInsertedStreamIds)
                 }
-            )
+                val indexRows = merged.distinctBy { it.streamId }.mapNotNull { movie ->
+                    val localId = existingByStreamId[movie.streamId]?.id?.takeIf { it > 0L }
+                        ?: insertedByStreamId[movie.streamId]?.id?.takeIf { it > 0L }
+                        ?: movie.id
+                    movie.toXtreamIndexRow(providerId, localId, indexedAt)
+                }
+                val indexUpdates = indexRows.filter { row ->
+                    val existing = indexRowsBefore[row.remoteId]
+                    existing == null || existing.indexedAt == 0L || existing.copy(indexedAt = row.indexedAt) != row
+                }
+                if (indexUpdates.isNotEmpty()) xtreamContentIndexDao.upsertAll(indexUpdates)
+            }
         }
         if (restoreWatchProgress) {
             movieDao.restoreWatchProgress(providerId)
         }
-        return merged.size
+        return incoming.size
     }
 
     private suspend fun upsertXtreamSeriesSummaryBatch(
@@ -1813,23 +2290,56 @@ class SyncManager @Inject constructor(
         indexedAt: Long
     ): Int {
         if (series.isEmpty()) return 0
-        val incoming = series.map { item -> item.toEntity().copy(cacheState = "SUMMARY_ONLY", detailHydratedAt = 0L, remoteStaleAt = 0L) }
+        val incoming = series.map { item ->
+            item.toEntity().copy(
+                cacheState = "SUMMARY_ONLY",
+                detailHydratedAt = 0L,
+                remoteStaleAt = 0L
+            ).let { summary -> summary.copy(syncFingerprint = XtreamSummaryFingerprint.series(summary)) }
+        }
         val existingBySeriesId = loadSeriesByIds(providerId, incoming.map { it.seriesId })
         val merged = incoming.map { summary ->
             val existing = existingBySeriesId[summary.seriesId]
             mergeSeriesSummary(existing, summary)
         }
-        transactionRunner.inTransaction {
-            seriesDao.insertAll(merged)
-            val persistedBySeriesId = loadSeriesByIds(providerId, merged.map { it.seriesId })
-            xtreamContentIndexDao.upsertAll(
-                merged.map { item ->
-                    val persisted = persistedBySeriesId[item.seriesId] ?: item
-                    item.toXtreamIndexRow(providerId, persisted.id, indexedAt)
-                }
-            )
+        val updatedSeries = merged.filter { item -> existingBySeriesId[item.seriesId] != item }
+        val indexRowsBefore = loadXtreamIndexRows(
+            providerId,
+            ContentType.SERIES,
+            merged.map { it.providerSeriesId?.takeIf(String::isNotBlank) ?: it.seriesId.toString() }
+        )
+        val seriesIndexChanged = merged.any { item ->
+            val localId = existingBySeriesId[item.seriesId]?.id ?: item.id
+            val row = item.toXtreamIndexRow(providerId, localId, indexedAt)
+            val existing = indexRowsBefore[row.remoteId]
+            existing == null || existing.indexedAt == 0L || existing.copy(indexedAt = row.indexedAt) != row
         }
-        return merged.size
+        if (updatedSeries.isNotEmpty() || seriesIndexChanged) {
+            transactionRunner.inTransaction {
+                providerWorkflowCommitFence.assertCanCommit(providerId)
+                if (updatedSeries.isNotEmpty()) seriesDao.insertAll(updatedSeries)
+                val newlyInsertedSeriesIds = updatedSeries
+                    .filter { existingBySeriesId[it.seriesId] == null }
+                    .map { it.seriesId }
+                val insertedBySeriesId = if (newlyInsertedSeriesIds.isEmpty()) {
+                    emptyMap()
+                } else {
+                    loadSeriesByIds(providerId, newlyInsertedSeriesIds)
+                }
+                val indexRows = merged.distinctBy { it.seriesId }.mapNotNull { item ->
+                    val localId = existingBySeriesId[item.seriesId]?.id?.takeIf { it > 0L }
+                        ?: insertedBySeriesId[item.seriesId]?.id?.takeIf { it > 0L }
+                        ?: item.id
+                    item.toXtreamIndexRow(providerId, localId, indexedAt)
+                }
+                val indexUpdates = indexRows.filter { row ->
+                    val existing = indexRowsBefore[row.remoteId]
+                    existing == null || existing.indexedAt == 0L || existing.copy(indexedAt = row.indexedAt) != row
+                }
+                if (indexUpdates.isNotEmpty()) xtreamContentIndexDao.upsertAll(indexUpdates)
+            }
+        }
+        return incoming.size
     }
 
     private suspend fun upsertVodDerivedSeriesSummaryBatch(
@@ -1848,6 +2358,7 @@ class SyncManager @Inject constructor(
         }
         var accepted = emptyList<SeriesEntity>()
         transactionRunner.inTransaction {
+            providerWorkflowCommitFence.assertCanCommit(providerId)
             val existing = seriesDao.getBySeriesIds(providerId, incoming.map { it.seriesId })
                 .associateBy { it.seriesId }
             accepted = incoming.mapNotNull { summary ->
@@ -1908,6 +2419,20 @@ class SyncManager @Inject constructor(
         )
     }
 
+    private suspend fun loadXtreamIndexRows(
+        providerId: Long,
+        contentType: ContentType,
+        remoteIds: List<String>
+    ): Map<String, XtreamContentIndexEntity> {
+        val distinctIds = remoteIds.distinct()
+        if (distinctIds.isEmpty()) return emptyMap()
+        return distinctIds.chunked(XTREAM_SQLITE_LOOKUP_CHUNK_SIZE)
+            .flatMap { chunk ->
+                xtreamContentIndexDao.getByRemoteIds(providerId, contentType.name, chunk)
+            }
+            .associateBy { it.remoteId }
+    }
+
     private fun mergeMovieSummary(existing: MovieEntity?, summary: MovieEntity): MovieEntity {
         if (existing == null) return summary
         val preserveDetails = existing.cacheState == "DETAIL_HYDRATED" && existing.detailHydratedAt > 0L
@@ -1925,12 +2450,14 @@ class SyncManager @Inject constructor(
             year = if (preserveDetails) existing.year else summary.year,
             tmdbId = summary.tmdbId ?: existing.tmdbId,
             youtubeTrailer = summary.youtubeTrailer ?: existing.youtubeTrailer,
+            syncFingerprint = summary.syncFingerprint.ifBlank { existing.syncFingerprint },
             watchProgress = existing.watchProgress,
             watchCount = existing.watchCount,
             lastWatchedAt = existing.lastWatchedAt,
             isUserProtected = existing.isUserProtected,
             cacheState = if (preserveDetails) existing.cacheState else "SUMMARY_ONLY",
             detailHydratedAt = if (preserveDetails) existing.detailHydratedAt else 0L,
+            playbackMetadataJson = if (preserveDetails) existing.playbackMetadataJson else summary.playbackMetadataJson,
             remoteStaleAt = 0L
         )
     }
@@ -1951,6 +2478,7 @@ class SyncManager @Inject constructor(
             tmdbId = summary.tmdbId ?: existing.tmdbId,
             youtubeTrailer = summary.youtubeTrailer ?: existing.youtubeTrailer,
             episodeRunTime = if (preserveDetails) existing.episodeRunTime else summary.episodeRunTime,
+            syncFingerprint = summary.syncFingerprint.ifBlank { existing.syncFingerprint },
             isUserProtected = existing.isUserProtected,
             cacheState = if (preserveDetails) existing.cacheState else "SUMMARY_ONLY",
             detailHydratedAt = if (preserveDetails) existing.detailHydratedAt else 0L,
@@ -2071,29 +2599,9 @@ class SyncManager @Inject constructor(
     }
 
     private suspend fun backfillXtreamLiveIndex(providerId: Long, indexedAt: Long): Int {
-        val channels = channelDao.getByProviderSync(providerId)
-        if (channels.isEmpty()) return 0
-        val indexRows = channels.map { channel ->
-            XtreamContentIndexEntity(
-                providerId = providerId,
-                contentType = ContentType.LIVE,
-                remoteId = channel.streamId.toString(),
-                localContentId = channel.id.takeIf { it > 0 },
-                name = channel.name,
-                categoryId = channel.categoryId,
-                categoryName = channel.categoryName ?: channel.groupTitle,
-                imageUrl = channel.logoUrl,
-                isAdult = channel.isAdult,
-                indexedAt = indexedAt,
-                detailHydratedAt = indexedAt,
-                syncFingerprint = channel.syncFingerprint
-            )
+        return syncCatalogStore.withLiveCatalogFence(providerId) {
+            xtreamContentIndexDao.replaceLiveIndexFromChannels(providerId, indexedAt)
         }
-        transactionRunner.inTransaction {
-            xtreamContentIndexDao.deleteByProviderAndType(providerId, ContentType.LIVE.name)
-            xtreamContentIndexDao.upsertAll(indexRows)
-        }
-        return channels.size
     }
 
     private suspend fun upsertXtreamIndexJob(

@@ -100,15 +100,15 @@ jobs:
       - name: Verify Cockpit overlay
         if: steps.overlay.outputs.no_changes != 'true'
         run: |
-          grep -q 'demo.cockpit.lol/api/streamvault' app/src/main/java/com/PanelURL.kt
-          grep -q 'PanelURL.URL + "api.php"' app/src/main/java/com/streamvault/app/ui/screens/provider/ProviderSetupViewModel.kt
+          grep -q 'demo.cockpit.lol/api/streamvault' domain/src/main/java/com/PanelURL.kt
+          grep -q 'PanelURL.URL + "api.php"' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupViewModel.kt
           grep -q 'PanelURL.URL + "update.php"' app/src/main/java/com/streamvault/app/update/GitHubReleaseChecker.kt
-          grep -q 'portalId' app/src/main/java/com/streamvault/app/pairing/ProviderQrPairingManager.kt
-          grep -q 'receivedPage()' app/src/main/java/com/streamvault/app/pairing/ProviderQrPairingManager.kt
-          grep -q 'PortalSelector(' app/src/main/java/com/streamvault/app/ui/screens/provider/ProviderSetupScreen.kt
-          grep -q 'isEditing && sourceType == SourceType.M3U_URL' app/src/main/java/com/streamvault/app/ui/screens/provider/ProviderSetupScreen.kt
-          grep -q 'isEditing && sourceType == SourceType.JELLYFIN' app/src/main/java/com/streamvault/app/ui/screens/provider/ProviderSetupScreen.kt
-          if grep -q 'settingsDriveBackupSection(' app/src/main/java/com/streamvault/app/ui/screens/settings/SettingsContentPane.kt; then
+          grep -q 'portalId' feature/provider/src/main/java/com/streamvault/feature/provider/pairing/ProviderQrPairingManager.kt
+          grep -q 'receivedPage()' feature/provider/src/main/java/com/streamvault/feature/provider/pairing/ProviderQrPairingManager.kt
+          grep -q 'PortalSelector(' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupScreen.kt
+          grep -q 'isEditing && sourceType == SourceType.M3U_URL' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupSourcePanel.kt
+          grep -q 'isEditing && sourceType == SourceType.JELLYFIN' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupSourcePanel.kt
+          if grep -q 'settingsDriveBackupSection(' feature/settings/src/main/java/com/streamvault/feature/settings/presentation/SettingsContentPane.kt; then
             echo "Google Drive settings UI unexpectedly exposed." >&2
             exit 1
           fi

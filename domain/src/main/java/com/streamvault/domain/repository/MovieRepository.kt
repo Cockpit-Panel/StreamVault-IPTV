@@ -12,15 +12,25 @@ import com.streamvault.domain.model.VodCategoryHydration
 import com.streamvault.domain.model.VodCategoryHydrationRequest
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 interface MovieRepository {
     fun getMovies(providerId: Long): Flow<List<Movie>>
+    /** Loads only active-provider rows with the requested Trakt/TMDB identities. */
+    suspend fun getMoviesByTmdbIds(providerId: Long, tmdbIds: List<Long>): List<Movie> = emptyList()
     fun getMoviesByCategory(providerId: Long, categoryId: Long): Flow<List<Movie>>
     fun getMoviesByCategoryPage(providerId: Long, categoryId: Long, limit: Int, offset: Int): Flow<List<Movie>>
     fun getMoviesByCategoryPreview(providerId: Long, categoryId: Long, limit: Int): Flow<List<Movie>>
     fun getCategoryPreviewRows(providerId: Long, categoryIds: List<Long>, limitPerCategory: Int): Flow<Map<Long?, List<Movie>>>
     fun getTopRatedPreview(providerId: Long, limit: Int): Flow<List<Movie>>
     fun getFreshPreview(providerId: Long, limit: Int): Flow<List<Movie>>
+    fun getFreshPreviewExcludingHiddenCategories(
+        providerId: Long,
+        hiddenCategoryIds: Set<Long>,
+        limit: Int
+    ): Flow<List<Movie>> = getFreshPreview(providerId, limit).map { movies ->
+        movies.filterNot { movie -> movie.categoryId?.let(hiddenCategoryIds::contains) == true }
+    }
     fun getRecommendations(providerId: Long, limit: Int): Flow<List<Movie>>
     fun getRelatedContent(providerId: Long, movieId: Long, limit: Int): Flow<List<Movie>>
     fun getMoviesByIds(ids: List<Long>): Flow<List<Movie>>
@@ -37,6 +47,8 @@ interface MovieRepository {
     fun searchMovies(providerId: Long, query: String): Flow<List<Movie>>
     suspend fun getMovie(movieId: Long): Movie?
     suspend fun getMovieVariants(movieId: Long): List<VodMovieVariant> = emptyList()
+    /** True when the viewer explicitly pinned a provider variant for this movie group. */
+    suspend fun hasExplicitMovieVariantSelection(movieId: Long): Boolean = false
     suspend fun getMovieDetails(
         providerId: Long,
         movieId: Long,

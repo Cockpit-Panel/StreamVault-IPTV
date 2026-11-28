@@ -1,5 +1,7 @@
 package com.streamvault.data.remote.stalker
 
+import com.streamvault.domain.model.StalkerCompatibilityRegistry
+
 import android.util.Log
 import com.streamvault.data.util.AdultContentClassifier
 import com.streamvault.data.util.UrlSecurityPolicy
@@ -46,6 +48,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.delay
 
 data class StalkerPlaybackInfo(
     val url: String,
@@ -80,6 +83,8 @@ data class StalkerVodCatalogItem(
     val rawItemId: String,
     val item: VodCatalogItem
 )
+
+private object LiveStreamLimitReached : Exception("live stream cap reached")
 
 class StalkerProvider(
     val providerId: Long,
@@ -119,7 +124,8 @@ class StalkerProvider(
     private val portalStateStore: StalkerPortalStateStore? = null,
     private val discoveryCoordinator: StalkerDiscoveryCoordinator =
         StalkerDiscoveryCoordinator(api),
-    private val onProgress: ((String) -> Unit)? = null
+    private val onProgress: ((String) -> Unit)? = null,
+    private val resolvedCategoryHandoffKey: String? = null
 ) : ProviderAuthenticator,
     LiveCatalogSource,
     VodCatalogSource,
@@ -137,14 +143,23 @@ internal companion object {
         private const val AUTH_FAILURE_COOLDOWN_MILLIS = 2_000L
         private const val FALLBACK_SURROGATE_FLOOR = 4_000_000_000L
         const val CATALOG_LAYOUT_DETECTION_VERSION = 1
+        /** Ordering for the background wildcard index walk: newest titles first. */
+        internal const val WILDCARD_INDEX_SORT = "added"
+        private const val VOD_FILE_SOURCE_KEY = "vod_file"
+        private val BARE_VOD_MOVIE_CMD_REGEX = Regex("^/media/(\\d+)\\.mpg$", RegexOption.IGNORE_CASE)
+        private val BARE_VOD_FILE_CMD_REGEX = Regex("^/media/file_(\\d+)\\.mpg$", RegexOption.IGNORE_CASE)
+        private val NUMERIC_ID_REGEX = Regex("^\\d+$")
         private val sharedAuthCache = ConcurrentHashMap<String, CachedAuth>()
+        private val sharedPortalAuthCache = ConcurrentHashMap<String, CachedAuth>()
         private val sharedAuthFailureCache = ConcurrentHashMap<String, CachedAuthFailure>()
         private val sharedAuthMutexes = KeyedMutexRegistry<String>()
         private val resolvedStreamUrlCache = ConcurrentHashMap<String, CachedResolvedUrl>()
         private val missingVodClassificationLogged = ConcurrentHashMap.newKeySet<Long>()
 
         fun clearSharedAuthCacheForTests() {
+            StalkerResolvedCategoryHandoff.clear()
             sharedAuthCache.clear()
+            sharedPortalAuthCache.clear()
             sharedAuthFailureCache.clear()
         }
 
@@ -155,8 +170,11 @@ internal companion object {
         /** Provider deletion hook for process-lifetime authentication and URL caches. */
         fun clearCachesForProvider(providerId: Long) {
             if (providerId <= 0L) return
+            StalkerResolvedCategoryHandoff.clearProvider(providerId)
             val authPrefix = "provider:$providerId|"
             sharedAuthCache.keys.filter { it.startsWith(authPrefix) }.forEach(sharedAuthCache::remove)
+            val portalPrefix = "portal:$providerId|"
+            sharedPortalAuthCache.keys.filter { it.startsWith(portalPrefix) }.forEach(sharedPortalAuthCache::remove)
             sharedAuthFailureCache.keys.filter { it.startsWith(authPrefix) }.forEach(sharedAuthFailureCache::remove)
             resolvedStreamUrlCache.keys
                 .filter { it.startsWith("$providerId|") }
@@ -166,6 +184,7 @@ internal companion object {
 
         private fun trimSharedCaches() {
             trimMap(sharedAuthCache, MAX_AUTH_CACHE_ENTRIES)
+            trimMap(sharedPortalAuthCache, MAX_AUTH_CACHE_ENTRIES)
             trimMap(sharedAuthFailureCache, MAX_AUTH_CACHE_ENTRIES)
             trimMap(resolvedStreamUrlCache, MAX_RESOLVED_URL_CACHE_ENTRIES)
             while (missingVodClassificationLogged.size > MAX_MISSING_CLASSIFICATION_ENTRIES) {
@@ -207,23 +226,60 @@ internal companion object {
         val name: String
     )
 
+    /** Retains first-list-match semantics even when ID and name point at different seeds. */
+    private class CategoryLookup(val seeds: List<CategorySeed>) {
+        private val byRawId = HashMap<String, IndexedValue<CategorySeed>>()
+        private val byName = java.util.TreeMap<String, IndexedValue<CategorySeed>>(String.CASE_INSENSITIVE_ORDER)
+
+        init {
+            seeds.withIndex().forEach { entry ->
+                byRawId.putIfAbsent(entry.value.rawId, entry)
+                byName.putIfAbsent(entry.value.name, entry)
+            }
+        }
+
+        fun resolve(rawId: String?, name: String?): CategorySeed? {
+            val raw = rawId?.let(byRawId::get)
+            val named = name?.let(byName::get)
+            return when {
+                raw == null -> named?.value
+                named == null || raw.index <= named.index -> raw.value
+                else -> named.value
+            }
+        }
+    }
+
     // Authentication lock identity must remain stable for the provider lifetime. Evicting a
     // configuration-scoped lock while an older provider instance still holds it permits a second
     // mutex to be created and defeats same-provider authentication serialization.
     private var sessionCache: StalkerSession? = null
     private var accountProfileCache: StalkerProviderProfile? = null
     private var authFailureCache: CachedAuthFailure? = null
-    private val categoryCache = mutableMapOf<ContentType, List<CategorySeed>>()
+    private val categoryCache = ConcurrentHashMap<ContentType, List<CategorySeed>>()
+    private val categoryLoadMutexes = KeyedMutexRegistry<ContentType>()
+    private val loadedCategoryTypes = ConcurrentHashMap.newKeySet<ContentType>()
+    private val categoryLookups = ConcurrentHashMap<ContentType, CategoryLookup>()
+    private var resolvedCategorySnapshot: StalkerResolvedCategoryHandoff.Snapshot? = null
     private val remoteIdentityCache = ConcurrentHashMap<Pair<ContentType, String>, Long>()
+    // Category IDs must survive eviction of the much larger content identity cache.
+    private val categoryIdentityCache = ConcurrentHashMap<Pair<ContentType, String>, Long>()
 
     suspend fun invalidateAuthentication() {
+        resolvedCategorySnapshot = null
+        resolvedCategoryHandoffKey?.let(StalkerResolvedCategoryHandoff::invalidate)
         sharedAuthMutexes.withLock(authMutexKey()) {
             sessionCache = null
             accountProfileCache = null
             authFailureCache = null
             categoryCache.clear()
+            loadedCategoryTypes.clear()
+            categoryLookups.clear()
             sharedAuthCache.remove(authCacheKey())
+            if (providerId > 0L) {
+                sharedPortalAuthCache.remove(portalIdentityKey())
+            }
             sharedAuthFailureCache.remove(authCacheKey())
+            portalStateStore?.clearResumableAuth(providerId)
             clearResolvedStreamUrlCache()
             api.invalidateSessionScopes(providerId)
         }
@@ -264,11 +320,12 @@ internal companion object {
                 val profile = authResult.data.second
                 val catalogDetection = detectCatalogLayout(authResult.data.first, profile)
                 val catalogLayout = catalogDetection.layout
+                resolvedCategorySnapshot = resolvedCategorySnapshot?.copy(layout = catalogLayout)
                 val learnedDeviceProfile = buildLearnedDeviceProfile(profile)
                 val hostLabel = portalUrl.substringAfter("://").substringBefore('/').ifBlank { "portal" }
                 val providerName = profile.accountName?.takeUnless { it.isBlank() || it == "0" }
                     ?: normalizedUsername().takeIf { it.isNotBlank() }
-                    ?: "${normalizedMacAddress().takeLast(8)}@${com.streamvault.data.util.PortalNameResolver.resolve(StalkerUrlFactory.normalizePortalUrl(portalUrl)) ?: "***"}"
+                    ?: "${normalizedMacAddress().takeLast(8)}@${com.streamvault.domain.util.PortalNameResolver.resolve(StalkerUrlFactory.normalizePortalUrl(portalUrl)) ?: "***"}"
                 Result.success(
                     Provider(
                         id = providerId,
@@ -344,6 +401,7 @@ internal companion object {
 
         val device = buildLearnedDeviceProfile(profile)
         val seriesResult = api.getSeriesCategories(session, device)
+        if (seriesResult is Result.Success) rememberResolvedCategories(session, ContentType.SERIES, seriesResult.data)
         if (seriesResult is Result.Success && seriesResult.data.isNotEmpty()) {
             StalkerTelemetry.catalogLayoutDetected(
                 providerId,
@@ -360,7 +418,9 @@ internal companion object {
             return CatalogLayoutDetection(catalogLayoutHint, conclusive = false)
         }
 
-        return when (val vodResult = api.getVodCategories(session, device)) {
+        val vodResult = api.getVodCategories(session, device)
+        if (vodResult is Result.Success) rememberResolvedCategories(session, ContentType.MOVIE, vodResult.data)
+        return when (vodResult) {
             is Result.Success -> if (vodResult.data.isNotEmpty()) {
                 StalkerTelemetry.catalogLayoutDetected(
                     providerId,
@@ -409,33 +469,108 @@ internal companion object {
         return session to profile
     }
 
-    suspend fun streamLiveStreams(onChannel: suspend (Channel) -> Unit): Result<Int> {
-        return runWithAuthorizedSession { session, _ ->
-            val pendingItems = ArrayList<StalkerItemRecord>(LIVE_IDENTITY_BATCH_SIZE)
+    private fun rememberResolvedCategories(session: StalkerSession, type: ContentType, records: List<StalkerCategoryRecord>) {
+        val previous = resolvedCategorySnapshot?.takeIf { it.matches(session) }
+        resolvedCategorySnapshot = StalkerResolvedCategoryHandoff.Snapshot(
+            session, previous?.categories.orEmpty() + (type to records.toList())
+        )
+    }
 
-            suspend fun flushPendingItems() {
-                if (pendingItems.isEmpty()) return
-                bindRemoteIds(ContentType.LIVE, pendingItems.map(StalkerItemRecord::id))
-                pendingItems.forEach { item ->
-                    toChannel(item)?.let { channel -> onChannel(channel) }
+    internal fun handoffResolvedCategories(key: String) {
+        resolvedCategorySnapshot?.let { StalkerResolvedCategoryHandoff.publish(key, it) }
+    }
+
+    suspend fun streamLiveStreams(
+        maxChannels: Int? = null,
+        batchRows: Int = LIVE_IDENTITY_BATCH_SIZE,
+        batchBytes: Long = 1024L * 1024L,
+        onAttemptStart: suspend () -> Unit = {},
+        awaitCategoryContext: suspend () -> Unit = {},
+        onReadProgress: () -> Unit = {},
+        onLocalWork: (Boolean) -> Unit = {},
+        onChannel: suspend (Channel) -> Unit
+    ): Result<Int> = runWithAuthorizedSession { session, _ ->
+        onAttemptStart()
+        val limit = maxChannels?.takeIf { it > 0 }
+        var acceptedCount = 0
+        runStalkerLivePipeline(
+            batchRows = batchRows,
+            batchBytes = batchBytes,
+            localWork = onLocalWork,
+            read = { emit ->
+                val result = try {
+                    api.streamLiveStreams(session, currentDeviceProfile()) { item ->
+                        onReadProgress()
+                        if (limit != null && acceptedCount >= limit) throw LiveStreamLimitReached
+                        emit(item)
+                        acceptedCount++
+                    }
+                } catch (capReached: LiveStreamLimitReached) {
+                    Result.success(acceptedCount)
                 }
-                pendingItems.clear()
+                when (result) {
+                    is Result.Error -> if (result.exception is LiveStreamLimitReached) Result.success(acceptedCount) else result
+                    is Result.Loading -> Result.error("Unexpected loading state")
+                    is Result.Success -> result
+                }
+            },
+            consume = { items ->
+                // Bulk HTTP may begin before category metadata when the portal safely admits
+                // two requests. Keep the single mapping owner behind this barrier so category
+                // IDs/names are resolved against a complete immutable seed set.
+                awaitCategoryContext()
+                bindRemoteIds(ContentType.LIVE, items.map(StalkerItemRecord::id))
+                items.forEach { item -> toChannel(item)?.let { onChannel(it) } }
             }
+        )
+    }
 
-            when (val result = api.streamLiveStreams(session, currentDeviceProfile()) { item ->
-                pendingItems += item
-                if (pendingItems.size >= LIVE_IDENTITY_BATCH_SIZE) {
-                    flushPendingItems()
+    /** Streams one category with bounded row batches for isolated fallback staging. */
+    suspend fun streamLiveCategory(
+        categoryId: Long,
+        batchRows: Int,
+        batchBytes: Long,
+        onAttemptStart: suspend () -> Unit = {},
+        onMappedBatch: suspend (List<Channel>) -> Unit
+    ): Result<Int> = runWithAuthorizedSession { session, _ ->
+        val rawCategoryId = resolveRawCategoryId(ContentType.LIVE, categoryId)
+            ?.takeIf(String::isNotBlank)
+            ?: return@runWithAuthorizedSession Result.error("Live category $categoryId is unavailable")
+        var attempt = 0
+        var finalResult: Result<Int>? = null
+        while (finalResult == null) {
+            // Each retry gets a new staging session only after the previous pipeline has
+            // drained its consumer and returned, so no failed rows can cross attempts.
+            onAttemptStart()
+            val result = runStalkerLivePipeline(
+                batchRows = batchRows,
+                batchBytes = batchBytes,
+                localWork = {},
+                read = { emit ->
+                    api.streamLiveStreamsByCategory(
+                        session = session,
+                        profile = currentDeviceProfile(),
+                        categoryId = rawCategoryId,
+                        onItem = emit
+                    )
+                },
+                consume = { items ->
+                    bindRemoteIds(ContentType.LIVE, items.map(StalkerItemRecord::id))
+                    val channels = items.mapNotNull(::toChannel)
+                    if (channels.isNotEmpty()) onMappedBatch(channels)
                 }
-            }) {
-                is Result.Success -> {
-                    flushPendingItems()
-                    Result.success(result.data)
-                }
-                is Result.Error -> Result.error(result.message, result.exception)
-                is Result.Loading -> Result.error("Unexpected loading state")
+            )
+            val error = (result as? Result.Error)?.exception
+            val retryable = error is StalkerApiError.Transport ||
+                (error is StalkerApiError.Server && (error.httpStatus ?: 500) >= 500)
+            if (!retryable || attempt >= 2) {
+                finalResult = result
+            } else {
+                delay(250L shl attempt)
+                attempt++
             }
         }
+        requireNotNull(finalResult)
     }
 
     override suspend fun getVodCategories(): Result<List<Category>> =
@@ -444,7 +579,7 @@ internal companion object {
         }
 
     suspend fun getUnifiedVodCategories(): Result<List<Category>> =
-        mapCategories(ContentType.VOD) { session, profile ->
+        mapCategories(ContentType.VOD, resolvedType = ContentType.MOVIE) { session, profile ->
             api.getVodCategories(session, profile)
         }
 
@@ -453,26 +588,77 @@ internal companion object {
             api.getVodStreams(session, profile, rawCategoryId)
         }
         return mapResolvedItems(ContentType.MOVIE, result) { item ->
-            toMovie(item, requestedCategoryId = categoryId)
+                toMovie(item, requestedCategoryId = categoryId)
         }
     }
 
     suspend fun getVodStreamsPage(categoryId: Long?, page: Int): Result<StalkerPagedResult<Movie>> =
-        mapPagedItems(ContentType.MOVIE, categoryId) { session, profile, rawCategoryId ->
-            api.getVodStreamsPage(session, profile, rawCategoryId, page)
-        }.let { result -> mapResolvedPage(ContentType.MOVIE, result) { item ->
+        getVodStreamsPage(categoryId, page, sortBy = null)
+
+    suspend fun getVodStreamsPage(categoryId: Long?, page: Int, sortBy: String?): Result<StalkerPagedResult<Movie>> =
+        loadVodCatalogPage(ContentType.MOVIE, categoryId, page, sortBy = sortBy).let { result ->
+            mapResolvedPage(ContentType.MOVIE, result) { item ->
             toMovie(item, requestedCategoryId = categoryId)
-        } }
+            }
+        }
 
     suspend fun getVodStreamsPageUsingItemCategories(categoryId: Long?, page: Int): Result<StalkerPagedResult<Movie>> =
-        mapPagedItems(ContentType.MOVIE, categoryId) { session, profile, rawCategoryId ->
-            api.getVodStreamsPage(session, profile, rawCategoryId, page)
-        }.let { result -> mapResolvedPage(ContentType.MOVIE, result) { item ->
-            toMovie(item, requestedCategoryId = null)
-        } }
+        loadVodCatalogPage(
+            ContentType.MOVIE,
+            categoryId,
+            page,
+            sortBy = WILDCARD_INDEX_SORT
+        ).let { result ->
+            mapResolvedPage(ContentType.MOVIE, result) { item ->
+                toMovie(item, requestedCategoryId = null)
+            }
+        }
 
     suspend fun getUnifiedVodPage(categoryId: Long, page: Int): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
         getClassifiedVodPage(ContentType.VOD, categoryId, page)
+
+    suspend fun getUnifiedVodPageUsingItemCategories(categoryId: Long, page: Int): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
+        getClassifiedVodPage(ContentType.VOD, categoryId, page, sortBy = WILDCARD_INDEX_SORT, preserveItemCategories = true)
+
+    suspend fun getUnifiedVodPage(
+        categoryId: Long,
+        page: Int,
+        sortBy: String?
+    ): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
+        getClassifiedVodPage(ContentType.VOD, categoryId, page, sortBy = sortBy)
+
+    suspend fun searchVodPage(
+        query: String,
+        page: Int
+    ): Result<StalkerPagedResult<StalkerVodCatalogItem>> {
+        val normalizedQuery = query.trim()
+        if (normalizedQuery.isBlank()) {
+            return Result.success(
+                StalkerPagedResult(
+                    items = emptyList(),
+                    page = page,
+                    totalPages = 0,
+                    pageSize = 0,
+                    advertisedTotalItems = 0,
+                    advertisedTotalPages = 0
+                )
+            )
+        }
+        return getClassifiedVodPage(
+            categoryType = ContentType.VOD,
+            categoryId = null,
+            page = page,
+            seriesCategoryId = null,
+            searchQuery = normalizedQuery
+        )
+    }
+
+    suspend fun getSplitVodPage(
+        categoryId: Long,
+        page: Int,
+        sortBy: String?
+    ): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
+        getClassifiedVodPage(ContentType.MOVIE, categoryId, page, seriesCategoryId = null, sortBy = sortBy)
 
     suspend fun getSplitVodPage(
         categoryId: Long,
@@ -480,6 +666,14 @@ internal companion object {
         page: Int
     ): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
         getClassifiedVodPage(ContentType.MOVIE, categoryId, page, seriesCategoryId)
+
+    suspend fun getSplitVodPage(
+        categoryId: Long,
+        seriesCategoryId: Long,
+        page: Int,
+        sortBy: String?
+    ): Result<StalkerPagedResult<StalkerVodCatalogItem>> =
+        getClassifiedVodPage(ContentType.MOVIE, categoryId, page, seriesCategoryId, sortBy = sortBy)
 
     suspend fun projectVodCategoryToSeries(categoryId: Long): Long? {
         val rawId = resolveRawCategoryId(ContentType.MOVIE, categoryId) ?: return null
@@ -492,9 +686,9 @@ internal companion object {
             ContentType.SERIES,
             listOf(rawId to name)
         )?.get(rawId) ?: fallbackStableId(ContentType.SERIES, rawId)
-        categoryCache[ContentType.SERIES] = categoryCache[ContentType.SERIES]
-            .orEmpty()
-            .filterNot { it.rawId == rawId } + CategorySeed(projectedId, rawId, name)
+        categoryCache.compute(ContentType.SERIES) { _, current ->
+            current.orEmpty().filterNot { it.rawId == rawId } + CategorySeed(projectedId, rawId, name)
+        }
         putRemoteIdentity(ContentType.SERIES to rawId, projectedId)
         return projectedId
     }
@@ -510,41 +704,44 @@ internal companion object {
             ContentType.MOVIE,
             listOf(rawId to name)
         )?.get(rawId) ?: fallbackStableId(ContentType.MOVIE, rawId)
-        categoryCache[ContentType.MOVIE] = categoryCache[ContentType.MOVIE]
-            .orEmpty()
-            .filterNot { it.rawId == rawId } + CategorySeed(projectedId, rawId, name)
+        categoryCache.compute(ContentType.MOVIE) { _, current ->
+            current.orEmpty().filterNot { it.rawId == rawId } + CategorySeed(projectedId, rawId, name)
+        }
         putRemoteIdentity(ContentType.MOVIE to rawId, projectedId)
         return projectedId
     }
 
     private suspend fun getClassifiedVodPage(
         categoryType: ContentType,
-        categoryId: Long,
+        categoryId: Long?,
         page: Int,
-        seriesCategoryId: Long = categoryId
+        seriesCategoryId: Long? = categoryId,
+        searchQuery: String? = null,
+        sortBy: String? = null,
+        preserveItemCategories: Boolean = false
     ): Result<StalkerPagedResult<StalkerVodCatalogItem>> {
-        val rawResult = mapPagedItems(categoryType, categoryId) { session, profile, rawCategoryId ->
-            api.getVodStreamsPage(session, profile, rawCategoryId, page)
-        }
+        val rawResult = loadVodCatalogPage(categoryType, categoryId, page, searchQuery, sortBy)
         return when (rawResult) {
             is Result.Success -> {
                 val raw = rawResult.data
                 val movieRecords = raw.items.filterNot(StalkerItemRecord::isSeries)
                 val seriesRecords = raw.items.filter(StalkerItemRecord::isSeries)
+                val projectedSeriesCategory = if (preserveItemCategories) null else seriesCategoryId ?: categoryId?.takeIf { seriesRecords.isNotEmpty() }
+                    ?.let { projectVodCategoryToSeries(it) }
                 bindRemoteIds(ContentType.MOVIE, movieRecords.map(StalkerItemRecord::id))
                 bindRemoteIds(ContentType.SERIES, seriesRecords.map(StalkerItemRecord::id))
                 val items = raw.items.mapNotNull { record ->
                     if (record.isSeries) {
                         toSeries(
                             item = record,
-                            requestedCategoryId = seriesCategoryId,
+                            requestedCategoryId = projectedSeriesCategory,
                             categoryType = if (categoryType == ContentType.VOD) ContentType.VOD else ContentType.SERIES,
                             origin = SeriesCatalogOrigin.VOD_DERIVED
                         )?.let { StalkerVodCatalogItem(record.id, VodCatalogItem.SeriesItem(it)) }
                     } else {
                         toMovie(
                             item = record,
-                            requestedCategoryId = categoryId,
+                            requestedCategoryId = categoryId.takeUnless { preserveItemCategories },
                             categoryType = categoryType
                         )?.let { StalkerVodCatalogItem(record.id, VodCatalogItem.MovieItem(it)) }
                     }
@@ -565,6 +762,7 @@ internal companion object {
             }
             is Result.Error -> Result.error(rawResult.message, rawResult.exception)
             is Result.Loading -> Result.error("Unexpected loading state")
+            else -> Result.error("Portal returned no item response")
         }
     }
 
@@ -608,31 +806,58 @@ internal companion object {
                 api.getVodStreams(session, profile, rawCategoryId)
             }
             return mapResolvedItems(ContentType.SERIES, vodResult) { item ->
-                if (item.isSeries) toSeries(item, requestedCategoryId = categoryId) else null
+                if (item.isSeries) {
+                    toSeries(
+                        item,
+                        requestedCategoryId = categoryId,
+                        origin = SeriesCatalogOrigin.VOD_DERIVED
+                    )
+                } else {
+                    null
+                }
             }
         }
         return mapped
     }
 
-    suspend fun getSeriesListPage(categoryId: Long?, page: Int): Result<StalkerPagedResult<Series>> {
-        val primary = getNativeSeriesListPage(categoryId, page)
+    suspend fun getSeriesListPage(categoryId: Long?, page: Int): Result<StalkerPagedResult<Series>> =
+        getSeriesListPage(categoryId, page, sortBy = "added")
+
+    suspend fun getSeriesListPage(categoryId: Long?, page: Int, sortBy: String?): Result<StalkerPagedResult<Series>> {
+        val primary = getNativeSeriesListPage(categoryId, page, sortBy)
         // Fall back to VOD items with is_series=1 when the type=series endpoint returns
         // empty (providers that serve series inside VOD). Only triggers when the primary
         // path produces zero items, so portals using type=series are unaffected.
         if (primary is Result.Success && primary.data.items.isEmpty()) {
-            val vodPage = mapPagedItems(ContentType.SERIES, categoryId) { session, profile, rawCategoryId ->
-                api.getVodStreamsPage(session, profile, rawCategoryId, page)
-            }.let { result -> mapResolvedPage(ContentType.SERIES, result) { item ->
-                if (item.isSeries) toSeries(item, requestedCategoryId = categoryId) else null
-            } }
+            val vodPage = loadVodCatalogPage(ContentType.SERIES, categoryId, page, sortBy = sortBy)
+                .let { result -> mapResolvedPage(ContentType.SERIES, result) { item ->
+                    if (item.isSeries) {
+                        toSeries(
+                            item,
+                            requestedCategoryId = categoryId,
+                            origin = SeriesCatalogOrigin.VOD_DERIVED
+                        )
+                    } else {
+                        null
+                    }
+                } }
             return vodPage
         }
         return primary
     }
 
     suspend fun getNativeSeriesListPage(categoryId: Long?, page: Int): Result<StalkerPagedResult<Series>> =
+        getNativeSeriesListPage(categoryId, page, sortBy = "added")
+
+    suspend fun getNativeSeriesListPageUsingItemCategories(categoryId: Long, page: Int): Result<StalkerPagedResult<Series>> =
         mapPagedItems(ContentType.SERIES, categoryId) { session, profile, rawCategoryId ->
-            api.getSeriesPage(session, profile, rawCategoryId, page)
+            api.getSeriesPage(session, profile, rawCategoryId, page, WILDCARD_INDEX_SORT)
+        }.let { result -> mapResolvedPage(ContentType.SERIES, result) { toSeries(it) } }
+
+    suspend fun getNativeSeriesListPage(categoryId: Long?, page: Int, sortBy: String?): Result<StalkerPagedResult<Series>> =
+        mapPagedItems(ContentType.SERIES, categoryId) { session, profile, rawCategoryId ->
+            if (sortBy == null) api.getSeriesPage(session, profile, rawCategoryId, page)
+            else api.getSeriesPage(session, profile, rawCategoryId, page, sortBy)
         }.let { result -> mapResolvedPage(ContentType.SERIES, result) { item ->
             toSeries(item, requestedCategoryId = categoryId)
         } }
@@ -642,8 +867,8 @@ internal companion object {
             ContentType.SERIES_EPISODE -> ContentType.SERIES
             else -> type
         }
-        return resolveRawCategoryId(normalizedType, categoryId)?.trim() == "*" ||
-            categoryId == syntheticCategoryId(normalizedType, "*")
+        return categoryId == syntheticCategoryId(normalizedType, "*") ||
+            resolveRawCategoryId(normalizedType, categoryId)?.trim() == "*"
     }
 
     override suspend fun getSeriesInfo(seriesId: Long): Result<Series> =
@@ -658,14 +883,16 @@ internal companion object {
             ?: (reference.streamId ?: current.seriesId).toString(),
         catalogOrigin = reference.seriesCatalogOrigin ?: current.catalogOrigin,
         episodePlaybackTemplateUrl = reference.episodePlaybackTemplateUrl
-            ?: current.episodePlaybackTemplateUrl
+            ?: current.episodePlaybackTemplateUrl,
+        categoryId = current.categoryId
     )
 
     suspend fun getSeriesInfo(
         providerSeriesId: String,
         catalogOrigin: SeriesCatalogOrigin = SeriesCatalogOrigin.NATIVE,
         episodePlaybackTemplateUrl: String? = null,
-        learnedDialect: StalkerSeriesDetailDialect = StalkerSeriesDetailDialect.UNKNOWN
+        learnedDialect: StalkerSeriesDetailDialect = StalkerSeriesDetailDialect.UNKNOWN,
+        categoryId: Long? = null
     ): Result<Series> {
         return runWithAuthorizedSession { session, _ ->
             val profile = currentDeviceProfile()
@@ -676,7 +903,9 @@ internal companion object {
             val primary = if (usedVodDialect) {
                 api.getVodSeriesDetails(session, profile, providerSeriesId)
             } else {
-                api.getSeriesDetails(session, profile, providerSeriesId)
+                val rawCategory = categoryId?.let { resolveRawCategoryId(ContentType.SERIES, it) }
+                if (rawCategory == null) api.getSeriesDetails(session, profile, providerSeriesId)
+                else api.getSeriesDetailsInCategory(session, profile, providerSeriesId, rawCategory)
             }
             val detailsResult = if (
                 primary is Result.Success &&
@@ -725,6 +954,12 @@ internal companion object {
                 is Result.Loading -> Result.error("Unexpected loading state")
             }
         }
+    }
+
+    override suspend fun getEpg(request: GuideRequest): Result<List<Program>> {
+        val numericKey = request.streamId.takeIf { it > 0L }?.toString()
+            ?: return Result.error("EPG lookup needs numeric portal channel id")
+        return getEpg(numericKey)
     }
 
     suspend fun getBulkEpg(periodHours: Int = 6): Result<List<Program>> {
@@ -778,6 +1013,26 @@ internal companion object {
         }
     }
 
+    override suspend fun getShortEpg(request: GuideRequest): Result<List<Program>> {
+        val numericKey = request.streamId.takeIf { it > 0L }?.toString()
+        val numericResult = numericKey?.let { getShortEpg(it, request.limit) }
+        if (numericResult is Result.Success && numericResult.data.isNotEmpty()) {
+            return numericResult
+        }
+
+        val xmlKey = request.epgChannelId
+            ?.trim()
+            ?.takeIf(String::isNotBlank)
+            ?.takeUnless { it == numericKey }
+        val xmlResult = xmlKey?.let { getShortEpg(it, request.limit) }
+        return when {
+            xmlResult is Result.Success && xmlResult.data.isNotEmpty() -> xmlResult
+            numericResult != null -> numericResult
+            xmlResult is Result.Error -> xmlResult
+            else -> Result.error("Short EPG lookup returned no programs")
+        }
+    }
+
     suspend fun resolvePlaybackInfo(
         kind: StalkerStreamKind,
         cmd: String,
@@ -813,6 +1068,62 @@ internal companion object {
         )
     }
 
+    /**
+     * Looks up the file rows for a bare video-club movie command after the portal rejects
+     * the existing command with `nothing_to_play`.
+     *
+     * This is deliberately lazy so portals where the existing command already works keep
+     * the original request count and playback ordering.
+     */
+    private suspend fun loadMovieFileFallbackCandidates(
+        session: StalkerSession,
+        profile: StalkerDeviceProfile,
+        descriptor: StalkerPlaybackDescriptor
+    ): Result<List<StalkerCommandVariant>> {
+        if (descriptor.candidates.any {
+                detectStalkerPlaybackMode(it.cmd, descriptor.capabilities) == StalkerPlaybackMode.DIRECT_URL
+            }
+        ) {
+            return Result.success(emptyList())
+        }
+        val movieId = descriptor.candidates
+            .mapNotNull(::extractBareVodMovieId)
+            .firstOrNull()
+            ?: return Result.success(emptyList())
+        return when (val result = api.getVodFiles(session, profile, movieId)) {
+            is Result.Success -> Result.success(
+                result.data
+                    .mapIndexedNotNull { index, record ->
+                        vodFileCmdForRecord(record)?.let { cmd ->
+                            StalkerCommandVariant(
+                                cmd = cmd,
+                                playbackMode = detectStalkerPlaybackMode(cmd, descriptor.capabilities),
+                                sourceKey = VOD_FILE_SOURCE_KEY,
+                                priority = index
+                            )
+                        }
+                    }
+                    .distinctBy { it.cmd.trim() }
+            )
+            is Result.Error -> {
+                Log.d(TAG, "Stalker VOD file lookup failed movie=$movieId reason=${result.message}")
+                Result.error(result.message, result.exception)
+            }
+            is Result.Loading -> Result.error("Unexpected loading state")
+        }
+    }
+
+    private fun extractBareVodMovieId(variant: StalkerCommandVariant): String? {
+        val cmd = variant.cmd.substringAfter(' ', missingDelimiterValue = variant.cmd).trim()
+        return BARE_VOD_MOVIE_CMD_REGEX.matchEntire(cmd)?.groupValues?.getOrNull(1)
+    }
+
+    private fun vodFileCmdForRecord(record: StalkerItemRecord): String? {
+        record.cmd?.trim()?.takeIf { BARE_VOD_FILE_CMD_REGEX.matches(it) }?.let { return it }
+        val numericId = record.id.trim().takeIf { it.matches(NUMERIC_ID_REGEX) } ?: return null
+        return "/media/file_${numericId}.mpg"
+    }
+
     private suspend fun resolvePlaybackInfoInternal(
         kind: StalkerStreamKind,
         descriptor: StalkerPlaybackDescriptor,
@@ -830,7 +1141,12 @@ internal companion object {
                     .sortedBy { variant ->
                         if (preferredPlaybackMode != null && variant.playbackMode == preferredPlaybackMode) 0 else 1
                     }
-                orderedCandidates.forEach { variant ->
+                    .toMutableList()
+                var candidateIndex = 0
+                var vodFileFallbackAttempted = false
+                var vodFileFallbackCandidatesAdded = false
+                while (candidateIndex < orderedCandidates.size) {
+                    val variant = orderedCandidates[candidateIndex++]
                     val adapter = resolveStalkerPlaybackAdapter(
                         descriptor = descriptor,
                         variant = variant,
@@ -880,7 +1196,7 @@ internal companion object {
 
                     if (!adapter.requiresCreateLink(variant)) {
                         lastError = Result.error("This portal requires a different playback path than the default command.")
-                        return@forEach
+                        continue
                     }
 
                     consultResolvedStreamUrlCache(kind, variant.cmd)?.let { cachedResolvedUrl ->
@@ -943,9 +1259,45 @@ is Result.Success -> {
                         }
                         is Result.Error -> {
                             lastError = linkResult
-                            if (generateSequence(linkResult.exception) { it.cause }
-                                    .any { it is StalkerApiError.ContentUnavailable }
-                            ) {
+                            val contentUnavailable = generateSequence(linkResult.exception) { it.cause }
+                                .any { it is StalkerApiError.ContentUnavailable }
+                            if (contentUnavailable) {
+                                if (
+                                    kind == StalkerStreamKind.MOVIE &&
+                                    variant.sourceKey != VOD_FILE_SOURCE_KEY &&
+                                    !vodFileFallbackAttempted
+                                ) {
+                                    vodFileFallbackAttempted = true
+                                    val fallbackResult = loadMovieFileFallbackCandidates(
+                                        session = session,
+                                        profile = profile,
+                                        descriptor = descriptor
+                                    )
+                                    when (fallbackResult) {
+                                        is Result.Success -> {
+                                            if (fallbackResult.data.isNotEmpty()) {
+                                                // Keep all pre-existing command variants ahead of the
+                                                // recovery rows so the fallback cannot change their order.
+                                                orderedCandidates.addAll(fallbackResult.data)
+                                                vodFileFallbackCandidatesAdded = true
+                                                continue
+                                            }
+                                        }
+                                        is Result.Error -> {
+                                            lastError = fallbackResult
+                                            if (isAuthorizationFailure(fallbackResult.message, fallbackResult.exception)) {
+                                                // Let the existing rebootstrap path handle an auth failure
+                                                // from the secondary lookup instead of hiding it as a
+                                                // content-unavailable response.
+                                                break
+                                            }
+                                        }
+                                        is Result.Loading -> Unit
+                                    }
+                                }
+                                if (variant.sourceKey == VOD_FILE_SOURCE_KEY || vodFileFallbackCandidatesAdded) {
+                                    continue
+                                }
                                 val message = linkResult.message.takeIf(String::isNotBlank)
                                     ?: "The provider reported that this item is currently unavailable."
                                 return Result.error(
@@ -1235,10 +1587,21 @@ is Result.Success -> {
 
     private suspend fun mapCategories(
         type: ContentType,
+        resolvedType: ContentType = type,
         loader: suspend (StalkerSession, StalkerDeviceProfile) -> Result<List<StalkerCategoryRecord>>
     ): Result<List<Category>> {
         return runWithAuthorizedSession { session, _ ->
-            when (val result = loader(session, currentDeviceProfile())) {
+            if (resolvedCategorySnapshot?.matches(session) != true) resolvedCategorySnapshot = null
+            if (resolvedCategorySnapshot == null) {
+                resolvedCategorySnapshot = resolvedCategoryHandoffKey?.let {
+                    StalkerResolvedCategoryHandoff.take(it, session, catalogLayoutHint)
+                }
+            }
+            val cachedRecords = resolvedCategorySnapshot?.categories?.get(resolvedType)
+            if (cachedRecords != null) {
+                resolvedCategorySnapshot = resolvedCategorySnapshot?.let { it.copy(categories = it.categories - resolvedType) }
+            }
+            when (val result = cachedRecords?.let { Result.success(it) } ?: loader(session, currentDeviceProfile())) {
                 is Result.Success -> {
                     val categoryRecords = result.data.ifEmpty {
                         when (type) {
@@ -1257,6 +1620,7 @@ is Result.Success -> {
                         )
                     }
                     categoryCache[type] = categories
+                    loadedCategoryTypes.add(type)
                     Result.success(
                         categories.map { seed ->
                             Category(
@@ -1283,6 +1647,32 @@ is Result.Success -> {
             val rawCategoryId = resolveRawCategoryId(type, categoryId)
             loader(session, currentDeviceProfile(), rawCategoryId)
         }
+    }
+
+    /** Catalog requests and durable checkpoints both use one-based portal pages. */
+    private suspend fun loadVodCatalogPage(
+        categoryType: ContentType,
+        categoryId: Long?,
+        logicalPage: Int,
+        searchQuery: String? = null,
+        sortBy: String? = null
+    ): Result<StalkerPagedItems> = runWithAuthorizedSession { session, _ ->
+        val page = logicalPage.coerceAtLeast(1)
+        normalizeVodPage(
+            api.getVodStreamsPage(session, currentDeviceProfile(),
+                resolveRawCategoryId(categoryType, categoryId), page, searchQuery, sortBy ?: "added"),
+            page
+        )
+    }
+
+    private fun normalizeVodPage(
+        result: Result<StalkerPagedItems>?,
+        logicalPage: Int
+    ): Result<StalkerPagedItems> = when (result) {
+        is Result.Success -> Result.success(result.data.copy(page = logicalPage))
+        is Result.Error -> Result.error(result.message, result.exception)
+        is Result.Loading -> Result.error("Unexpected loading state")
+        null -> Result.error("Portal returned no page response")
     }
 
     private suspend fun mapPagedItems(
@@ -1358,10 +1748,10 @@ is Result.Success -> {
         if (resolved == null) {
             records.forEach { record ->
                 val rawId = record.id.ifBlank { record.name }.trim()
-                putRemoteIdentity(type to rawId, fallbackStableId(type, rawId))
+                categoryIdentityCache[type to rawId] = fallbackStableId(type, rawId)
             }
         } else {
-            resolved.forEach { (rawId, surrogateId) -> putRemoteIdentity(type to rawId, surrogateId) }
+            resolved.forEach { (rawId, surrogateId) -> categoryIdentityCache[type to rawId] = surrogateId }
         }
     }
 
@@ -1402,6 +1792,9 @@ is Result.Success -> {
                 sessionCache = null
                 accountProfileCache = null
                 sharedAuthCache.remove(authCacheKey())
+                if (providerId > 0L) {
+                    sharedPortalAuthCache.remove(portalIdentityKey())
+                }
                 api.invalidateSessionScopes(providerId)
             }
             (authFailureCache ?: sharedAuthFailureCache[authCacheKey()])?.let { failure ->
@@ -1417,10 +1810,40 @@ is Result.Success -> {
                 ) {
                     sessionCache = cachedAuth.session
                     accountProfileCache = cachedAuth.profile
+                    api.restoreSession(cachedAuth.session, currentDeviceProfile())
                     return@withLock Result.success(cachedAuth.session to cachedAuth.profile)
                 }
                 sharedAuthCache.remove(authCacheKey(), cachedAuth)
                 api.invalidateSessionScopes(providerId)
+            }
+
+            if (providerId > 0L) {
+                sharedPortalAuthCache[portalIdentityKey()]?.let { cachedAuth ->
+                    if (!cachedAuth.session.isExpired() &&
+                        cachedAuth.profile.expirationDate?.let { it > System.currentTimeMillis() } != false
+                    ) {
+                        sessionCache = cachedAuth.session
+                        accountProfileCache = cachedAuth.profile
+                        sharedAuthCache[authCacheKey()] = cachedAuth
+                        api.restoreSession(cachedAuth.session, currentDeviceProfile())
+                        return@withLock Result.success(cachedAuth.session to cachedAuth.profile)
+                    }
+                    sharedPortalAuthCache.remove(portalIdentityKey(), cachedAuth)
+                    api.invalidateSessionScopes(providerId)
+                }
+            }
+
+            if (providerId > 0L) {
+                portalStateStore?.resumableAuth(providerId, configurationGeneration)?.let { resumed ->
+                    sessionCache = resumed.session
+                    accountProfileCache = resumed.profile
+                    val cachedAuth = CachedAuth(session = resumed.session, profile = resumed.profile)
+                    sharedAuthCache[authCacheKey()] = cachedAuth
+                    sharedPortalAuthCache[portalIdentityKey()] = cachedAuth
+                    api.restoreSession(resumed.session, currentDeviceProfile())
+                    StalkerTelemetry.strategySelected(providerId, "RESUMED_SESSION", "PERSISTED_TOKEN")
+                    return@withLock Result.success(resumed.session to resumed.profile)
+                }
             }
 
             val persistedState = portalStateStore?.getValidated(providerId)
@@ -1485,8 +1908,13 @@ is Result.Success -> {
                 onProgress = onProgress
             ).copy(providerId = providerId)
             val initialAuthResult = discoveryCoordinator.authenticate(profile)
+            val initialAuthThrottled = (initialAuthResult as? Result.Error)?.exception?.isPortalThrottle() == true
             val finalAuthResult = when {
                 initialAuthResult !is Result.Error -> initialAuthResult
+                initialAuthThrottled -> {
+                    StalkerTelemetry.strategySelected(providerId, "AUTH_THROTTLE_BACKOFF", "THROTTLED_AUTH_RETRY_SKIPPED")
+                    initialAuthResult
+                }
                 persistedEndpointUrl != null -> {
                     portalStateStore?.markEndpointUnhealthy(
                         providerId,
@@ -1532,6 +1960,12 @@ is Result.Success -> {
                         session = authResult.data.first,
                         profile = authResult.data.second
                     )
+                    if (providerId > 0L) {
+                        sharedPortalAuthCache[portalIdentityKey()] = CachedAuth(
+                            session = authResult.data.first,
+                            profile = authResult.data.second
+                        )
+                    }
                     trimSharedCaches()
                     portalStateStore?.recordAuthentication(
                         providerId = providerId,
@@ -1580,6 +2014,15 @@ is Result.Success -> {
             contentType,
             supported,
             configurationGeneration = configurationGeneration
+        )
+    }
+
+    suspend fun recordVodPageSize(contentType: ContentType, pageSize: Int) {
+        portalStateStore?.recordVodPageSize(
+            providerId,
+            contentType,
+            pageSize,
+            configurationGeneration
         )
     }
 
@@ -2102,20 +2545,23 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
             else -> type
         }
         val targetId = categoryId ?: return null
-        val cached = categoryCache[normalizedType]
-        if (cached != null) {
-            return cached.firstOrNull { it.id == targetId }?.rawId
-        }
-        identityResolver?.reverse(providerId, normalizedType, targetId)?.let { return it }
-        when (val categoriesResult = when (normalizedType) {
-            ContentType.LIVE -> getLiveCategories()
-            ContentType.VOD -> getVodCategories()
-            ContentType.MOVIE -> getVodCategories()
-            ContentType.SERIES -> getSeriesCategories()
-            ContentType.SERIES_EPISODE -> Result.success(emptyList())
-        }) {
-            is Result.Success -> return categoryCache[normalizedType]?.firstOrNull { it.id == targetId }?.rawId
-            else -> return null
+        return categoryLoadMutexes.withLock(normalizedType) {
+            val cached = categoryCache[normalizedType]
+            cached?.firstOrNull { it.id == targetId }?.rawId?.let { return@withLock it }
+            identityResolver?.reverse(providerId, normalizedType, targetId)?.let { return@withLock it }
+            // A cross-catalog projection can seed only part of this cache. That does not
+            // mean the portal's complete category list has already been loaded.
+            if (normalizedType in loadedCategoryTypes) return@withLock null
+            when (val categoriesResult = when (normalizedType) {
+                ContentType.LIVE -> getLiveCategories()
+                ContentType.VOD -> getUnifiedVodCategories()
+                ContentType.MOVIE -> getVodCategories()
+                ContentType.SERIES -> getSeriesCategories()
+                ContentType.SERIES_EPISODE -> Result.success(emptyList())
+            }) {
+                is Result.Success -> categoryCache[normalizedType]?.firstOrNull { it.id == targetId }?.rawId
+                else -> null
+            }
         }
     }
 
@@ -2129,13 +2575,11 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
         if (url.isNullOrBlank()) return null
         if (url.startsWith("http://", true) || url.startsWith("https://", true)) return url
         if (!url.startsWith("/")) return url
-        val origin = runCatching { URI(portalUrl) }.getOrNull() ?: return url
-        val scheme = origin.scheme?.takeIf { it == "http" || it == "https" } ?: "https"
-        val host = origin.host?.takeIf(String::isNotBlank) ?: return url
-        val port = origin.port.takeIf { it > 0 }
-        val authority = if (port != null && port != (if (scheme == "https") 443 else 80)) "$host:$port" else host
-        return "$scheme://$authority$url"
+        return StalkerLogoUrlResolver.resolvePortalUrl(portalUrl, url)
     }
+
+    private fun resolveChannelLogoUrl(url: String?): String? =
+        StalkerLogoUrlResolver.resolveChannelLogoUrl(portalUrl, url)
 
     private fun toChannel(item: StalkerItemRecord): Channel? {
         val numericId = stableItemId(ContentType.LIVE, item.id)
@@ -2164,7 +2608,7 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
         return Channel(
             id = 0L,
             name = resolvedName,
-            logoUrl = resolvePortalUrl(item.logoUrl),
+            logoUrl = resolveChannelLogoUrl(item.logoUrl),
             categoryId = category.id,
             categoryName = category.name,
             streamUrl = streamUrl,
@@ -2454,11 +2898,11 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
     private fun resolveCategory(type: ContentType, rawId: String?, rawName: String?): CategorySeed {
         val normalizedName = rawName?.trim().takeUnless { it.isNullOrBlank() }
         val normalizedRawId = rawId?.trim().takeUnless { it.isNullOrBlank() }
-        val cached = categoryCache[type]
-            ?.firstOrNull { category ->
-                category.rawId == normalizedRawId ||
-                    (normalizedName != null && category.name.equals(normalizedName, ignoreCase = true))
-            }
+        val cached = categoryCache[type]?.let { seeds ->
+            val lookup = categoryLookups[type]?.takeIf { it.seeds === seeds }
+                ?: CategoryLookup(seeds).also { categoryLookups[type] = it }
+            lookup.resolve(normalizedRawId, normalizedName)
+        }
         if (cached != null) {
             return cached
         }
@@ -2476,6 +2920,7 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
             ?: fallbackStableId(type, rawId)
 
     private fun syntheticCategoryId(type: ContentType, seed: String): Long {
+        categoryIdentityCache[type to seed.trim()]?.let { return it }
         remoteIdentityCache[type to seed.trim()]?.let { return it }
         return fallbackStableId(type, seed)
     }
@@ -2577,6 +3022,22 @@ private fun playbackTransportChallengeFor(url: String): StalkerTransportChalleng
             .digest(normalized.toByteArray(Charsets.UTF_8))
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
         return "provider:$providerId|$digest"
+    }
+
+    /** Stable portal identity used when learned hints differ between provider instances. */
+    private fun portalIdentityKey(): String {
+        val normalized = listOf(
+            providerId.toString(),
+            StalkerUrlFactory.normalizePortalUrl(portalUrl),
+            normalizedMacAddress(),
+            authMode.name,
+            normalizedUsername(),
+            normalizedPassword()
+        ).joinToString(separator = "\u001f")
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+            .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        return "portal:$providerId|$digest"
     }
 
     private fun authMutexKey(): String = "provider:$providerId|auth"

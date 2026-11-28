@@ -1,5 +1,6 @@
 package com.streamvault.app.ui.components.dialogs
 
+import com.streamvault.core.ui.design.focusRingButtonBorder
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,7 +19,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
+import com.streamvault.core.ui.components.dialogs.AppDialog as Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
@@ -27,11 +28,14 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.streamvault.app.R
-import com.streamvault.app.ui.theme.OnSurface
-import com.streamvault.app.ui.theme.OnSurfaceDim
-import com.streamvault.app.ui.theme.Primary
-import com.streamvault.app.ui.theme.SurfaceElevated
-import com.streamvault.app.ui.interaction.mouseClickable
+import com.streamvault.core.ui.theme.OnSurface
+import com.streamvault.core.ui.theme.OnSurfaceDim
+import com.streamvault.core.ui.theme.Primary
+import com.streamvault.core.ui.theme.SurfaceElevated
+import com.streamvault.core.ui.interaction.mouseClickable
+import com.streamvault.core.ui.design.BrowseColors
+import com.streamvault.core.ui.design.BrowseShapes
+import com.streamvault.core.ui.components.dialogs.rememberDialogOpenGestureBlocker
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.ui.Alignment
 import com.streamvault.domain.model.Category
@@ -205,10 +209,15 @@ fun CategoryOptionsDialog(
                 Button(
                     onClick = safeDismiss,
                     modifier = Modifier.mouseClickable(onClick = safeDismiss),
+                    shape = ButtonDefaults.shape(BrowseShapes.Control),
                     colors = ButtonDefaults.colors(
-                        containerColor = Color.White.copy(alpha = 0.08f),
-                        contentColor = OnSurface
-                    )
+                        containerColor = BrowseColors.SurfaceAccent,
+                        focusedContainerColor = BrowseColors.SurfaceAccent,
+                        contentColor = BrowseColors.TextPrimary,
+                        focusedContentColor = BrowseColors.TextPrimary
+                    ),
+                    border = focusRingButtonBorder(BrowseShapes.Control),
+                    scale = ButtonDefaults.scale(focusedScale = 1f)
                 ) {
                     Text(stringResource(R.string.category_options_cancel))
                 }
@@ -227,10 +236,15 @@ private fun PremiumDialogAction(
     Button(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().mouseClickable(onClick = onClick),
+        shape = ButtonDefaults.shape(BrowseShapes.Control),
         colors = ButtonDefaults.colors(
-            containerColor = if (destructive) MaterialTheme.colorScheme.errorContainer else Color.White.copy(alpha = 0.08f),
-            contentColor = if (destructive) MaterialTheme.colorScheme.onErrorContainer else OnSurface
-        )
+            containerColor = if (destructive) MaterialTheme.colorScheme.errorContainer else BrowseColors.ControlContainer,
+            focusedContainerColor = if (destructive) MaterialTheme.colorScheme.errorContainer else BrowseColors.SurfaceAccent,
+            contentColor = if (destructive) MaterialTheme.colorScheme.onErrorContainer else BrowseColors.TextPrimary,
+            focusedContentColor = if (destructive) MaterialTheme.colorScheme.onErrorContainer else BrowseColors.TextPrimary
+        ),
+        border = focusRingButtonBorder(BrowseShapes.Control),
+        scale = ButtonDefaults.scale(focusedScale = 1f)
     ) {
         Text(label)
     }

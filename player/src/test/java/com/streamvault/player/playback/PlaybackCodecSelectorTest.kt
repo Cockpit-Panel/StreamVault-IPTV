@@ -1,12 +1,66 @@
 package com.streamvault.player.playback
 
+import androidx.media3.common.Format
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import com.google.common.truth.Truth.assertThat
 import com.streamvault.domain.model.DecoderMode
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 @UnstableApi
+@RunWith(RobolectricTestRunner::class)
 class PlaybackCodecSelectorTest {
+
+    @Test
+    fun `strict hardware video excludes software even when hardware is known bad`() {
+        fun codec(name: String, hardware: Boolean) =
+            androidx.media3.exoplayer.mediacodec.MediaCodecInfo.newInstance(
+                name, "video/avc", "video/avc", null, hardware, !hardware, hardware, false, false
+            )
+        val hardware = codec("OMX.amlogic.avc.decoder.awesome2", true)
+        val software = codec("OMX.google.h264.decoder", false)
+        val selector = PlaybackCodecSelector(
+            delegate = androidx.media3.exoplayer.mediacodec.MediaCodecSelector { _, _, _ ->
+                mutableListOf(software, hardware)
+            },
+            policyProvider = { ActiveDecoderPolicy.HARDWARE_ONLY },
+            knownBadProvider = { setOf(hardware.name) }
+        )
+        assertThat(selector.getDecoderInfos("video/avc", false, false)).containsExactly(hardware)
+    }
+
+    @Test
+    fun `strict hardware video cannot use a software only codec list`() {
+        val software = androidx.media3.exoplayer.mediacodec.MediaCodecInfo.newInstance(
+            "OMX.google.h264.decoder", "video/avc", "video/avc", null, false, true, false, false, false
+        )
+        val selector = PlaybackCodecSelector(
+            delegate = androidx.media3.exoplayer.mediacodec.MediaCodecSelector { _, _, _ -> mutableListOf(software) },
+            policyProvider = { ActiveDecoderPolicy.HARDWARE_ONLY },
+            knownBadProvider = { emptySet() }
+        )
+        assertThat(selector.getDecoderInfos("video/avc", false, false)).isEmpty()
+    }
+
+    @Test
+    fun `hardware video disables extensions while software audio remains enabled`() {
+        val plan = buildPlaybackRendererPlan(
+            requestedAudioMode = DecoderMode.SOFTWARE,
+            activeAudioDecoderMode = DecoderMode.SOFTWARE,
+            audioDecoderPolicy = ActiveDecoderPolicy.SOFTWARE_PREFERRED,
+            requestedVideoMode = DecoderMode.HARDWARE,
+            activeVideoDecoderMode = DecoderMode.HARDWARE,
+            videoDecoderPolicy = ActiveDecoderPolicy.HARDWARE_ONLY,
+            useAudioVideoSyncSink = false,
+            useVideoRendererWorkaround = false
+        )
+        val settings = buildPlaybackRendererFactorySettings(plan)
+        assertThat(settings.videoExtensionRendererMode).isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        assertThat(settings.audioExtensionRendererMode).isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+    }
 
     @Test
     fun `software codec names are recognized`() {
@@ -58,6 +112,40 @@ class PlaybackCodecSelectorTest {
         assertThat(plan.useAudioVideoSyncSink).isFalse()
         assertThat(plan.useManagedCodecSelector).isFalse()
         assertThat(plan.extensionRendererMode).isEqualTo(PlaybackExtensionRendererMode.PLATFORM_FIRST)
+    }
+
+    @Test
+    fun `factory settings pass renderer order and decoder initialization fallback`() {
+        val autoPlan = buildPlaybackRendererPlan(
+            requestedMode = DecoderMode.AUTO,
+            activeDecoderMode = DecoderMode.AUTO,
+            decoderPolicy = ActiveDecoderPolicy.AUTO,
+            useAudioVideoSyncSink = false,
+            useVideoRendererWorkaround = false
+        )
+        val autoSettings = buildPlaybackRendererFactorySettings(autoPlan)
+        assertThat(autoSettings.audioExtensionRendererMode)
+            .isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        assertThat(autoSettings.videoExtensionRendererMode)
+            .isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        assertThat(autoSettings.enableDecoderFallback).isTrue()
+
+        val softwarePlan = buildPlaybackRendererPlan(
+            requestedAudioMode = DecoderMode.SOFTWARE,
+            activeAudioDecoderMode = DecoderMode.SOFTWARE,
+            audioDecoderPolicy = ActiveDecoderPolicy.SOFTWARE_PREFERRED,
+            requestedVideoMode = DecoderMode.SOFTWARE,
+            activeVideoDecoderMode = DecoderMode.SOFTWARE,
+            videoDecoderPolicy = ActiveDecoderPolicy.SOFTWARE_PREFERRED,
+            useAudioVideoSyncSink = false,
+            useVideoRendererWorkaround = false
+        )
+        val softwareSettings = buildPlaybackRendererFactorySettings(softwarePlan)
+        assertThat(softwareSettings.audioExtensionRendererMode)
+            .isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        assertThat(softwareSettings.videoExtensionRendererMode)
+            .isEqualTo(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+        assertThat(softwareSettings.enableDecoderFallback).isTrue()
     }
 
     @Test
@@ -115,6 +203,23 @@ class PlaybackCodecSelectorTest {
         assertThat(plan.renderPath).isEqualTo(
             "decoder-reuse-workaround+video-managed-codec-selector+platform-first-extension-audio-fallback"
         )
+    }
+
+    @Test
+    fun `decoder reuse workaround forces codec recreation for format changes`() {
+        val oldFormat = Format.Builder().setSampleMimeType("video/avc").setWidth(1280).build()
+        val newFormat = Format.Builder().setSampleMimeType("video/avc").setWidth(1920).build()
+
+        val evaluation = buildDecoderReuseWorkaroundEvaluation(
+            decoderName = "OMX.vendor.avc.decoder",
+            oldFormat = oldFormat,
+            newFormat = newFormat
+        )
+
+        assertThat(evaluation.decoderName).isEqualTo("OMX.vendor.avc.decoder")
+        assertThat(evaluation.result).isEqualTo(DecoderReuseEvaluation.REUSE_RESULT_NO)
+        assertThat(evaluation.discardReasons)
+            .isEqualTo(DecoderReuseEvaluation.DISCARD_REASON_MAX_INPUT_SIZE_EXCEEDED)
     }
 
     @Test

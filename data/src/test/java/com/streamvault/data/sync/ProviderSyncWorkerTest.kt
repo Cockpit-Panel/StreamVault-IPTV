@@ -30,6 +30,21 @@ import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
 class ProviderSyncWorkerTest {
+    @Test fun foregroundFailuresDoNotPoisonTheNextQueuedCheck() {
+        for (retryable in listOf(false, true)) for (permanent in listOf(false, true)) {
+            assertThat(providerCheckWorkResult(true, retryable, permanent))
+                .isEqualTo(androidx.work.ListenableWorker.Result.success())
+        }
+        assertThat(providerCheckWorkResult(false, true, false)).isEqualTo(androidx.work.ListenableWorker.Result.retry())
+        assertThat(providerCheckWorkResult(false, false, true)).isEqualTo(androidx.work.ListenableWorker.Result.failure())
+    }
+    @Test
+    fun `permanent index rejection is not retried merely because success timestamp is absent`() {
+        assertThat(shouldRunPersistedIndexJob(
+            XtreamIndexJobEntity(1L, "MOVIE", state = "FAILED_PERMANENT"),
+            100_000L, 1_000L, 86_400_000L
+        )).isFalse()
+    }
     private val providerDao: ProviderDao = mock()
     private val categoryDao: CategoryDao = mock()
     private val channelDao: ChannelDao = mock()
@@ -256,6 +271,39 @@ class ProviderSyncWorkerTest {
         val updatedProvider = argumentCaptor<ProviderEntity>()
         verify(providerDao).update(updatedProvider.capture())
         assertThat(updatedProvider.firstValue.isActive).isTrue()
+        assertThat(updatedProvider.firstValue.status).isEqualTo(ProviderStatus.ACTIVE)
+        assertThat(updatedProvider.firstValue.lastSyncedAt).isEqualTo(456L)
+    }
+
+    @Test
+    fun `periodic sync success keeps an inactive provider inactive`() = runTest {
+        val provider = ProviderEntity(
+            id = 9L,
+            name = "Playlist",
+            type = ProviderType.M3U,
+            serverUrl = "https://example.com/list.m3u",
+            m3uUrl = "https://example.com/list.m3u",
+            isActive = false,
+            status = ProviderStatus.PARTIAL,
+            lastSyncedAt = 0L
+        )
+        whenever(syncManager.currentSyncState(9L)).thenReturn(SyncState.Success(123L))
+
+        reconcileTargetedProviderStatus(
+            providerDao = providerDao,
+            channelDao = channelDao,
+            categoryDao = categoryDao,
+            syncMetadataRepository = syncMetadataRepository,
+            syncManager = syncManager,
+            provider = provider,
+            result = Result.success(Unit),
+            activateOnSuccess = false,
+            currentTimeMillis = 456L
+        )
+
+        val updatedProvider = argumentCaptor<ProviderEntity>()
+        verify(providerDao).update(updatedProvider.capture())
+        assertThat(updatedProvider.firstValue.isActive).isFalse()
         assertThat(updatedProvider.firstValue.status).isEqualTo(ProviderStatus.ACTIVE)
         assertThat(updatedProvider.firstValue.lastSyncedAt).isEqualTo(456L)
     }

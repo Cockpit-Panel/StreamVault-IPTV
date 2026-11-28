@@ -10,6 +10,7 @@ internal data class FullProviderSyncRequest(
     val force: Boolean,
     val onProgress: ((String) -> Unit)?,
     val trackInitialLiveOnboarding: Boolean,
+    val bootstrap: Boolean = false,
     val deferProviderStateUntilCatalogCommit: Boolean,
     val afterCatalogApply: suspend () -> Unit
 )
@@ -18,8 +19,13 @@ internal data class SectionProviderSyncRequest(
     val snapshot: ProviderSnapshot,
     val section: SyncRepairSection,
     val syncReason: XtreamLiveSyncReason,
-    val onProgress: ((String) -> Unit)?
+    val onProgress: ((String) -> Unit)?,
+    val retryFailedCategoriesOnly: Boolean = true
 )
+
+/** Scheduled refreshes resume unfinished work; a Settings refresh starts a new sweep. */
+internal fun SectionProviderSyncRequest.preservePendingCatalogIndex(): Boolean =
+    syncReason == XtreamLiveSyncReason.BACKGROUND_STALE && !retryFailedCategoriesOnly
 
 internal data class ProviderGuideSyncRequest(
     val snapshot: ProviderSnapshot,

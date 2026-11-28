@@ -21,6 +21,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 sealed interface ProviderWorkflowOutcome {
+    /** Cooperative scheduling control, not a provider or network failure. */
+    data object Deferred : ProviderWorkflowOutcome
     data class Success(
         val checkpoint: String? = null,
         val partial: Boolean = false
@@ -99,6 +101,8 @@ class ProviderWorkflowRunner @Inject constructor(
             publishOutcome(lease, outcome)
         } catch (lost: ProviderWorkflowLeaseLostException) {
             ProviderWorkflowDisposition.SUPERSEDED
+        } catch (superseded: ProviderWorkflowSupersededException) {
+            ProviderWorkflowDisposition.SUPERSEDED
         } catch (cancelled: CancellationException) {
             // Cancellation is owner control flow, not a provider failure. Leave the durable
             // lease running so the normal stale-lease recovery path can reclaim it without
@@ -151,6 +155,9 @@ class ProviderWorkflowRunner @Inject constructor(
     ): ProviderWorkflowDisposition {
         val now = System.currentTimeMillis()
         return when (outcome) {
+            ProviderWorkflowOutcome.Deferred -> if (workflowDao.defer(lease, now)) {
+                ProviderWorkflowDisposition.RETRY
+            } else ProviderWorkflowDisposition.SUPERSEDED
             is ProviderWorkflowOutcome.Success -> {
                 if (
                     workflowDao.complete(

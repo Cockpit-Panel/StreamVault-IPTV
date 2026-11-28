@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Environment
+import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
@@ -22,8 +23,10 @@ import com.streamvault.domain.model.DownloadContentType
 import com.streamvault.domain.model.DownloadItem
 import com.streamvault.domain.model.DownloadRequest
 import com.streamvault.domain.model.DownloadStatus
+import com.streamvault.domain.model.DownloadSourceType
 import com.streamvault.domain.model.DownloadStorageConfig
 import com.streamvault.domain.model.Result
+import com.streamvault.domain.manager.TorrentDownloadStreamResolver
 import com.streamvault.domain.repository.DownloadManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -63,15 +66,17 @@ class DownloadManagerImpl @Inject constructor(
     private val preferencesRepository: PreferencesRepository,
     private val okHttpClient: OkHttpClient,
     private val xtreamStreamUrlResolver: XtreamStreamUrlResolver,
+    private val torrentDownloadStreamResolver: TorrentDownloadStreamResolver,
     private val applicationScope: CoroutineScope
 ) : DownloadManager {
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeCalls = ConcurrentHashMap<String, okhttp3.Call>()
     private val playbackPausedIds = ConcurrentHashMap.newKeySet<String>()
+    private val pendingLeftoverOutputBasenames = ConcurrentHashMap.newKeySet<String>()
     private val schedulerMutex = Mutex()
     private val recoveryMutex = Mutex()
-    private val transferStateMachine = DownloadTransferStateMachine()
+    private val transferStateMachine = DownloadTransferStateMachine(maxRetries = MAX_RETRIES)
     private val transferCopier = DownloadTransferCopier()
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val ownerId = UUID.randomUUID().toString()
@@ -190,8 +195,10 @@ class DownloadManagerImpl @Inject constructor(
         return runSuspendCatching {
             activeCalls.remove(id)?.cancel()
             activeJobs.remove(id)?.cancelAndJoin()
-            downloadDao.getByIdOnce(id)?.let { deleteOutput(it) }
+            val entity = downloadDao.getByIdOnce(id)
+            entity?.let { deleteOutput(it) }
             downloadDao.deleteById(id)
+            entity?.let { deleteLeftoverOutputs(it) }
             startNextQueued()
         }.fold(
             onSuccess = { Result.success(Unit) },
@@ -249,12 +256,12 @@ class DownloadManagerImpl @Inject constructor(
     private suspend fun startNextQueued() {
         ensureInterruptedDownloadsRecovered()
         schedulerMutex.withLock {
+            cleanupPendingLeftoverOutputsLocked()
             if (playbackActive || activeJobs.isNotEmpty()) return
             val next = downloadDao.getQueuedOnce()
                 .firstOrNull {
                     !activeJobs.containsKey(it.id) &&
-                        (it.status == DownloadStatus.PENDING || it.retryCount == 0) &&
-                        it.retryCount < MAX_RETRIES
+                        transferStateMachine.canStartQueued(it.status, it.retryCount)
                 }
                 ?: return
             startDownloadJob(next)
@@ -380,7 +387,7 @@ class DownloadManagerImpl @Inject constructor(
             }
             val resolvedStream = resolveFreshDownloadStream(current)
             val requestUrl = resolvedStream?.url?.takeIf { it.isNotBlank() } ?: current.streamUrl
-            if (requestUrl != current.streamUrl) {
+            if (current.sourceType == DownloadSourceType.PROVIDER.name && requestUrl != current.streamUrl) {
                 current = current.copy(streamUrl = requestUrl)
                 downloadDao.update(current)
             }
@@ -630,17 +637,30 @@ class DownloadManagerImpl @Inject constructor(
     }
 
     private suspend fun resolveFreshDownloadStream(entity: DownloadEntity): ResolvedStreamUrl? {
-        val logicalUrl = entity.sourceStreamUrl?.takeIf { it.isNotBlank() } ?: entity.streamUrl
-        return runSuspendCatching {
-            xtreamStreamUrlResolver.resolveAndCommitMetadata(
-                url = logicalUrl,
-                fallbackProviderId = entity.providerId,
-                fallbackStreamId = entity.sourceStreamId ?: entity.contentId,
-                fallbackContentType = entity.contentType.toPlaybackContentType(),
-                fallbackContainerExtension = entity.containerExtension,
-                preferStableUrl = true
+        return when (runCatching { DownloadSourceType.valueOf(entity.sourceType) }
+            .getOrDefault(DownloadSourceType.PROVIDER)
+        ) {
+            DownloadSourceType.PROVIDER -> {
+                val logicalUrl = entity.sourceStreamUrl?.takeIf { it.isNotBlank() } ?: entity.streamUrl
+                runSuspendCatching {
+                    xtreamStreamUrlResolver.resolveAndCommitMetadata(
+                        url = logicalUrl,
+                        fallbackProviderId = entity.providerId,
+                        fallbackStreamId = entity.sourceStreamId ?: entity.contentId,
+                        fallbackContentType = entity.contentType.toPlaybackContentType(),
+                        fallbackContainerExtension = entity.containerExtension,
+                        preferStableUrl = true
+                    )
+                }.getOrNull()
+            }
+            DownloadSourceType.DIRECT_URL -> ResolvedStreamUrl(
+                url = entity.streamUrl,
+                headers = entity.requestHeaders()
             )
-        }.getOrNull()
+            DownloadSourceType.TORRENT_MAGNET -> ResolvedStreamUrl(
+                url = torrentDownloadStreamResolver.resolve(entity.streamUrl)
+            )
+        }
     }
 
     private fun DownloadContentType.toPlaybackContentType(): ContentType = when (this) {
@@ -765,6 +785,69 @@ class DownloadManagerImpl @Inject constructor(
             index += 1
         }
         return candidate
+    }
+
+    /**
+     * Frees the storage a deleted download's earlier attempts left in app storage: each failed attempt started a new
+     * "name (n)" file that no download refers to any more. Only files named after this download and not used by
+     * another one, and only while nothing is downloading, so a file being written is never removed.
+     */
+    private fun deleteLeftoverOutputs(entity: DownloadEntity) {
+        pendingLeftoverOutputBasenames += buildFileName(entity, "video/mp4").substringBeforeLast('.')
+    }
+
+    /**
+     * Runs under [schedulerMutex] so a download cannot start between the active-job check and file deletion.
+     * Pending names stay queued when cleanup cannot safely finish and are retried at the next scheduler pass.
+     */
+    private suspend fun cleanupPendingLeftoverOutputsLocked() {
+        if (activeJobs.isNotEmpty() || pendingLeftoverOutputBasenames.isEmpty()) return
+
+        val inUse = try {
+            downloadDao.getOutputDisplayPathsOnce()
+                .map { path -> File(path).canonicalPath }
+                .toSet()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            Log.w("DownloadManager", "Deferred leftover download cleanup could not check active output paths")
+            return
+        }
+        val directories = listOfNotNull(
+            context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+            context.filesDir
+        ).map { File(it, "StreamVault") }
+
+        pendingLeftoverOutputBasenames.toList().forEach { baseName ->
+            try {
+                val leftoverName = Regex(Regex.escape(baseName) + "( \\(\\d+\\))?\\.[^.]+")
+                var complete = true
+                for (directory in directories) {
+                    if (!directory.exists()) continue
+                    val files = directory.listFiles()
+                    if (files == null) {
+                        complete = false
+                        continue
+                    }
+                    for (file in files) {
+                        if (!file.isFile || !leftoverName.matches(file.name)) continue
+                        val canonicalPath = runCatching { file.canonicalPath }.getOrNull()
+                        if (canonicalPath == null) {
+                            complete = false
+                            continue
+                        }
+                        if (canonicalPath in inUse) continue
+                        val deleted = runCatching { file.delete() }.getOrDefault(false)
+                        if (!deleted && file.exists()) complete = false
+                    }
+                }
+                if (complete) pendingLeftoverOutputBasenames.remove(baseName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Log.w("DownloadManager", "Deferred leftover download cleanup could not inspect app storage")
+            }
+        }
     }
 
     private data class OutputTarget(

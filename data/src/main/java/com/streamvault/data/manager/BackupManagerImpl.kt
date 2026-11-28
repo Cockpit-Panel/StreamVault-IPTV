@@ -1,9 +1,11 @@
 package com.streamvault.data.manager
 
 import com.streamvault.domain.model.Provider as StableProvider
+import com.streamvault.domain.model.Channel
 
 import android.content.Context
 import android.net.Uri
+import com.streamvault.data.R
 import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonParseException
@@ -27,12 +29,15 @@ import com.streamvault.data.local.dao.EpgSourceDao
 import com.streamvault.data.local.dao.FavoriteDao
 import com.streamvault.data.local.dao.MovieDao
 import com.streamvault.data.local.dao.PlaybackHistoryDao
+import com.streamvault.data.local.dao.PlaybackQualityPreferenceDao
 import com.streamvault.data.local.dao.ProviderDao
 import com.streamvault.data.local.dao.ProviderEpgSourceDao
 import com.streamvault.data.local.dao.ProviderSnapshotDao
 import com.streamvault.data.local.dao.RecordingScheduleDao
 import com.streamvault.data.local.dao.SeriesDao
 import com.streamvault.data.local.dao.SearchHistoryDao
+import com.streamvault.data.local.dao.StremioAddonDao
+import com.streamvault.data.local.dao.StremioPlaybackHistoryDao
 import com.streamvault.data.local.dao.VirtualGroupDao
 import com.streamvault.data.local.entity.ProviderEntity
 import com.streamvault.data.local.entity.CategoryEntity
@@ -43,16 +48,20 @@ import com.streamvault.data.local.entity.BackupRestoreItemEntity
 import com.streamvault.data.local.entity.BackupRestoreJobEntity
 import com.streamvault.data.local.entity.ChannelPreferenceEntity
 import com.streamvault.data.local.entity.ChannelEpgMappingEntity
+import com.streamvault.data.local.entity.PlaybackQualityPreferenceEntity
 import com.streamvault.data.local.entity.ProviderEpgSourceEntity
 import com.streamvault.data.local.entity.M3uClassificationOverrideEntity
 import com.streamvault.data.local.entity.M3uCategoryClassificationRuleEntity
 import com.streamvault.data.local.entity.CombinedM3uProfileEntity
 import com.streamvault.data.local.entity.CombinedM3uProfileMemberEntity
 import com.streamvault.data.local.entity.RecordingScheduleEntity
+import com.streamvault.data.local.entity.StremioAddonEntity
+import com.streamvault.data.local.entity.StremioPlaybackHistoryEntity
 import com.streamvault.data.mapper.toDomain
 import com.streamvault.data.mapper.toEntity
 import com.streamvault.data.preferences.ParentalPinBackupData
 import com.streamvault.data.preferences.PreferencesRepository
+import com.streamvault.data.preferences.toDomainPreference
 import com.streamvault.data.security.CredentialCrypto
 import com.streamvault.data.provider.toTypedConfiguration
 import com.streamvault.data.provider.toLegacyProvider
@@ -60,15 +69,17 @@ import com.streamvault.data.provider.ProviderConfigurationCodec
 import com.streamvault.data.provider.guidePolicy
 import com.streamvault.data.provider.logoPolicy
 import com.streamvault.data.provider.toAccountRuntime
-import com.streamvault.data.remote.stalker.StalkerCompatibilityRegistry
+import com.streamvault.domain.model.StalkerCompatibilityRegistry
 import com.streamvault.domain.manager.BackupData
 import com.streamvault.domain.manager.ActiveLiveSourceBackup
 import com.streamvault.domain.manager.BackupConflictStrategy
 import com.streamvault.domain.manager.BackupImportPlan
+import com.streamvault.domain.manager.BackupExportPlan
 import com.streamvault.domain.manager.BackupImportResult
 import com.streamvault.domain.manager.BackupRestoreOutcome
 import com.streamvault.domain.manager.BackupManager
 import com.streamvault.domain.manager.BackupPreview
+import com.streamvault.domain.manager.BACKUP_SECTION_STREMIO_ADDONS
 import com.streamvault.domain.manager.RecordingScheduleImportDisposition
 import com.streamvault.domain.manager.RecordingScheduleImportOutcome
 import com.streamvault.domain.manager.RecordingScheduleImportSummary
@@ -83,10 +94,19 @@ import com.streamvault.domain.model.Program
 import com.streamvault.domain.manager.ProtectedCategoryBackup
 import com.streamvault.domain.manager.BackupProviderReference
 import com.streamvault.domain.manager.ProviderBackupSnapshot
+import com.streamvault.domain.settings.PlaybackQualityPreferences
+import com.streamvault.domain.settings.VodTrackPreference
 import com.streamvault.domain.manager.CombinedM3uProfileBackup
 import com.streamvault.domain.manager.CombinedM3uProfileMemberBackup
 import com.streamvault.domain.manager.PortableCategoryReference
 import com.streamvault.domain.manager.PortableCategorySortReference
+import com.streamvault.domain.manager.PortableLiveChannelOrderBackup
+import com.streamvault.domain.manager.PortableLiveChannelIdentity
+import com.streamvault.domain.manager.PortableCombinedLiveChannelOrderBackup
+import com.streamvault.domain.manager.PortableCombinedCategoryOrderBackup
+import com.streamvault.domain.manager.PortableProviderLiveCategoryOrderBackup
+import com.streamvault.domain.model.LiveChannelOrder
+import com.streamvault.domain.model.LiveChannelOrderMode
 import com.streamvault.domain.manager.PortableChannelReference
 import com.streamvault.domain.manager.PortableFavoriteBackup
 import com.streamvault.domain.manager.PortableCustomGroupBackup
@@ -95,21 +115,36 @@ import com.streamvault.domain.manager.PortableProtectedContentBackup
 import com.streamvault.domain.manager.PortableHiddenContentBackup
 import com.streamvault.domain.manager.PortableContentPreferenceBackup
 import com.streamvault.domain.manager.PortableContentReference
+import com.streamvault.domain.manager.PortableVodTrackPreferenceBackup
+import com.streamvault.domain.manager.PortablePlaybackQualityPreferenceBackup
 import com.streamvault.domain.manager.PortableVariantChoiceBackup
 import com.streamvault.domain.manager.PortableManualEpgMappingV14Backup
 import com.streamvault.domain.manager.PortableMultiViewPresetV14Backup
+import com.streamvault.domain.manager.StremioAddonBackup
+import com.streamvault.domain.manager.StremioPlaybackHistoryBackup
 import com.streamvault.domain.manager.PortableSearchHistoryBackup
 import com.streamvault.domain.manager.PortableChannelPreferenceReference
 import com.streamvault.domain.manager.PortableEpgTimeShiftReference
 import com.streamvault.domain.manager.PortableProviderPreferencesBackup
 import com.streamvault.domain.manager.PortableVariantSelectionReference
 import com.streamvault.domain.manager.PortableVirtualGroupReference
+import com.streamvault.domain.repository.LiveChannelOrderRepository
+import com.streamvault.domain.repository.LiveChannelOrderSaveResult
+import com.streamvault.domain.policy.liveChannelOrderScope
+import com.streamvault.domain.policy.liveFavoritesOrderScope
+import com.streamvault.domain.policy.liveCustomGroupOrderScope
+import com.streamvault.domain.policy.liveProviderOrderIdentity
+import com.streamvault.domain.policy.liveOrderKeys
+import com.streamvault.domain.model.LiveChannelOrderScope
 import com.streamvault.domain.manager.RecordingManager
 import com.streamvault.domain.manager.ScheduledRecordingBackup
 import com.streamvault.domain.manager.ProviderCredentials
+import com.streamvault.domain.manager.SportsProviderBackup
+import com.streamvault.domain.manager.SportsProviderCredentialsBackup
 import com.streamvault.domain.model.AppTopLevelDestination
 import com.streamvault.domain.model.AppHomeDashboardShelf
 import com.streamvault.domain.model.ActiveLiveSource
+import com.streamvault.domain.model.CombinedCategoryIdentity
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.RecordingRecurrence
 import com.streamvault.domain.model.RecordingRequest
@@ -118,6 +153,13 @@ import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.ProviderStatus
 import com.streamvault.domain.model.ProviderType
 import com.streamvault.domain.model.ProviderAccountRuntime
+import com.streamvault.domain.model.PlayerBackButtonVisibility
+import com.streamvault.domain.settings.VodTrackPreferenceScope
+import com.streamvault.domain.settings.VodTrackPreferences
+import com.streamvault.domain.settings.PlaybackQualityPreferenceScope
+import com.streamvault.domain.settings.PlaybackQualityPreferenceScopeType
+import com.streamvault.domain.settings.QualityLimitOverride
+import com.streamvault.domain.settings.ScopedPlaybackQualityPreference
 import com.streamvault.domain.model.LegacyProvider as Provider
 import com.streamvault.domain.repository.ProviderSnapshotRepository
 import com.streamvault.domain.model.StalkerBootstrapRecipe
@@ -126,6 +168,18 @@ import com.streamvault.domain.model.StalkerProfileVerification
 import com.streamvault.domain.model.StalkerProtocolFamily
 import com.streamvault.domain.model.StalkerProtocolPreference
 import com.streamvault.domain.model.StalkerTransportMode
+import com.streamvault.domain.sports.provider.SportsEventSourceMode
+import com.streamvault.domain.sports.provider.SportsEventSourcePreference
+import com.streamvault.domain.sports.provider.SportsScoreSourceMode
+import com.streamvault.domain.sports.provider.SportsScoreSourcePreference
+import com.streamvault.domain.sports.provider.SportsStandingsSourceMode
+import com.streamvault.domain.sports.provider.SportsStandingsSourcePreference
+import com.streamvault.domain.sports.provider.SportsMetadataSourceMode
+import com.streamvault.domain.sports.provider.SportsMetadataSourcePreference
+import com.streamvault.domain.sports.provider.SportsProviderConfig
+import com.streamvault.domain.sports.provider.SportsProviderCredentials
+import com.streamvault.domain.sports.provider.SportsProviderStore
+import com.streamvault.data.remote.stremio.StremioAddonUrl
 import com.streamvault.domain.repository.CategoryRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -187,118 +241,194 @@ class BackupManagerImpl @Inject constructor(
     private val m3uClassificationDao: M3uClassificationDao? = null,
     private val programReminderManager: ProgramReminderManager? = null,
     private val searchHistoryDao: SearchHistoryDao? = null,
-    private val pendingBackupRestoreCoordinator: PendingBackupRestoreCoordinator? = null
+    private val pendingBackupRestoreCoordinator: PendingBackupRestoreCoordinator? = null,
+    private val playbackQualityPreferenceDao: PlaybackQualityPreferenceDao? = null,
+    private val stremioAddonDao: StremioAddonDao? = null,
+    private val stremioPlaybackHistoryDao: StremioPlaybackHistoryDao? = null,
+    private val sportsProviderStore: SportsProviderStore? = null,
+    private val liveChannelOrderRepository: LiveChannelOrderRepository? = null,
+    private val legacyCombinedIdentityMigrator: com.streamvault.data.repository.LegacyCombinedIdentityMigrator? = null
 ) : BackupManager {
 
-    override suspend fun exportConfig(uriString: String): com.streamvault.domain.model.Result<Unit> = withContext(Dispatchers.IO) {
-        try {
-            val parentalPinBackup = preferencesRepository.exportParentalPinBackup()
-            val providerEntities = providerDao.getAll().first()
-            
-            // 1. Gather Data
-            val prefs = buildMap<String, String> {
-                put("parentalControlLevel", preferencesRepository.parentalControlLevel.first().toString())
-                put("parentalPinHash", parentalPinBackup?.hash ?: "")
-                put("parentalPinSalt", parentalPinBackup?.saltBase64 ?: "")
-                put("appLanguage", preferencesRepository.appLanguage.first())
-                put("appTimeFormat", preferencesRepository.appTimeFormat.first().storageValue)
-                put("defaultViewMode", preferencesRepository.defaultViewMode.first().orEmpty())
-                put("appLandingDestination", preferencesRepository.appLandingDestination.first().storageValue)
-                put(
-                    "appTopLevelDestinations",
-                    preferencesRepository.appTopLevelDestinations.first().joinToString(",") { it.storageValue }
+    internal suspend fun automaticSyncPreferenceBackup(providerEntities: List<ProviderEntity>): Map<String, String> {
+        val configuration = preferencesRepository.automaticSyncConfiguration?.first() ?: com.streamvault.domain.sync.AutomaticSyncConfiguration()
+        return buildMap {
+            put("automaticSyncDefaults", gson.toJson(configuration.defaults))
+            providerEntities.forEach { provider ->
+                val key = provider.toDomain().toBackupProviderReference().stableIdentityKey()
+                put("automaticSyncProvider_$key", configuration.providers[provider.id]?.let(gson::toJson).orEmpty())
+            }
+        }
+    }
+
+    private suspend fun buildExportPreferences(
+        providerEntities: List<ProviderEntity>,
+        includeSavedLibrary: Boolean
+    ): Map<String, String> {
+        val parentalPinBackup = preferencesRepository.exportParentalPinBackup()
+        return buildMap<String, String> {
+            putAll(automaticSyncPreferenceBackup(providerEntities))
+            put("parentalControlLevel", preferencesRepository.parentalControlLevel.first().toString())
+            put("parentalPinHash", parentalPinBackup?.hash ?: "")
+            put("parentalPinSalt", parentalPinBackup?.saltBase64 ?: "")
+            put("appLanguage", preferencesRepository.appLanguage.first())
+            put("appTimeFormat", preferencesRepository.appTimeFormat.first().storageValue)
+            put("appTheme", preferencesRepository.appTheme.first().storageValue)
+            put("defaultViewMode", preferencesRepository.defaultViewMode.first().orEmpty())
+            put("appLandingDestination", preferencesRepository.appLandingDestination.first().storageValue)
+            put("dontAskProviderSetupAgain", preferencesRepository.dontAskProviderSetupAgain.first().toString())
+            put(
+                "appTopLevelDestinations",
+                preferencesRepository.appTopLevelDestinations.first().joinToString(",") { it.storageValue }
+            )
+            putAll(sportsSourcePreferenceBackup())
+            put(
+                "appHomeDashboardShelves",
+                preferencesRepository.appHomeDashboardShelves.first().joinToString(",") { it.storageValue }
+            )
+            put("remoteShortcutPreferences", gson.toJson(preferencesRepository.remoteShortcutPreferences.first()))
+            put("liveTvCategoryFilters", preferencesRepository.liveTvCategoryFilters.first().joinToString("\n"))
+            put("liveTvQuickFilterVisibility", preferencesRepository.liveTvQuickFilterVisibility.first() ?: "always")
+            put("liveTvChannelMode", preferencesRepository.liveTvChannelMode.first().orEmpty())
+            put("liveTvAutoHideCategories", preferencesRepository.liveTvAutoHideCategories.first().toString())
+            put("showLiveSourceSwitcher", preferencesRepository.showLiveSourceSwitcher.first().toString())
+            put("showFavoritesCategory", preferencesRepository.showFavoritesCategory.first().toString())
+            put("showAllChannelsCategory", preferencesRepository.showAllChannelsCategory.first().toString())
+            put("showRecentChannelsCategory", preferencesRepository.showRecentChannelsCategory.first().toString())
+            put("hideDecorativeLiveRows", preferencesRepository.hideDecorativeLiveRows.first().toString())
+            put("defaultLiveChannelOrder", preferencesRepository.defaultLiveChannelOrder.first().name)
+            put("liveChannelNumberingMode", preferencesRepository.liveChannelNumberingMode.first().name)
+            put("liveChannelGroupingMode", preferencesRepository.liveChannelGroupingMode.first().name)
+            put("groupedChannelLabelMode", preferencesRepository.groupedChannelLabelMode.first().name)
+            put("liveVariantPreferenceMode", preferencesRepository.liveVariantPreferenceMode.first().name)
+            put("vodViewMode", preferencesRepository.vodViewMode.first().orEmpty())
+            put("movieFeaturedMode", preferencesRepository.movieFeaturedMode.first().orEmpty())
+            put("seriesFeaturedMode", preferencesRepository.seriesFeaturedMode.first().orEmpty())
+            put("vodTypeBadgeAsIcon", preferencesRepository.vodTypeBadgeAsIcon.first().toString())
+            put("vodInfiniteScroll", preferencesRepository.vodInfiniteScroll.first().toString())
+            put("vodPortalSearch", preferencesRepository.vodPortalSearch.first().toString())
+            put("showTraktTrendingMovies", preferencesRepository.showTraktTrendingMovies.first().toString())
+            put("showTraktPopularMovies", preferencesRepository.showTraktPopularMovies.first().toString())
+            put("showTraktTrendingSeries", preferencesRepository.showTraktTrendingSeries.first().toString())
+            put("showTraktPopularSeries", preferencesRepository.showTraktPopularSeries.first().toString())
+            put("traktScrobblingEnabled", preferencesRepository.scrobblingEnabled.first().toString())
+            put("traktHistorySyncEnabled", preferencesRepository.historySyncEnabled.first().toString())
+            put("vodCategoryLoadMode", preferencesRepository.vodCategoryLoadMode.first().storageValue)
+            put("vodDuplicateHandlingMode", preferencesRepository.vodDuplicateHandlingMode.first().storageValue)
+            put("vodVariantPreferenceMode", preferencesRepository.vodVariantPreferenceMode.first().storageValue)
+            put("playerMediaSessionEnabled", preferencesRepository.playerMediaSessionEnabled.first().toString())
+            put("playerBackButtonVisibility", preferencesRepository.playerBackButtonVisibility.first().storageValue)
+            put("playerConfirmClosePlayback", preferencesRepository.playerConfirmClosePlayback.first().toString())
+            put("playerFastRetryOnTransientFailures", preferencesRepository.playerFastRetryOnTransientFailures.first().toString())
+            put("playerAudioDecoderMode", preferencesRepository.playerAudioDecoderMode.first().name)
+            put("playerVideoDecoderMode", preferencesRepository.playerVideoDecoderMode.first().name)
+            put("playerPlaybackBufferMode", preferencesRepository.playerPlaybackBufferMode.first().name)
+            put("playerAudioOutputPreference", preferencesRepository.playerAudioOutputPreference.first().name)
+            put("playerCompatibilityMemoryEnabled", preferencesRepository.playerCompatibilityMemoryEnabled.first().toString())
+            put("playerSurfaceMode", preferencesRepository.playerSurfaceMode.first().name)
+            put("playerLiveStreamFormatMode", preferencesRepository.playerLiveStreamFormatMode.first().name)
+            put("playerVodHttpProtocolMode", preferencesRepository.playerVodHttpProtocolMode.first().name)
+            put("playerPlaybackSpeed", preferencesRepository.playerPlaybackSpeed.first().toString())
+            put("playerExternalPlaybackMode", preferencesRepository.playerExternalPlaybackMode.first().storageValue)
+            put("playerAudioVideoSyncEnabled", preferencesRepository.playerAudioVideoSyncEnabled.first().toString())
+            put("playerAudioVideoOffsetMs", preferencesRepository.playerAudioVideoOffsetMs.first().toString())
+            put("playerMuted", preferencesRepository.playerMuted.first().toString())
+            put("multiViewPerformanceMode", preferencesRepository.multiViewPerformanceMode.first().orEmpty())
+            put("multiViewCenterTwoSlotLayout", preferencesRepository.multiViewCenterTwoSlotLayout.first().toString())
+            put("multiViewRespectProviderConnectionLimit", preferencesRepository.multiViewRespectProviderConnectionLimit.first().toString())
+            put("preferredAudioLanguage", preferencesRepository.preferredAudioLanguage.first() ?: "auto")
+            put(
+                "playerVodTrackPreferences",
+                gson.toJson(
+                    (preferencesRepository.globalVodTrackPreferences ?: flowOf(null)).first()
+                        ?: VodTrackPreferences()
                 )
-                put(
-                    "appHomeDashboardShelves",
-                    preferencesRepository.appHomeDashboardShelves.first().joinToString(",") { it.storageValue }
-                )
-                put("remoteShortcutPreferences", gson.toJson(preferencesRepository.remoteShortcutPreferences.first()))
-                put("liveTvCategoryFilters", preferencesRepository.liveTvCategoryFilters.first().joinToString("\n"))
-                put("liveTvQuickFilterVisibility", preferencesRepository.liveTvQuickFilterVisibility.first() ?: "always")
-                put("liveTvChannelMode", preferencesRepository.liveTvChannelMode.first().orEmpty())
-                put("showLiveSourceSwitcher", preferencesRepository.showLiveSourceSwitcher.first().toString())
-                put("showFavoritesCategory", preferencesRepository.showFavoritesCategory.first().toString())
-                put("showAllChannelsCategory", preferencesRepository.showAllChannelsCategory.first().toString())
-                put("showRecentChannelsCategory", preferencesRepository.showRecentChannelsCategory.first().toString())
-                put("hideDecorativeLiveRows", preferencesRepository.hideDecorativeLiveRows.first().toString())
-                put("liveChannelNumberingMode", preferencesRepository.liveChannelNumberingMode.first().name)
-                put("liveChannelGroupingMode", preferencesRepository.liveChannelGroupingMode.first().name)
-                put("groupedChannelLabelMode", preferencesRepository.groupedChannelLabelMode.first().name)
-                put("liveVariantPreferenceMode", preferencesRepository.liveVariantPreferenceMode.first().name)
-                put("vodViewMode", preferencesRepository.vodViewMode.first().orEmpty())
-                put("vodInfiniteScroll", preferencesRepository.vodInfiniteScroll.first().toString())
-                put("vodCategoryLoadMode", preferencesRepository.vodCategoryLoadMode.first().storageValue)
-                put("vodDuplicateHandlingMode", preferencesRepository.vodDuplicateHandlingMode.first().storageValue)
-                put("vodVariantPreferenceMode", preferencesRepository.vodVariantPreferenceMode.first().storageValue)
-                put("playerMediaSessionEnabled", preferencesRepository.playerMediaSessionEnabled.first().toString())
-                put("playerFastRetryOnTransientFailures", preferencesRepository.playerFastRetryOnTransientFailures.first().toString())
-                put("playerAudioDecoderMode", preferencesRepository.playerAudioDecoderMode.first().name)
-                put("playerVideoDecoderMode", preferencesRepository.playerVideoDecoderMode.first().name)
-                put("playerPlaybackBufferMode", preferencesRepository.playerPlaybackBufferMode.first().name)
-                put("playerAudioOutputPreference", preferencesRepository.playerAudioOutputPreference.first().name)
-                put("playerCompatibilityMemoryEnabled", preferencesRepository.playerCompatibilityMemoryEnabled.first().toString())
-                put("playerSurfaceMode", preferencesRepository.playerSurfaceMode.first().name)
-                put("playerLiveStreamFormatMode", preferencesRepository.playerLiveStreamFormatMode.first().name)
-                put("playerVodHttpProtocolMode", preferencesRepository.playerVodHttpProtocolMode.first().name)
-                put("playerPlaybackSpeed", preferencesRepository.playerPlaybackSpeed.first().toString())
-                put("playerExternalPlaybackMode", preferencesRepository.playerExternalPlaybackMode.first().storageValue)
-                put("playerAudioVideoSyncEnabled", preferencesRepository.playerAudioVideoSyncEnabled.first().toString())
-                put("playerAudioVideoOffsetMs", preferencesRepository.playerAudioVideoOffsetMs.first().toString())
-                put("playerMuted", preferencesRepository.playerMuted.first().toString())
-                put("multiViewPerformanceMode", preferencesRepository.multiViewPerformanceMode.first().orEmpty())
-                put("multiViewCenterTwoSlotLayout", preferencesRepository.multiViewCenterTwoSlotLayout.first().toString())
-                put("multiViewRespectProviderConnectionLimit", preferencesRepository.multiViewRespectProviderConnectionLimit.first().toString())
-                put("preferredAudioLanguage", preferencesRepository.preferredAudioLanguage.first() ?: "auto")
-                put("playerSubtitleTextScale", preferencesRepository.playerSubtitleTextScale.first().toString())
-                put("playerSubtitleTextColor", preferencesRepository.playerSubtitleTextColor.first().toString())
-                put("playerSubtitleBackgroundColor", preferencesRepository.playerSubtitleBackgroundColor.first().toString())
-                put("playerLiveTranslationEnabled", preferencesRepository.playerLiveTranslationEnabled.first().toString())
-                put("playerLiveTranslationEndpoint", preferencesRepository.playerLiveTranslationEndpoint.first())
-                put("playerControlsTimeoutSeconds", preferencesRepository.playerControlsTimeoutSeconds.first().toString())
-                put("playerLiveOverlayTimeoutSeconds", preferencesRepository.playerLiveOverlayTimeoutSeconds.first().toString())
-                put("playerNoticeTimeoutSeconds", preferencesRepository.playerNoticeTimeoutSeconds.first().toString())
-                put("playerDiagnosticsTimeoutSeconds", preferencesRepository.playerDiagnosticsTimeoutSeconds.first().toString())
-                put("playerWifiMaxVideoHeight", (preferencesRepository.playerWifiMaxVideoHeight.first() ?: 0).toString())
-                put("playerEthernetMaxVideoHeight", (preferencesRepository.playerEthernetMaxVideoHeight.first() ?: 0).toString())
-                put("playerTimeshiftEnabled", preferencesRepository.playerTimeshiftEnabled.first().toString())
-                put("playerTimeshiftDepthMinutes", preferencesRepository.playerTimeshiftDepthMinutes.first().toString())
-                put("playerTimeshiftBackend", preferencesRepository.playerTimeshiftBackend.first().name)
-                put("defaultStopPlaybackTimerMinutes", preferencesRepository.defaultStopPlaybackTimerMinutes.first().toString())
-                put("defaultIdleStandbyTimerMinutes", preferencesRepository.defaultIdleStandbyTimerMinutes.first().toString())
-                put("preventStandbyDuringPlayback", preferencesRepository.preventStandbyDuringPlayback.first().toString())
-                put("zapAutoRevert", preferencesRepository.zapAutoRevert.first().toString())
-                put("autoPlayNextEpisode", preferencesRepository.autoPlayNextEpisode.first().toString())
-                put("autoCheckAppUpdates", preferencesRepository.autoCheckAppUpdates.first().toString())
-                put("autoDownloadAppUpdates", preferencesRepository.autoDownloadAppUpdates.first().toString())
-                put("recordingWifiOnly", preferencesRepository.recordingWifiOnly.first().toString())
-                put("recordingPaddingBeforeMinutes", preferencesRepository.recordingPaddingBeforeMinutes.first().toString())
-                put("recordingPaddingAfterMinutes", preferencesRepository.recordingPaddingAfterMinutes.first().toString())
-                put("maxConcurrentStreams", preferencesRepository.maxConcurrentStreams.first().toString())
-                put("isIncognitoMode", preferencesRepository.isIncognitoMode.first().toString())
-                put("useXtreamTextClassification", preferencesRepository.useXtreamTextClassification.first().toString())
-                put("xtreamBase64TextCompatibility", preferencesRepository.xtreamBase64TextCompatibility.first().toString())
-                put("guideDensity", preferencesRepository.guideDensity.first() ?: "")
-                put("guideChannelMode", preferencesRepository.guideChannelMode.first() ?: "")
-                put("guideDefaultCategoryId", (preferencesRepository.guideDefaultCategoryId.first() ?: 0L).toString())
-                put("guideFavoritesOnly", preferencesRepository.guideFavoritesOnly.first().toString())
-                put("guideScheduledOnly", preferencesRepository.guideScheduledOnly.first().toString())
-                put("guideAnchorTime", (preferencesRepository.guideAnchorTime.first() ?: 0L).toString())
-                put("lastActiveProviderId", (preferencesRepository.lastActiveProviderId.first() ?: -1L).toString())
-                put("promotedLiveGroupIds", preferencesRepository.promotedLiveGroupIds.first().sorted().joinToString(","))
-                // D13 — hidden channels + hidden categories per provider (per ContentType for cats)
-                providerEntities.forEach { provider ->
-                    val hiddenChan = preferencesRepository.getHiddenChannelIds(provider.id).first()
-                    if (hiddenChan.isNotEmpty()) {
-                        put("hiddenChannels_${provider.id}", hiddenChan.sorted().joinToString(","))
-                    }
-                    ContentType.entries.forEach { type ->
-                        val hiddenCat = preferencesRepository.getHiddenCategoryIds(provider.id, type).first()
-                        if (hiddenCat.isNotEmpty()) {
-                            put("hiddenCategories_${provider.id}_${type.name}", hiddenCat.sorted().joinToString(","))
-                        }
+            )
+            put("playerSubtitleTextScale", preferencesRepository.playerSubtitleTextScale.first().toString())
+            put("playerSubtitleTextColor", preferencesRepository.playerSubtitleTextColor.first().toString())
+            put("playerSubtitleBackgroundColor", preferencesRepository.playerSubtitleBackgroundColor.first().toString())
+            put("pinnedSubtitleLanguages", preferencesRepository.pinnedSubtitleLanguages.first().joinToString("\n"))
+            put("playerLiveTranslationEnabled", preferencesRepository.playerLiveTranslationEnabled.first().toString())
+            put("playerLiveTranslationEndpoint", preferencesRepository.playerLiveTranslationEndpoint.first())
+            put("m3uCatchUpQueryFormat", preferencesRepository.m3uCatchUpQueryFormat.first())
+            put("playerControlsTimeoutSeconds", preferencesRepository.playerControlsTimeoutSeconds.first().toString())
+            put("playerLiveOverlayTimeoutSeconds", preferencesRepository.playerLiveOverlayTimeoutSeconds.first().toString())
+            put("playerLiveClockEnabled", preferencesRepository.playerLiveClockEnabled.first().toString())
+            put("playerLiveClockPosition", preferencesRepository.playerLiveClockPosition.first().storageValue)
+            put("playerLiveClockSize", preferencesRepository.playerLiveClockSize.first().storageValue)
+            put("playerLiveClockFont", preferencesRepository.playerLiveClockFont.first().storageValue)
+            put("playerNoticeTimeoutSeconds", preferencesRepository.playerNoticeTimeoutSeconds.first().toString())
+            put("playerDiagnosticsTimeoutSeconds", preferencesRepository.playerDiagnosticsTimeoutSeconds.first().toString())
+            put("playerWifiMaxVideoHeight", (preferencesRepository.playerWifiMaxVideoHeight.first() ?: 0).toString())
+            put("playerEthernetMaxVideoHeight", (preferencesRepository.playerEthernetMaxVideoHeight.first() ?: 0).toString())
+            put("playbackQualityPreferences", gson.toJson(preferencesRepository.playbackQualityPreferences.first()))
+            put("playerTimeshiftEnabled", preferencesRepository.playerTimeshiftEnabled.first().toString())
+            put("playerTimeshiftDepthMinutes", preferencesRepository.playerTimeshiftDepthMinutes.first().toString())
+            put("playerTimeshiftBackend", preferencesRepository.playerTimeshiftBackend.first().name)
+            put("defaultStopPlaybackTimerMinutes", preferencesRepository.defaultStopPlaybackTimerMinutes.first().toString())
+            put("defaultIdleStandbyTimerMinutes", preferencesRepository.defaultIdleStandbyTimerMinutes.first().toString())
+            put("playerRefreshRateMatchingEnabled", preferencesRepository.playerRefreshRateMatchingEnabled.first().toString())
+            put("preventStandbyDuringPlayback", preferencesRepository.preventStandbyDuringPlayback.first().toString())
+            put("zapAutoRevert", preferencesRepository.zapAutoRevert.first().toString())
+            put("autoPlayNextEpisode", preferencesRepository.autoPlayNextEpisode.first().toString())
+            put("autoCheckAppUpdates", preferencesRepository.autoCheckAppUpdates.first().toString())
+            put("autoDownloadAppUpdates", preferencesRepository.autoDownloadAppUpdates.first().toString())
+            put("recordingWifiOnly", preferencesRepository.recordingWifiOnly.first().toString())
+            put("recordingPaddingBeforeMinutes", preferencesRepository.recordingPaddingBeforeMinutes.first().toString())
+            put("recordingPaddingAfterMinutes", preferencesRepository.recordingPaddingAfterMinutes.first().toString())
+            put("maxConcurrentStreams", preferencesRepository.maxConcurrentStreams.first().toString())
+            put("isIncognitoMode", preferencesRepository.isIncognitoMode.first().toString())
+            put("hideStremioAddons", preferencesRepository.hideStremioAddons.first().toString())
+            put("useXtreamTextClassification", preferencesRepository.useXtreamTextClassification.first().toString())
+            put("xtreamBase64TextCompatibility", preferencesRepository.xtreamBase64TextCompatibility.first().toString())
+            put("guideDensity", preferencesRepository.guideDensity.first() ?: "")
+            put("guideChannelMode", preferencesRepository.guideChannelMode.first() ?: "")
+            put("guideDefaultCategoryId", (preferencesRepository.guideDefaultCategoryId.first() ?: 0L).toString())
+            put("guideFavoritesOnly", preferencesRepository.guideFavoritesOnly.first().toString())
+            put("guideScheduledOnly", preferencesRepository.guideScheduledOnly.first().toString())
+            put("guideAnchorTime", (preferencesRepository.guideAnchorTime.first() ?: 0L).toString())
+            put("lastActiveProviderId", (preferencesRepository.lastActiveProviderId.first() ?: -1L).toString())
+            put("promotedLiveGroupIds", preferencesRepository.promotedLiveGroupIds.first().sorted().joinToString(","))
+            // D13 — hidden channels + hidden categories per provider (per ContentType for cats)
+            providerEntities.forEach { provider ->
+                val hiddenChan = if (includeSavedLibrary) preferencesRepository.getHiddenChannelIds(provider.id).first() else emptySet()
+                if (hiddenChan.isNotEmpty()) {
+                    put("hiddenChannels_${provider.id}", hiddenChan.sorted().joinToString(","))
+                }
+                ContentType.entries.forEach { type ->
+                    val hiddenCat = preferencesRepository.getHiddenCategoryIds(provider.id, type).first()
+                    if (hiddenCat.isNotEmpty()) {
+                        put("hiddenCategories_${provider.id}_${type.name}", hiddenCat.sorted().joinToString(","))
                     }
                 }
             }
+        }
+    }
+
+
+    suspend fun exportConfig(uriString: String): Result<Unit> = exportConfig(uriString, BackupExportPlan())
+
+    override suspend fun exportConfig(uriString: String, plan: BackupExportPlan): Result<Unit> = withContext(Dispatchers.IO) {
+        require(plan.hasSections)
+        try {
+            legacyCombinedIdentityMigrator?.migrate()
+            val needsProviders = plan.exportPreferences || plan.exportProviders || plan.exportSavedLibrary ||
+                plan.exportPlaybackHistory || plan.exportMultiViewPresets || plan.exportRecordingSchedules
+            val providerEntities = if (needsProviders) providerDao.getAll().first() else emptyList()
+            val sportsStore = sportsProviderStore.takeIf { plan.exportProviders }
+            val sportsProviderConfigs = sportsStore?.configurations()
+            val sportsProviderCredentials = sportsProviderConfigs.orEmpty().mapNotNull { config ->
+                sportsStore?.credentials(config.instanceId)?.let { credentials ->
+                    SportsProviderCredentialsBackup(
+                        instanceId = config.instanceId,
+                        secret = credentials.secret,
+                        username = credentials.username
+                    )
+                }
+            }
+
+            // 1. Gather Data
+            val prefs = if (plan.exportPreferences) buildExportPreferences(providerEntities, plan.exportSavedLibrary) else emptyMap()
 
             val sourceProviders = providerEntities.mapNotNull { entity ->
                 providerSnapshotRepository?.getSnapshot(entity.id)?.toLegacyProvider()
@@ -315,15 +445,15 @@ class BackupManagerImpl @Inject constructor(
                     stalkerTransportConsentAt = 0L
                 )
             }
-            val combinedM3uProfiles = buildCombinedM3uProfileBackups(providers)
-            val activeLiveSource = buildActiveLiveSourceBackup(providers)
+            val combinedM3uProfiles = if (plan.exportProviders) buildCombinedM3uProfileBackups(providers) else null
+            val activeLiveSource = if (plan.exportProviders) buildActiveLiveSourceBackup(providers) else null
             if (sourceProviders.size != providerEntities.size) {
                 return@withContext com.streamvault.domain.model.Result.error(
                     "Cannot export backup because one or more providers have no typed configuration snapshot"
                 )
             }
-            val providerCredentials = sourceProviders.mapNotNull { it.toBackupCredentials() }
-            val providerSnapshots = providers.map { provider ->
+            val providerCredentials = sourceProviders.takeIf { plan.exportProviders }.orEmpty().mapNotNull { it.toBackupCredentials() }
+            val providerSnapshots = providers.takeIf { plan.exportProviders }.orEmpty().map { provider ->
                 val configuration = when (val config = provider.toTypedConfiguration()) {
                     is com.streamvault.domain.model.XtreamConfig -> config.copy(password = "")
                     is com.streamvault.domain.model.M3uConfig -> config
@@ -350,13 +480,13 @@ class BackupManagerImpl @Inject constructor(
             val providersById = providers.associateBy { it.id }
 
             // Gather all favorites across all types
-            val liveFavs = providerIds.flatMap { providerId ->
+            val liveFavs = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 favoriteDao.getAllByType(providerId, "LIVE").first().map { it.toDomain() }
             }
-            val movieFavs = providerIds.flatMap { providerId ->
+            val movieFavs = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 favoriteDao.getAllByType(providerId, "MOVIE").first().map { it.toDomain() }
             }
-            val seriesFavs = providerIds.flatMap { providerId ->
+            val seriesFavs = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 favoriteDao.getAllByType(providerId, "SERIES").first().map { it.toDomain() }
             }
             val allFavorites = (liveFavs + movieFavs + seriesFavs).map { favorite ->
@@ -372,23 +502,23 @@ class BackupManagerImpl @Inject constructor(
             }
 
             // Gather all custom groups
-            val liveGroups = providerIds.flatMap { providerId ->
+            val liveGroups = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 virtualGroupDao.getByType(providerId, "LIVE").first().map { it.toDomain() }
             }
-            val movieGroups = providerIds.flatMap { providerId ->
+            val movieGroups = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 virtualGroupDao.getByType(providerId, "MOVIE").first().map { it.toDomain() }
             }
-            val seriesGroups = providerIds.flatMap { providerId ->
+            val seriesGroups = providerIds.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { providerId ->
                 virtualGroupDao.getByType(providerId, "SERIES").first().map { it.toDomain() }
             }
             val allGroups = liveGroups + movieGroups + seriesGroups
 
-            val playbackHistory = playbackHistoryDao.getAllSync().map { it.toDomain() }
+            val playbackHistory = (if (plan.exportPlaybackHistory) playbackHistoryDao.getAllSync() else emptyList()).map { it.toDomain() }
                 .map { history -> history.withPortableIdentity(channelDao, movieDao, seriesDao, episodeDao) }
             val multiViewPresets = mapOf(
-                "preset_1" to preferencesRepository.getMultiViewPreset(0).first(),
-                "preset_2" to preferencesRepository.getMultiViewPreset(1).first(),
-                "preset_3" to preferencesRepository.getMultiViewPreset(2).first()
+                "preset_1" to if (!plan.exportMultiViewPresets || providers.isEmpty()) emptyList() else preferencesRepository.getMultiViewPreset(0).first(),
+                "preset_2" to if (!plan.exportMultiViewPresets || providers.isEmpty()) emptyList() else preferencesRepository.getMultiViewPreset(1).first(),
+                "preset_3" to if (!plan.exportMultiViewPresets || providers.isEmpty()) emptyList() else preferencesRepository.getMultiViewPreset(2).first()
             )
             val portableMultiViewPresets = multiViewPresets.mapValues { (_, channelIds) ->
                 channelIds.mapNotNull { channelId ->
@@ -412,7 +542,7 @@ class BackupManagerImpl @Inject constructor(
                     "Cannot export split-screen presets because one or more channels are not synced"
                 )
             }
-            val protectedCategories = providers.flatMap { provider ->
+            val protectedCategories = providers.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { provider ->
                 categoryRepository.getCategories(provider.id).first()
                     .filter { it.isUserProtected }
                     .map { category ->
@@ -427,7 +557,7 @@ class BackupManagerImpl @Inject constructor(
                         )
                     }
             }
-            val providerEpgAssignments = if (providerEpgSourceDao != null && epgSourceDao != null) {
+            val providerEpgAssignments = if (plan.exportProviders && providerEpgSourceDao != null && epgSourceDao != null) {
                 providers.flatMap { provider ->
                     providerEpgSourceDao.getForProviderSync(provider.id).map { assignment ->
                         val source = epgSourceDao.getById(assignment.epgSourceId)
@@ -445,7 +575,7 @@ class BackupManagerImpl @Inject constructor(
             } else {
                 null
             }
-            val manualEpgMappings = if (channelEpgMappingDao != null && epgSourceDao != null) {
+            val manualEpgMappings = if (plan.exportSavedLibrary && channelEpgMappingDao != null && epgSourceDao != null) {
                 providers.flatMap { provider ->
                     channelEpgMappingDao.getForProvider(provider.id)
                         .filter { it.isManualOverride }
@@ -481,7 +611,7 @@ class BackupManagerImpl @Inject constructor(
             } else {
                 null
             }
-            val m3uClassificationOverrides = if (m3uClassificationDao != null) {
+            val m3uClassificationOverrides = if (plan.exportProviders && m3uClassificationDao != null) {
                 providers.filter { it.type == ProviderType.M3U }.flatMap { provider ->
                     m3uClassificationDao.getOverrides(provider.id).map { override ->
                         M3uClassificationOverrideBackup(
@@ -501,7 +631,7 @@ class BackupManagerImpl @Inject constructor(
             } else {
                 null
             }
-            val m3uClassificationRules = if (m3uClassificationDao != null) {
+            val m3uClassificationRules = if (plan.exportProviders && m3uClassificationDao != null) {
                 providers.filter { it.type == ProviderType.M3U }.flatMap { provider ->
                     m3uClassificationDao.getCategoryRules(provider.id).map { rule ->
                         M3uClassificationRuleBackup(
@@ -514,7 +644,7 @@ class BackupManagerImpl @Inject constructor(
             } else {
                 null
             }
-            val programReminders = programReminderManager?.observeUpcomingReminders()?.first()
+            val programReminders = programReminderManager.takeIf { plan.exportProviders }?.observeUpcomingReminders()?.first()
                 ?.filter { it.programStartTime > System.currentTimeMillis() && !it.isDismissed }
                 ?.map { reminder ->
                     val provider = providersById[reminder.providerId]
@@ -530,7 +660,7 @@ class BackupManagerImpl @Inject constructor(
                         leadTimeMinutes = reminder.leadTimeMinutes
                     )
                 }
-            val scheduledRecordings = recordingManager.observeRecordingItems().first()
+            val scheduledRecordings = (if (plan.exportRecordingSchedules) recordingManager.observeRecordingItems().first() else emptyList())
                 .filter { it.status == RecordingStatus.SCHEDULED && it.scheduledEndMs > System.currentTimeMillis() }
                 .mapNotNull { item ->
                     val provider = providersById[item.providerId]
@@ -548,14 +678,22 @@ class BackupManagerImpl @Inject constructor(
                     legacy.copy(channel = channel.toPortableContentReference(provider.toBackupProviderReference()))
                 }
                 .normalizedRecurringBackups()
-            val recordingStorage = recordingManager.observeStorageState().first().let { storage ->
+            val recordingStorage = if (!plan.exportRecordingSchedules) null else recordingManager.observeStorageState().first().let { storage ->
                 RecordingStorageBackup(
                     fileNamePattern = storage.fileNamePattern,
                     retentionDays = storage.retentionDays,
                     maxSimultaneousRecordings = storage.maxSimultaneousRecordings
                 )
             }
-            val portableProviderPreferences = buildPortableProviderPreferences(providers)
+            val portableProviderPreferences = if (plan.exportPreferences) {
+                buildPortableProviderPreferences(providers, includeSavedLibrary = plan.exportSavedLibrary)
+            } else {
+                val unresolved = mutableListOf<String>()
+                PortableProviderPreferencesBackup(
+                    hiddenChannels = if (plan.exportSavedLibrary) buildPortableHiddenChannels(providers, unresolved) else emptyList(),
+                    unresolvedReferences = unresolved
+                )
+            }
             if (portableProviderPreferences.unresolvedReferences.isNotEmpty()) {
                 return@withContext com.streamvault.domain.model.Result.error(
                     "Cannot export provider-scoped settings: ${portableProviderPreferences.unresolvedReferences.first()}"
@@ -604,7 +742,8 @@ class BackupManagerImpl @Inject constructor(
                     icon = group.iconEmoji,
                     position = group.position,
                     createdAt = group.createdAt,
-                    members = members
+                    members = members,
+                    identityKey = group.identityKey
                 )
             }
             val portablePlaybackHistory = playbackHistory.mapNotNull { history ->
@@ -627,7 +766,7 @@ class BackupManagerImpl @Inject constructor(
                     "Cannot export Playback History: ${playbackHistory.size - portablePlaybackHistory.size} item(s) lack portable catalog identity"
                 )
             }
-            val portableProtectedContent = providers.flatMap { provider ->
+            val portableProtectedContent = providers.takeIf { plan.exportSavedLibrary }.orEmpty().flatMap { provider ->
                 val reference = provider.toBackupProviderReference()
                 val providerSeries = seriesDao.getByProviderSync(provider.id)
                 val seriesByLocalId = providerSeries.associateBy { it.id }
@@ -748,7 +887,7 @@ class BackupManagerImpl @Inject constructor(
                     }
                 )
             }
-            val portableSearchHistory = searchHistoryDao?.getAllSync()?.map { history ->
+            val portableSearchHistory = searchHistoryDao.takeIf { plan.exportPreferences }?.getAllSync()?.map { history ->
                 val providerReference = if (history.providerId == 0L) {
                     null
                 } else {
@@ -768,20 +907,22 @@ class BackupManagerImpl @Inject constructor(
 
             val backupData = BackupData(
                 version = CURRENT_BACKUP_VERSION,
-                preferences = prefs,
+                preferences = prefs.takeIf { plan.exportPreferences },
                 providers = null,
-                providerSnapshots = providerSnapshots,
+                providerSnapshots = providerSnapshots.takeIf { plan.exportProviders },
                 favorites = null,
                 virtualGroups = null,
                 playbackHistory = null,
                 multiViewPresets = null,
-                portableMultiViewPresets = portableMultiViewPresets,
-                protectedCategories = protectedCategories,
-                scheduledRecordings = scheduledRecordings,
-                portableProviderPreferences = portableProviderPreferences,
+                portableMultiViewPresets = portableMultiViewPresets.takeIf { plan.exportMultiViewPresets },
+                protectedCategories = protectedCategories.takeIf { plan.exportSavedLibrary },
+                scheduledRecordings = scheduledRecordings.takeIf { plan.exportRecordingSchedules },
+                portableProviderPreferences = portableProviderPreferences.takeIf { plan.exportPreferences },
                 recordingStorage = recordingStorage,
                 providerCredentials = providerCredentials.takeIf { it.isNotEmpty() },
-                epgSources = epgSourceDao?.getAllSync()?.map { it.toDomain() },
+                sportsProviders = sportsProviderConfigs?.map(SportsProviderConfig::toBackup),
+                sportsProviderCredentials = sportsProviderCredentials.takeIf { it.isNotEmpty() },
+                epgSources = epgSourceDao.takeIf { plan.exportProviders }?.getAllSync()?.map { it.toDomain() },
                 providerEpgAssignments = providerEpgAssignments,
                 manualEpgMappings = null,
                 m3uClassificationOverrides = m3uClassificationOverrides,
@@ -789,16 +930,18 @@ class BackupManagerImpl @Inject constructor(
                 programReminders = programReminders,
                 combinedM3uProfiles = combinedM3uProfiles,
                 activeLiveSource = activeLiveSource,
-                portableFavorites = portableFavorites,
-                portableCustomGroups = portableCustomGroups,
-                portablePlaybackHistory = portablePlaybackHistory,
-                portableProtectedContent = portableProtectedContent,
+                portableFavorites = portableFavorites.takeIf { plan.exportSavedLibrary },
+                portableCustomGroups = portableCustomGroups.takeIf { plan.exportSavedLibrary },
+                portablePlaybackHistory = portablePlaybackHistory.takeIf { plan.exportPlaybackHistory },
+                portableProtectedContent = portableProtectedContent.takeIf { plan.exportSavedLibrary },
                 portableSearchHistory = portableSearchHistory,
-                portableHiddenContent = portableHiddenContent,
-                portableContentPreferences = portableContentPreferences,
-                portableVariantChoices = portableVariantChoices,
-                portableManualEpgMappings = portableManualEpgMappings,
-                portableMultiViewPresetsV14 = portableMultiViewPresetsV14
+                portableHiddenContent = portableHiddenContent.takeIf { plan.exportSavedLibrary },
+                portableContentPreferences = portableContentPreferences.takeIf { plan.exportPreferences },
+                portableVariantChoices = portableVariantChoices.takeIf { plan.exportPreferences },
+                portableManualEpgMappings = portableManualEpgMappings.takeIf { plan.exportSavedLibrary },
+                portableMultiViewPresetsV14 = portableMultiViewPresetsV14.takeIf { plan.exportMultiViewPresets },
+                stremioAddons = stremioAddonDao.takeIf { plan.exportStremioAddons }?.getAll()?.map(StremioAddonEntity::toBackup),
+                stremioPlaybackHistory = stremioPlaybackHistoryDao.takeIf { plan.exportPlaybackHistory }?.getAll()?.map(StremioPlaybackHistoryEntity::toBackup)
             )
 
             // Compute checksum over the data without checksum field
@@ -862,6 +1005,15 @@ class BackupManagerImpl @Inject constructor(
                 }
             }
             val existingHistory = playbackHistoryDao.getAllSync()
+            val existingStremioAddonUrls = stremioAddonDao?.getAll()
+                ?.mapTo(hashSetOf()) { it.installUrl }
+                .orEmpty()
+            val existingStremioHistoryKeys = stremioPlaybackHistoryDao?.getAll()
+                ?.mapTo(hashSetOf()) { it.contentKey }
+                .orEmpty()
+            val existingSportsProviderIds = sportsProviderStore?.configurations()
+                ?.mapTo(hashSetOf()) { it.instanceId }
+                .orEmpty()
             val existingProtectedCategories = existingProviders.flatMap { provider ->
                 categoryRepository.getCategories(provider.id).first()
                     .filter { it.isUserProtected }
@@ -896,35 +1048,96 @@ class BackupManagerImpl @Inject constructor(
                 SavedHistoryConflictKey(
                     providerId = history.providerId,
                     contentType = history.contentType,
-                    remoteContentId = domainHistory.remoteContentId ?: "legacy:${history.contentId}"
+                    remoteContentId = domainHistory.remoteContentId ?: "legacy:${history.contentId}",
+                    parentRemoteContentId = domainHistory.remoteSeriesId
                 )
             }.toHashSet()
+            fun hasHistoryConflict(incoming: SavedHistoryConflictKey): Boolean = historyKeys.any { existing ->
+                existing.providerId == incoming.providerId &&
+                    existing.contentType == incoming.contentType &&
+                    existing.remoteContentId == incoming.remoteContentId &&
+                    (incoming.parentRemoteContentId == null ||
+                        existing.parentRemoteContentId == null ||
+                        existing.parentRemoteContentId == incoming.parentRemoteContentId)
+            }
             val protectedCategoryKeys = existingProtectedCategories.mapTo(hashSetOf()) { (provider, name, type) ->
                 Triple(provider.id, name, type)
             }
-            val providerConflicts = backupData.providers.orEmpty().count { it.backupIdentity() in providersByIdentity }
-            val groupConflicts = backupData.virtualGroups.orEmpty().count { group ->
-                val targetProviderId = backupProviderIdMap[group.providerId] ?: return@count false
-                SavedGroupConflictKey(targetProviderId, group.name.lowercase(), group.contentType) in groupKeys
-            }
-            val favoriteConflicts = backupData.favorites.orEmpty().count {
-                val targetProviderId = backupProviderIdMap[it.providerId] ?: return@count false
-                SavedFavoriteConflictKey(
-                    providerId = targetProviderId,
-                    contentType = it.contentType,
-                    remoteContentId = it.remoteContentId ?: "legacy:${it.contentId}",
-                    group = it.groupId?.let { groupId ->
-                        backupData.virtualGroups.orEmpty().firstOrNull { group -> group.id == groupId }?.name?.lowercase()
+            val portableFavoriteItems = buildList<Pair<PortableFavoriteBackup, String?>> {
+                backupData.portableFavorites.orEmpty().forEach { favorite ->
+                    add(favorite to null)
+                }
+                backupData.portableCustomGroups.orEmpty().forEach { group ->
+                    group.members.forEach { favorite ->
+                        add(favorite to group.name.lowercase())
                     }
-                ) in favoriteKeys
+                }
             }
-            val historyConflicts = backupData.playbackHistory.orEmpty().count {
-                val targetProviderId = backupProviderIdMap[it.providerId] ?: return@count false
-                SavedHistoryConflictKey(
-                    providerId = targetProviderId,
-                    contentType = it.contentType,
-                    remoteContentId = it.remoteContentId ?: "legacy:${it.contentId}"
-                ) in historyKeys
+            val providerConflicts = backupData.providers.orEmpty().count { it.backupIdentity() in providersByIdentity }
+            val sportsProviderConflicts = backupData.sportsProviders.orEmpty().count {
+                it.instanceId in existingSportsProviderIds
+            }
+            val groupConflicts = if (backupData.portableCustomGroups != null) {
+                backupData.portableCustomGroups.orEmpty().count { group ->
+                    val targetProviderId = existingProviders.findUnambiguousPortableProvider(group.provider)?.id
+                        ?: return@count false
+                    SavedGroupConflictKey(targetProviderId, group.name.lowercase(), group.contentType) in groupKeys
+                }
+            } else {
+                backupData.virtualGroups.orEmpty().count { group ->
+                    val targetProviderId = backupProviderIdMap[group.providerId] ?: return@count false
+                    SavedGroupConflictKey(targetProviderId, group.name.lowercase(), group.contentType) in groupKeys
+                }
+            }
+            val favoriteConflicts = if (
+                backupData.portableFavorites != null || backupData.portableCustomGroups != null
+            ) {
+                portableFavoriteItems.count { (favorite, groupName) ->
+                    val targetProviderId = existingProviders
+                        .findUnambiguousPortableProvider(favorite.content.provider)
+                        ?.id ?: return@count false
+                    SavedFavoriteConflictKey(
+                        providerId = targetProviderId,
+                        contentType = favorite.content.contentType,
+                        remoteContentId = favorite.content.remoteContentId,
+                        group = groupName
+                    ) in favoriteKeys
+                }
+            } else {
+                backupData.favorites.orEmpty().count {
+                    val targetProviderId = backupProviderIdMap[it.providerId] ?: return@count false
+                    SavedFavoriteConflictKey(
+                        providerId = targetProviderId,
+                        contentType = it.contentType,
+                        remoteContentId = it.remoteContentId ?: "legacy:${it.contentId}",
+                        group = it.groupId?.let { groupId ->
+                            backupData.virtualGroups.orEmpty().firstOrNull { group -> group.id == groupId }?.name?.lowercase()
+                        }
+                    ) in favoriteKeys
+                }
+            }
+            val historyConflicts = if (backupData.portablePlaybackHistory != null) {
+                backupData.portablePlaybackHistory.orEmpty().count { history ->
+                    val targetProviderId = existingProviders
+                        .findUnambiguousPortableProvider(history.content.provider)
+                        ?.id ?: return@count false
+                    SavedHistoryConflictKey(
+                        providerId = targetProviderId,
+                        contentType = history.content.contentType,
+                        remoteContentId = history.content.remoteContentId,
+                        parentRemoteContentId = history.content.parentRemoteContentId
+                    ).let(::hasHistoryConflict)
+                }
+            } else {
+                backupData.playbackHistory.orEmpty().count {
+                    val targetProviderId = backupProviderIdMap[it.providerId] ?: return@count false
+                    SavedHistoryConflictKey(
+                        providerId = targetProviderId,
+                        contentType = it.contentType,
+                        remoteContentId = it.remoteContentId ?: "legacy:${it.contentId}",
+                        parentRemoteContentId = it.remoteSeriesId
+                    ).let(::hasHistoryConflict)
+                }
             }
             val protectedCategoryConflicts = backupData.protectedCategories.orEmpty().count { incoming ->
                 val provider = providersByIdentity[incoming.backupIdentity()] ?: return@count false
@@ -939,20 +1152,53 @@ class BackupManagerImpl @Inject constructor(
             Result.success(
                 BackupPreview(
                     version = backupData.version,
-                    providerCount = backupData.providers.orEmpty().size,
-                    favoriteCount = backupData.favorites.orEmpty().size,
-                    groupCount = backupData.virtualGroups.orEmpty().size,
-                    playbackHistoryCount = backupData.playbackHistory.orEmpty().size,
-                    multiViewPresetCount = backupData.multiViewPresets.orEmpty().count { it.value.isNotEmpty() },
+                    providerCount = backupData.providers.orEmpty().size + backupData.sportsProviders.orEmpty().size,
+                    favoriteCount = if (
+                        backupData.portableFavorites != null || backupData.portableCustomGroups != null
+                    ) {
+                        portableFavoriteItems.size
+                    } else {
+                        backupData.favorites.orEmpty().size
+                    },
+                    groupCount = backupData.portableCustomGroups?.size
+                        ?: backupData.virtualGroups.orEmpty().size,
+                    playbackHistoryCount = (
+                        backupData.portablePlaybackHistory?.size
+                            ?: backupData.playbackHistory.orEmpty().size
+                        ) + backupData.stremioPlaybackHistory.orEmpty().size,
+                    multiViewPresetCount = backupData.portableMultiViewPresetsV14?.count { it.channels.isNotEmpty() }
+                        ?: backupData.portableMultiViewPresets?.count { it.value.isNotEmpty() }
+                        ?: backupData.multiViewPresets.orEmpty().count { it.value.isNotEmpty() },
                     preferenceCount = backupData.preferences.orEmpty().size,
+                    availableSections = BackupExportPlan(
+                        exportPreferences = backupData.preferences != null || backupData.portableProviderPreferences != null ||
+                            backupData.portableSearchHistory != null || backupData.portableContentPreferences != null || backupData.portableVariantChoices != null,
+                        exportProviders = backupData.providers != null || backupData.providerSnapshots != null || backupData.sportsProviders != null ||
+                            backupData.epgSources != null || backupData.providerEpgAssignments != null || backupData.combinedM3uProfiles != null ||
+                            backupData.m3uClassificationOverrides != null || backupData.m3uClassificationRules != null || backupData.programReminders != null,
+                        exportSavedLibrary = backupData.favorites != null || backupData.virtualGroups != null ||
+                            backupData.portableFavorites != null || backupData.portableCustomGroups != null ||
+                            backupData.protectedCategories != null || backupData.portableProtectedContent != null ||
+                            backupData.portableHiddenContent != null || backupData.portableManualEpgMappings != null || backupData.manualEpgMappings != null,
+                        exportPlaybackHistory = backupData.playbackHistory != null || backupData.portablePlaybackHistory != null || backupData.stremioPlaybackHistory != null,
+                        exportMultiViewPresets = backupData.multiViewPresets != null || backupData.portableMultiViewPresets != null || backupData.portableMultiViewPresetsV14 != null,
+                        exportRecordingSchedules = backupData.scheduledRecordings != null || backupData.recordingStorage != null,
+                        exportStremioAddons = backupData.stremioAddons != null
+                    ),
                     protectedCategoryCount = backupData.protectedCategories.orEmpty().size,
                     scheduledRecordingCount = backupData.scheduledRecordings.orEmpty().normalizedRecurringBackups().size,
-                    providerConflicts = providerConflicts,
+                    providerConflicts = providerConflicts + sportsProviderConflicts,
                     favoriteConflicts = favoriteConflicts,
                     groupConflicts = groupConflicts,
-                    historyConflicts = historyConflicts,
+                    historyConflicts = historyConflicts + backupData.stremioPlaybackHistory.orEmpty().count {
+                        it.contentKey in existingStremioHistoryKeys
+                    },
                     protectedCategoryConflicts = protectedCategoryConflicts,
-                    recordingConflicts = recordingConflicts
+                    recordingConflicts = recordingConflicts,
+                    stremioAddonCount = backupData.stremioAddons.orEmpty().size,
+                    stremioAddonConflicts = backupData.stremioAddons.orEmpty().count {
+                        it.installUrl in existingStremioAddonUrls
+                    }
                 )
             )
         } catch (cancelled: CancellationException) {
@@ -967,6 +1213,7 @@ class BackupManagerImpl @Inject constructor(
         plan: BackupImportPlan
     ): com.streamvault.domain.model.Result<BackupImportResult> = withContext(Dispatchers.IO) {
         try {
+            legacyCombinedIdentityMigrator?.migrate()
             val parsedBackup = readBackupData(uriString)
                 ?: return@withContext com.streamvault.domain.model.Result.error("Failed to open input stream")
             val rawBackupData = parsedBackup.data
@@ -997,6 +1244,7 @@ class BackupManagerImpl @Inject constructor(
             val skippedSections = mutableListOf<String>()
             val failedSections = mutableListOf<String>()
             val unresolvedReferences = mutableListOf<String>()
+            var restoreSportsSourceReferences = plan.importProviders
 
             if (!checkpoint.roomComplete) {
                 val roomCheckpoint = checkpoint.copy(
@@ -1040,6 +1288,26 @@ class BackupManagerImpl @Inject constructor(
                 skippedSections += skippedRoomSections(backupData, plan)
             }
 
+            if (backupData.sportsProviders != null) {
+                if (plan.importProviders) {
+                    try {
+                        restoreSportsProviders(
+                            providers = backupData.sportsProviders.orEmpty(),
+                            credentials = backupData.sportsProviderCredentials.orEmpty(),
+                            conflictStrategy = plan.conflictStrategy
+                        )
+                        importedSections += "Providers"
+                        skippedSections.remove("Providers")
+                    } catch (_: Exception) {
+                        restoreSportsSourceReferences = false
+                        failedSections += "Providers"
+                    }
+                } else {
+                    restoreSportsSourceReferences = false
+                    skippedSections += "Providers"
+                }
+            }
+
             if (plan.importPreferences) {
                 val preferences = backupData.preferences
                 val portablePreferences = backupData.portableProviderPreferences
@@ -1055,11 +1323,15 @@ class BackupManagerImpl @Inject constructor(
                             restoreCheckpointPreferenceSnapshot(snapshot)
                         }
                         preferences?.let {
-                            restorePreferences(it, skipProviderScopedReferences = portablePreferences != null)
+                            restorePreferences(
+                                it,
+                                skipProviderScopedReferences = portablePreferences != null,
+                                skipSportsProviderReferences = !restoreSportsSourceReferences
+                            )
                         }
                         val preferenceUnresolved = portablePreferences?.let { portable ->
                             restorePortableProviderPreferences(
-                                if (backupData.version >= 14 && (
+                                remapLegacyCombinedOrderReferences(backupData, if (backupData.version >= 14 && (
                                         portable.hiddenCategories.isNotEmpty() ||
                                             backupData.portableHiddenContent != null ||
                                             backupData.portableContentPreferences != null ||
@@ -1075,7 +1347,7 @@ class BackupManagerImpl @Inject constructor(
                                         vodVariantSelections = emptyList(),
                                         vodVariantSelectionsSpecified = false
                                     )
-                                } else portable,
+                                } else portable, storedProviders),
                                 storedProviders
                             )
                         }.orEmpty()
@@ -1195,7 +1467,7 @@ class BackupManagerImpl @Inject constructor(
                 }
             } else skippedSections += "Recording Schedules"
 
-            backupData.recordingStorage?.let { storage ->
+            backupData.recordingStorage?.takeIf { plan.importRecordingSchedules }?.let { storage ->
                 try {
                     val current = recordingManager.observeStorageState().first()
                     when (val result = recordingManager.updateStorageConfig(
@@ -1203,6 +1475,8 @@ class BackupManagerImpl @Inject constructor(
                             treeUri = current.treeUri,
                             displayName = current.displayName,
                             localDirectory = current.localDirectory,
+                            smbUrl = current.smbUrl,
+                            smbUsername = current.smbUsername,
                             fileNamePattern = storage.fileNamePattern,
                             retentionDays = storage.retentionDays,
                             maxSimultaneousRecordings = storage.maxSimultaneousRecordings
@@ -1377,20 +1651,27 @@ class BackupManagerImpl @Inject constructor(
     }
 
     private fun importedRoomSections(backupData: BackupData, plan: BackupImportPlan): List<String> = buildList {
-        if (plan.importProviders && backupData.providers != null) add("Providers")
+        if (plan.importProviders && (backupData.providers != null || backupData.sportsProviders != null)) add("Providers")
         if (plan.importProviders && backupData.combinedM3uProfiles != null) add("Combined M3U Profiles")
         if (plan.importProviders && backupData.epgSources != null && epgSourceDao != null) add("EPG Sources")
         if (plan.importSavedLibrary) add("Saved Library")
-        if (plan.importPlaybackHistory && backupData.playbackHistory != null) add("Playback History")
+        if (plan.importPlaybackHistory && hasPlaybackHistoryPayload(backupData)) add("Playback History")
+        if (plan.importStremioAddons && backupData.stremioAddons != null) add(BACKUP_SECTION_STREMIO_ADDONS)
     }
 
     private fun skippedRoomSections(backupData: BackupData, plan: BackupImportPlan): List<String> = buildList {
-        if (!plan.importProviders || backupData.providers == null) add("Providers")
+        if (!plan.importProviders || (backupData.providers == null && backupData.sportsProviders == null)) add("Providers")
         if (!plan.importProviders || backupData.combinedM3uProfiles == null) add("Combined M3U Profiles")
         if (!plan.importProviders || backupData.epgSources == null || epgSourceDao == null) add("EPG Sources")
         if (!plan.importSavedLibrary) add("Saved Library")
-        if (!plan.importPlaybackHistory || backupData.playbackHistory == null) add("Playback History")
+        if (!plan.importPlaybackHistory || !hasPlaybackHistoryPayload(backupData)) add("Playback History")
+        if (!plan.importStremioAddons || backupData.stremioAddons == null) add(BACKUP_SECTION_STREMIO_ADDONS)
     }
+
+    private fun hasPlaybackHistoryPayload(backupData: BackupData): Boolean =
+        backupData.playbackHistory != null ||
+            backupData.portablePlaybackHistory != null ||
+            backupData.stremioPlaybackHistory != null
 
     private data class ParsedBackup(
         val data: BackupData,
@@ -1453,6 +1734,13 @@ class BackupManagerImpl @Inject constructor(
             writeNamedJsonField(jsonWriter, "providers", backupData.providers, PROVIDER_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "providerSnapshots", backupData.providerSnapshots, PROVIDER_SNAPSHOT_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "providerCredentials", backupData.providerCredentials, PROVIDER_CREDENTIALS_LIST_TYPE)
+            writeNamedJsonField(jsonWriter, "sportsProviders", backupData.sportsProviders, SPORTS_PROVIDER_BACKUP_LIST_TYPE)
+            writeNamedJsonField(
+                jsonWriter,
+                "sportsProviderCredentials",
+                backupData.sportsProviderCredentials,
+                SPORTS_PROVIDER_CREDENTIALS_BACKUP_LIST_TYPE
+            )
             writeNamedJsonField(jsonWriter, "favorites", backupData.favorites, FAVORITE_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "virtualGroups", backupData.virtualGroups, VIRTUAL_GROUP_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "playbackHistory", backupData.playbackHistory, PLAYBACK_HISTORY_LIST_TYPE)
@@ -1550,6 +1838,13 @@ class BackupManagerImpl @Inject constructor(
             writeNamedJsonField(jsonWriter, "portableVariantChoices", backupData.portableVariantChoices, PORTABLE_VARIANT_CHOICE_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "portableManualEpgMappings", backupData.portableManualEpgMappings, PORTABLE_MANUAL_EPG_V14_LIST_TYPE)
             writeNamedJsonField(jsonWriter, "portableMultiViewPresetsV14", backupData.portableMultiViewPresetsV14, PORTABLE_MULTIVIEW_V14_LIST_TYPE)
+            writeNamedJsonField(jsonWriter, "stremioAddons", backupData.stremioAddons, STREMIO_ADDON_BACKUP_LIST_TYPE)
+            writeNamedJsonField(
+                jsonWriter,
+                "stremioPlaybackHistory",
+                backupData.stremioPlaybackHistory,
+                STREMIO_PLAYBACK_HISTORY_BACKUP_LIST_TYPE
+            )
             jsonWriter.endObject()
         }
     }
@@ -1642,6 +1937,8 @@ class BackupManagerImpl @Inject constructor(
         var providers: List<com.streamvault.domain.model.LegacyProvider>? = null
         var providerSnapshots: List<ProviderBackupSnapshot>? = null
         var providerCredentials: List<ProviderCredentials>? = null
+        var sportsProviders: List<SportsProviderBackup>? = null
+        var sportsProviderCredentials: List<SportsProviderCredentialsBackup>? = null
         var favorites: List<com.streamvault.domain.model.Favorite>? = null
         var virtualGroups: List<com.streamvault.domain.model.VirtualGroup>? = null
         var playbackHistory: List<com.streamvault.domain.model.PlaybackHistory>? = null
@@ -1669,6 +1966,8 @@ class BackupManagerImpl @Inject constructor(
         var portableVariantChoices: List<PortableVariantChoiceBackup>? = null
         var portableManualEpgMappings: List<PortableManualEpgMappingV14Backup>? = null
         var portableMultiViewPresetsV14: List<PortableMultiViewPresetV14Backup>? = null
+        var stremioAddons: List<StremioAddonBackup>? = null
+        var stremioPlaybackHistory: List<StremioPlaybackHistoryBackup>? = null
         val seenFields = hashSetOf<String>()
         var headerRead = false
 
@@ -1705,6 +2004,14 @@ class BackupManagerImpl @Inject constructor(
                     readLimitedArray(reader, PROVIDER_SNAPSHOT_TYPE, MAX_PROVIDERS, "provider snapshots")
                 "providerCredentials" -> providerCredentials =
                     readLimitedArray(reader, PROVIDER_CREDENTIALS_TYPE, MAX_PROVIDERS, "provider credentials")
+                "sportsProviders" -> sportsProviders =
+                    readLimitedArray(reader, SPORTS_PROVIDER_BACKUP_TYPE, MAX_PROVIDERS, "providers")
+                "sportsProviderCredentials" -> sportsProviderCredentials = readLimitedArray(
+                    reader,
+                    SPORTS_PROVIDER_CREDENTIALS_BACKUP_TYPE,
+                    MAX_PROVIDERS,
+                    "provider credentials"
+                )
                 "favorites" -> favorites = readLimitedArray(reader, FAVORITE_TYPE, MAX_SECTION_ITEMS, "favorites")
                 "virtualGroups" -> virtualGroups =
                     readLimitedArray(reader, VIRTUAL_GROUP_TYPE, MAX_SECTION_ITEMS, "groups")
@@ -1786,6 +2093,15 @@ class BackupManagerImpl @Inject constructor(
                     readLimitedArray(reader, PORTABLE_MANUAL_EPG_V14_TYPE, MAX_SECTION_ITEMS, "portable manual EPG mappings")
                 "portableMultiViewPresetsV14" -> portableMultiViewPresetsV14 =
                     readLimitedArray(reader, PORTABLE_MULTIVIEW_V14_TYPE, MAX_SECTION_ITEMS, "portable multiview presets")
+                "stremioAddons" -> stremioAddons =
+                    readLimitedArray(reader, STREMIO_ADDON_BACKUP_TYPE, MAX_SECTION_ITEMS, "Stremio addons")
+                "stremioPlaybackHistory" -> stremioPlaybackHistory =
+                    readLimitedArray(
+                        reader,
+                        STREMIO_PLAYBACK_HISTORY_BACKUP_TYPE,
+                        MAX_SECTION_ITEMS,
+                        "Stremio playback history"
+                    )
                 else -> reader.skipValue()
             }
         }
@@ -1810,6 +2126,8 @@ class BackupManagerImpl @Inject constructor(
             providers = providers,
             providerSnapshots = providerSnapshots,
             providerCredentials = providerCredentials,
+            sportsProviders = sportsProviders,
+            sportsProviderCredentials = sportsProviderCredentials,
             favorites = favorites,
             virtualGroups = virtualGroups,
             playbackHistory = playbackHistory,
@@ -1836,7 +2154,9 @@ class BackupManagerImpl @Inject constructor(
             portableContentPreferences = portableContentPreferences,
             portableVariantChoices = portableVariantChoices,
             portableManualEpgMappings = portableManualEpgMappings,
-            portableMultiViewPresetsV14 = portableMultiViewPresetsV14
+            portableMultiViewPresetsV14 = portableMultiViewPresetsV14,
+            stremioAddons = stremioAddons,
+            stremioPlaybackHistory = stremioPlaybackHistory
         )
     }
 
@@ -1892,16 +2212,59 @@ class BackupManagerImpl @Inject constructor(
             BACKUP_PROVIDER_REFERENCE_TYPE -> listOf("serverUrl", "username", "stalkerMacAddress", "providerType")
             PORTABLE_CATEGORY_REFERENCE_TYPE -> listOf("provider", "name", "type", "remoteCategoryId")
             PORTABLE_CATEGORY_SORT_REFERENCE_TYPE -> listOf("provider", "type", "mode")
+            PORTABLE_LIVE_CHANNEL_ORDER_TYPE -> listOf("provider", "category", "mode", "manualChannels")
+            PORTABLE_LIVE_CHANNEL_IDENTITY_TYPE -> listOf("provider", "streamId")
             PORTABLE_GROUP_REFERENCE_TYPE -> listOf("provider", "name", "contentType")
-            PORTABLE_CHANNEL_REFERENCE_TYPE -> listOf("provider", "streamId", "name", "streamUrl")
+            PORTABLE_CHANNEL_REFERENCE_TYPE -> listOf("provider", "streamId", "name", "streamUrl", "remoteCategoryId")
             PORTABLE_CHANNEL_PREFERENCE_REFERENCE_TYPE -> listOf("channel", "aspectRatio", "audioVideoOffsetMs")
             PORTABLE_EPG_TIME_SHIFT_REFERENCE_TYPE -> listOf("provider", "minutes")
             PORTABLE_VARIANT_SELECTION_REFERENCE_TYPE -> listOf(
-                "provider", "logicalGroupId", "rawItemId", "remoteItemId", "contentType"
+                "provider", "logicalGroupId", "rawItemId", "remoteItemId", "contentType", "remoteCategoryId"
             )
+            PORTABLE_CONTENT_REFERENCE_TYPE -> listOf(
+                "provider", "contentType", "remoteContentId", "parentRemoteContentId",
+                "remoteCategoryId", "name", "urlFallback"
+            )
+            PORTABLE_VOD_TRACK_PREFERENCE_TYPE -> listOf("content", "preferences")
+            VOD_TRACK_PREFERENCES_TYPE -> listOf("audio", "subtitle")
+            VOD_TRACK_PREFERENCE_TYPE -> listOf("trackId", "language", "label", "disabled")
+            PORTABLE_PLAYBACK_QUALITY_PREFERENCE_TYPE -> listOf(
+                "provider", "scopeType", "scopeKey", "identityVersion", "heightOverride",
+                "maxVideoHeight", "bitrateOverride", "maxVideoBitrateBps"
+            )
+            PORTABLE_FAVORITE_TYPE -> listOf("content", "position", "addedAt")
+            PORTABLE_CUSTOM_GROUP_TYPE -> listOf(
+                "provider", "contentType", "name", "icon", "position", "createdAt", "members"
+            )
+            PORTABLE_PLAYBACK_HISTORY_TYPE -> listOf(
+                "content", "resumePositionMs", "totalDurationMs", "lastWatchedAt", "watchCount",
+                "watchedStatus", "posterUrl", "seasonNumber", "episodeNumber"
+            )
+            PORTABLE_PROTECTED_CONTENT_TYPE, PORTABLE_HIDDEN_CONTENT_TYPE -> listOf("content")
+            PORTABLE_CONTENT_PREFERENCE_TYPE -> listOf("content", "aspectRatio", "audioVideoOffsetMs")
+            PORTABLE_VARIANT_CHOICE_TYPE -> listOf("logicalGroupId", "selectedContent")
+            PORTABLE_MANUAL_EPG_V14_TYPE -> listOf(
+                "content", "sourceUrl", "xmltvChannelId", "sourceType", "matchType", "confidence", "source"
+            )
+            PORTABLE_MULTIVIEW_V14_TYPE -> listOf("name", "channels")
+            PORTABLE_SEARCH_HISTORY_TYPE -> listOf("query", "contentScope", "provider", "usedAt", "useCount")
             COMBINED_M3U_PROFILE_TYPE -> listOf("name", "enabled", "members", "createdAt", "updatedAt")
             ACTIVE_LIVE_SOURCE_BACKUP_TYPE -> listOf(
                 "type", "provider", "combinedProfileName", "combinedProfileProviders"
+            )
+            SPORTS_PROVIDER_BACKUP_TYPE -> listOf(
+                "instanceId", "typeId", "configurationVersion", "enabled", "priority", "baseUrl",
+                "eventLeagueIds", "customDefinitionJson"
+            )
+            SPORTS_PROVIDER_CREDENTIALS_BACKUP_TYPE -> listOf("instanceId", "secret", "username")
+            STREMIO_ADDON_BACKUP_TYPE -> listOf(
+                "installUrl", "manifestId", "name", "version", "manifestJson", "enabled", "sortOrder",
+                "catalogSettingsJson", "createdAt", "updatedAt", "manifestRefreshedAt"
+            )
+            STREMIO_PLAYBACK_HISTORY_BACKUP_TYPE -> listOf(
+                "contentKey", "mediaType", "exactVideoId", "parentSeriesId", "title", "posterUrl",
+                "resumePositionMs", "totalDurationMs", "isWatched", "lastWatchedAt", "catalogOriginKey",
+                "streamOriginKeyHint", "dismissedAtMs"
             )
             PROTECTED_CATEGORY_TYPE -> listOf(
                 "providerServerUrl", "providerUsername", "providerStalkerMacAddress",
@@ -1911,7 +2274,7 @@ class BackupManagerImpl @Inject constructor(
                 "providerServerUrl", "providerUsername", "providerStalkerMacAddress", "channelId",
                 "channelName", "streamUrl", "scheduledStartMs", "scheduledEndMs", "requestedStartMs",
                 "requestedEndMs", "paddingBeforeMs", "paddingAfterMs", "programTitle", "recurrence",
-                "recurringRuleId", "providerType"
+                "recurringRuleId", "providerType", "channel"
             )
             RECORDING_STORAGE_TYPE -> listOf("fileNamePattern", "retentionDays", "maxSimultaneousRecordings")
             PROVIDER_EPG_ASSIGNMENT_TYPE -> listOf("provider", "sourceUrl", "priority", "enabled")
@@ -1938,6 +2301,7 @@ class BackupManagerImpl @Inject constructor(
         when (type) {
             PORTABLE_CATEGORY_REFERENCE_TYPE,
             PORTABLE_CATEGORY_SORT_REFERENCE_TYPE,
+            PORTABLE_LIVE_CHANNEL_IDENTITY_TYPE,
             PORTABLE_GROUP_REFERENCE_TYPE,
             PORTABLE_CHANNEL_REFERENCE_TYPE,
             PORTABLE_CHANNEL_PREFERENCE_REFERENCE_TYPE,
@@ -1958,6 +2322,120 @@ class BackupManagerImpl @Inject constructor(
                         )
                     }
                 }
+            }
+            PORTABLE_LIVE_CHANNEL_ORDER_TYPE -> {
+                objectValue.get("provider")?.let { provider ->
+                    objectValue.add("provider", normalizeLegacyBackupElement(provider, BACKUP_PROVIDER_REFERENCE_TYPE))
+                }
+                objectValue.get("category")?.takeIf { it.isJsonObject }?.let { category ->
+                    objectValue.add("category", normalizeLegacyBackupElement(category, PORTABLE_CATEGORY_REFERENCE_TYPE))
+                }
+                objectValue.get("manualChannels")?.takeIf { it.isJsonArray }?.let { channelIds ->
+                    val normalized = com.google.gson.JsonArray()
+                    channelIds.asJsonArray.forEach { channel ->
+                        normalized.add(normalizeLegacyBackupElement(channel, PORTABLE_LIVE_CHANNEL_IDENTITY_TYPE))
+                    }
+                    objectValue.add("manualChannels", normalized)
+                }
+            }
+            PORTABLE_CONTENT_REFERENCE_TYPE -> objectValue.get("provider")?.let { provider ->
+                objectValue.add(
+                    "provider",
+                    normalizeLegacyBackupElement(provider, BACKUP_PROVIDER_REFERENCE_TYPE)
+                )
+            }
+            PORTABLE_FAVORITE_TYPE,
+            PORTABLE_PLAYBACK_HISTORY_TYPE,
+            PORTABLE_PROTECTED_CONTENT_TYPE,
+            PORTABLE_HIDDEN_CONTENT_TYPE,
+            PORTABLE_CONTENT_PREFERENCE_TYPE,
+            PORTABLE_MANUAL_EPG_V14_TYPE -> objectValue.get("content")?.let { content ->
+                objectValue.add(
+                    "content",
+                    normalizeLegacyBackupElement(content, PORTABLE_CONTENT_REFERENCE_TYPE)
+                )
+            }
+            PORTABLE_VOD_TRACK_PREFERENCE_TYPE -> {
+                objectValue.get("content")?.let { content ->
+                    objectValue.add(
+                        "content",
+                        normalizeLegacyBackupElement(content, PORTABLE_CONTENT_REFERENCE_TYPE)
+                    )
+                }
+                objectValue.get("preferences")?.let { preferences ->
+                    objectValue.add(
+                        "preferences",
+                        normalizeLegacyBackupElement(preferences, VOD_TRACK_PREFERENCES_TYPE)
+                    )
+                }
+            }
+            VOD_TRACK_PREFERENCES_TYPE -> listOf("audio", "subtitle").forEach { field ->
+                objectValue.get(field)?.let { preference ->
+                    objectValue.add(
+                        field,
+                        normalizeLegacyBackupElement(preference, VOD_TRACK_PREFERENCE_TYPE)
+                    )
+                }
+            }
+            SCHEDULED_RECORDING_TYPE -> objectValue.get("channel")?.let { channel ->
+                objectValue.add(
+                    "channel",
+                    normalizeLegacyBackupElement(channel, PORTABLE_CONTENT_REFERENCE_TYPE)
+                )
+            }
+            PORTABLE_CUSTOM_GROUP_TYPE -> {
+                objectValue.get("provider")?.let { provider ->
+                    objectValue.add(
+                        "provider",
+                        normalizeLegacyBackupElement(provider, BACKUP_PROVIDER_REFERENCE_TYPE)
+                    )
+                }
+                objectValue.get("members")?.takeIf { it.isJsonArray }?.let { members ->
+                    val normalizedMembers = com.google.gson.JsonArray()
+                    members.asJsonArray.forEach { member ->
+                        normalizedMembers.add(normalizeLegacyBackupElement(member, PORTABLE_FAVORITE_TYPE))
+                    }
+                    objectValue.add("members", normalizedMembers)
+                }
+            }
+            PORTABLE_VARIANT_CHOICE_TYPE -> objectValue.get("selectedContent")?.let { content ->
+                objectValue.add(
+                    "selectedContent",
+                    normalizeLegacyBackupElement(content, PORTABLE_CONTENT_REFERENCE_TYPE)
+                )
+            }
+            PORTABLE_MULTIVIEW_V14_TYPE -> objectValue.get("channels")
+                ?.takeIf { it.isJsonArray }
+                ?.let { channels ->
+                    val normalizedChannels = com.google.gson.JsonArray()
+                    channels.asJsonArray.forEach { channel ->
+                        normalizedChannels.add(
+                            normalizeLegacyBackupElement(channel, PORTABLE_CONTENT_REFERENCE_TYPE)
+                        )
+                    }
+                    objectValue.add("channels", normalizedChannels)
+                }
+            PORTABLE_SEARCH_HISTORY_TYPE,
+            PORTABLE_PLAYBACK_QUALITY_PREFERENCE_TYPE -> objectValue.get("provider")?.let { provider ->
+                objectValue.add(
+                    "provider",
+                    normalizeLegacyBackupElement(provider, BACKUP_PROVIDER_REFERENCE_TYPE)
+                )
+            }
+            PROVIDER_EPG_ASSIGNMENT_TYPE,
+            M3U_CLASSIFICATION_OVERRIDE_TYPE,
+            M3U_CLASSIFICATION_RULE_TYPE,
+            PROGRAM_REMINDER_TYPE -> objectValue.get("provider")?.let { provider ->
+                objectValue.add(
+                    "provider",
+                    normalizeLegacyBackupElement(provider, BACKUP_PROVIDER_REFERENCE_TYPE)
+                )
+            }
+            MANUAL_EPG_MAPPING_TYPE -> objectValue.get("channel")?.let { channel ->
+                objectValue.add(
+                    "channel",
+                    normalizeLegacyBackupElement(channel, PORTABLE_CHANNEL_REFERENCE_TYPE)
+                )
             }
             COMBINED_M3U_PROFILE_TYPE -> {
                 objectValue.get("members")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { member ->
@@ -2142,6 +2620,8 @@ class BackupManagerImpl @Inject constructor(
         var activeProvider: BackupProviderReference? = null
         var guideDefaultCategory: PortableCategoryReference? = null
         var guideDefaultVirtualCategoryId: Long? = null
+        var guideDefaultVirtualGroup: PortableVirtualGroupReference? = null
+        var guideDefaultCombinedCategoryName: String? = null
         var guideDefaultCategorySpecified = false
         var promotedLiveGroups = emptyList<PortableVirtualGroupReference>()
         var hiddenChannels = emptyList<PortableChannelReference>()
@@ -2150,6 +2630,13 @@ class BackupManagerImpl @Inject constructor(
         var pinnedCategoriesSpecified = false
         var categorySortModes = emptyList<PortableCategorySortReference>()
         var categorySortModesSpecified = false
+        var providerLiveCategoryOrders: List<PortableProviderLiveCategoryOrderBackup>? = null
+        var liveChannelOrders = emptyList<PortableLiveChannelOrderBackup>()
+        var liveChannelOrdersSpecified = false
+        var combinedLiveChannelOrders = emptyList<PortableCombinedLiveChannelOrderBackup>()
+        var combinedLiveChannelOrdersSpecified = false
+        var combinedLiveCategoryOrders = emptyList<PortableCombinedCategoryOrderBackup>()
+        var combinedLiveCategoryOrdersSpecified = false
         var epgTimeShifts = emptyList<PortableEpgTimeShiftReference>()
         var epgTimeShiftsSpecified = false
         var liveVariantSelections = emptyList<PortableVariantSelectionReference>()
@@ -2162,6 +2649,8 @@ class BackupManagerImpl @Inject constructor(
         var homeDefaultCategory: PortableCategoryReference? = null
         var homeDefaultVirtualCategoryId: Long? = null
         var homeDefaultCategorySpecified = false
+        var vodTrackPreferences: List<PortableVodTrackPreferenceBackup>? = null
+        var playbackQualityPreferences: List<PortablePlaybackQualityPreferenceBackup>? = null
         val seenFields = hashSetOf<String>()
 
         reader.beginObject()
@@ -2187,6 +2676,16 @@ class BackupManagerImpl @Inject constructor(
                     readLegacyAwareValue(reader, PORTABLE_CATEGORY_REFERENCE_TYPE)
                 "guideDefaultVirtualCategoryId", "d" -> guideDefaultVirtualCategoryId =
                     reader.nextNullableLong()
+                "guideDefaultVirtualGroup" -> guideDefaultVirtualGroup =
+                    readLegacyAwareValue(reader, PORTABLE_GROUP_REFERENCE_TYPE)
+                "guideDefaultCombinedCategoryName" -> guideDefaultCombinedCategoryName = if (
+                    reader.peek() == JsonToken.NULL
+                ) {
+                    reader.nextNull()
+                    null
+                } else {
+                    reader.nextString()
+                }
                 "guideDefaultCategorySpecified", "e" -> guideDefaultCategorySpecified =
                     reader.nextBoolean()
                 "promotedLiveGroups", "f" -> promotedLiveGroups =
@@ -2226,6 +2725,30 @@ class BackupManagerImpl @Inject constructor(
                         "category sort modes"
                     ).orEmpty()
                 "categorySortModesSpecified", "l" -> categorySortModesSpecified = reader.nextBoolean()
+                "providerLiveCategoryOrders" -> providerLiveCategoryOrders = readLimitedArray<PortableProviderLiveCategoryOrderBackup>(
+                    reader, PortableProviderLiveCategoryOrderBackup::class.java, MAX_SECTION_ITEMS, "provider Live category orders"
+                )
+                "liveChannelOrders" -> liveChannelOrders = readLimitedArray<PortableLiveChannelOrderBackup>(
+                    reader,
+                    PORTABLE_LIVE_CHANNEL_ORDER_TYPE,
+                    MAX_SECTION_ITEMS,
+                    "portable Live TV channel orders"
+                ).orEmpty()
+                "liveChannelOrdersSpecified" -> liveChannelOrdersSpecified = reader.nextBoolean()
+                "combinedLiveChannelOrders" -> combinedLiveChannelOrders = readLimitedArray<PortableCombinedLiveChannelOrderBackup>(
+                    reader,
+                    PORTABLE_COMBINED_LIVE_CHANNEL_ORDER_TYPE,
+                    MAX_SECTION_ITEMS,
+                    "portable combined Live TV channel orders"
+                ).orEmpty()
+                "combinedLiveChannelOrdersSpecified" -> combinedLiveChannelOrdersSpecified = reader.nextBoolean()
+                "combinedLiveCategoryOrders" -> combinedLiveCategoryOrders = readLimitedArray<PortableCombinedCategoryOrderBackup>(
+                    reader,
+                    PORTABLE_COMBINED_CATEGORY_ORDER_TYPE,
+                    MAX_SECTION_ITEMS,
+                    "combined Live TV category orders"
+                ).orEmpty()
+                "combinedLiveCategoryOrdersSpecified" -> combinedLiveCategoryOrdersSpecified = reader.nextBoolean()
                 "epgTimeShifts", "m" -> epgTimeShifts =
                     readLimitedArray<PortableEpgTimeShiftReference>(
                         reader,
@@ -2269,6 +2792,18 @@ class BackupManagerImpl @Inject constructor(
                     readLegacyAwareValue(reader, PORTABLE_CATEGORY_REFERENCE_TYPE)
                 "homeDefaultVirtualCategoryId", "w" -> homeDefaultVirtualCategoryId = reader.nextNullableLong()
                 "homeDefaultCategorySpecified", "x" -> homeDefaultCategorySpecified = reader.nextBoolean()
+                "vodTrackPreferences" -> vodTrackPreferences = readLimitedArray(
+                    reader,
+                    PORTABLE_VOD_TRACK_PREFERENCE_TYPE,
+                    MAX_SECTION_ITEMS,
+                    "VOD track preferences"
+                )
+                "playbackQualityPreferences" -> playbackQualityPreferences = readLimitedArray(
+                    reader,
+                    PORTABLE_PLAYBACK_QUALITY_PREFERENCE_TYPE,
+                    MAX_SECTION_ITEMS,
+                    "playback quality preferences"
+                )
                 "i" -> {
                     val element = gson.fromJson<JsonElement>(reader, JsonElement::class.java)
                     if (element?.isJsonArray == true && element.asJsonArray.any { it.isJsonObject }) {
@@ -2296,6 +2831,8 @@ class BackupManagerImpl @Inject constructor(
             activeProvider = activeProvider,
             guideDefaultCategory = guideDefaultCategory,
             guideDefaultVirtualCategoryId = guideDefaultVirtualCategoryId,
+            guideDefaultVirtualGroup = guideDefaultVirtualGroup,
+            guideDefaultCombinedCategoryName = guideDefaultCombinedCategoryName,
             guideDefaultCategorySpecified = guideDefaultCategorySpecified,
             promotedLiveGroups = promotedLiveGroups,
             hiddenChannels = hiddenChannels,
@@ -2304,6 +2841,13 @@ class BackupManagerImpl @Inject constructor(
             pinnedCategoriesSpecified = pinnedCategoriesSpecified,
             categorySortModes = categorySortModes,
             categorySortModesSpecified = categorySortModesSpecified,
+            providerLiveCategoryOrders = providerLiveCategoryOrders,
+            liveChannelOrders = liveChannelOrders,
+            liveChannelOrdersSpecified = liveChannelOrdersSpecified,
+            combinedLiveChannelOrders = combinedLiveChannelOrders,
+            combinedLiveChannelOrdersSpecified = combinedLiveChannelOrdersSpecified,
+            combinedLiveCategoryOrders = combinedLiveCategoryOrders,
+            combinedLiveCategoryOrdersSpecified = combinedLiveCategoryOrdersSpecified,
             epgTimeShifts = epgTimeShifts,
             epgTimeShiftsSpecified = epgTimeShiftsSpecified,
             liveVariantSelections = liveVariantSelections,
@@ -2315,7 +2859,9 @@ class BackupManagerImpl @Inject constructor(
             channelPreferencesSpecified = channelPreferencesSpecified,
             homeDefaultCategory = homeDefaultCategory,
             homeDefaultVirtualCategoryId = homeDefaultVirtualCategoryId,
-            homeDefaultCategorySpecified = homeDefaultCategorySpecified
+            homeDefaultCategorySpecified = homeDefaultCategorySpecified,
+            vodTrackPreferences = vodTrackPreferences,
+            playbackQualityPreferences = playbackQualityPreferences
         )
     }
 
@@ -2332,6 +2878,18 @@ class BackupManagerImpl @Inject constructor(
         require(data.providers.orEmpty().size <= MAX_PROVIDERS) { "Backup has too many providers" }
         require(data.providerSnapshots.orEmpty().size <= MAX_PROVIDERS) { "Backup has too many provider snapshots" }
         require(data.providerCredentials.orEmpty().size <= MAX_PROVIDERS) { "Backup has too many provider credentials" }
+        require(data.sportsProviders.orEmpty().size <= MAX_PROVIDERS) { "Backup has too many providers" }
+        require(data.sportsProviderCredentials.orEmpty().size <= MAX_PROVIDERS) {
+            "Backup has too many provider credentials"
+        }
+        val sportsProviderIds = data.sportsProviders.orEmpty().map { backup ->
+            backup.toSportsProviderConfig()
+            backup.instanceId
+        }
+        require(sportsProviderIds.distinct().size == sportsProviderIds.size)
+        val sportsCredentialIds = data.sportsProviderCredentials.orEmpty().map { it.instanceId }
+        require(sportsCredentialIds.distinct().size == sportsCredentialIds.size)
+        require(sportsCredentialIds.all { it in sportsProviderIds })
         data.providerSnapshots.orEmpty().forEach { it.configuration() }
         require(data.favorites.orEmpty().size <= MAX_SECTION_ITEMS) { "Backup has too many favorites" }
         require(data.virtualGroups.orEmpty().size <= MAX_SECTION_ITEMS) { "Backup has too many groups" }
@@ -2344,6 +2902,35 @@ class BackupManagerImpl @Inject constructor(
         }
         require(data.portableProviderPreferences?.channelPreferences.orEmpty().size <= MAX_SECTION_ITEMS) {
             "Backup has too many channel preferences"
+        }
+        require(data.portableProviderPreferences?.vodTrackPreferences.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too many VOD track preferences"
+        }
+        require(data.portableProviderPreferences?.playbackQualityPreferences.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too many playback quality preferences"
+        }
+        require(data.portableProviderPreferences?.liveChannelOrders.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too many portable Live TV channel orders"
+        }
+        require(data.portableProviderPreferences?.liveChannelOrders.orEmpty().sumOf { it.manualChannels.size } <= MAX_SECTION_ITEMS) {
+            "Backup has too many portable Live TV channel order entries"
+        }
+        require(data.portableProviderPreferences?.combinedLiveChannelOrders.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too many combined Live TV channel orders"
+        }
+        require(data.portableProviderPreferences?.combinedLiveChannelOrders.orEmpty().sumOf { it.manualChannels.size } <= MAX_SECTION_ITEMS) {
+            "Backup has too many combined Live TV channel order entries"
+        }
+        require(data.portableProviderPreferences?.combinedLiveCategoryOrders.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too many combined Live TV category orders"
+        }
+        require(data.portableProviderPreferences?.providerLiveCategoryOrders.orEmpty().sumOf {
+            it.normalCategoryIds.size.toLong() + it.pinnedOrderCategoryIds.size + it.personalKeys.size
+        } <= MAX_SECTION_ITEMS.toLong()) { "Backup has too many provider Live TV category order entries" }
+        require(data.portableProviderPreferences?.combinedLiveCategoryOrders.orEmpty().sumOf {
+            it.normalCategoryKeys.size + it.pinnedOrderCategoryKeys.size + it.pinnedCategoryKeys.size
+        } <= MAX_SECTION_ITEMS) {
+            "Backup has too many combined Live TV category order entries"
         }
         require(data.epgSources.orEmpty().size <= MAX_EPG_SOURCES) { "Backup has too many EPG sources" }
         require(data.providerEpgAssignments.orEmpty().size <= MAX_SECTION_ITEMS) {
@@ -2382,6 +2969,22 @@ class BackupManagerImpl @Inject constructor(
         require(data.portableVariantChoices.orEmpty().size <= MAX_SECTION_ITEMS) { "Backup has too many portable variant choices" }
         require(data.portableManualEpgMappings.orEmpty().size <= MAX_SECTION_ITEMS) { "Backup has too many portable manual EPG mappings" }
         require(data.portableMultiViewPresetsV14.orEmpty().sumOf { it.channels.size } <= MAX_SECTION_ITEMS) { "Backup has too many portable multiview entries" }
+        require(data.stremioAddons.orEmpty().size <= MAX_SECTION_ITEMS) { "Backup has too many Stremio addons" }
+        require(data.stremioPlaybackHistory.orEmpty().size <= MAX_SECTION_ITEMS) {
+            "Backup has too much Stremio playback history"
+        }
+        require(data.stremioAddons.orEmpty().map { it.installUrl }.distinct().size == data.stremioAddons.orEmpty().size) {
+            "Backup contains duplicate Stremio addon URLs"
+        }
+        require(data.stremioAddons.orEmpty().all { StremioAddonUrl.parse(it.installUrl) != null }) {
+            "Backup contains an invalid Stremio addon URL"
+        }
+        require(data.stremioPlaybackHistory.orEmpty().map { it.contentKey }.distinct().size == data.stremioPlaybackHistory.orEmpty().size) {
+            "Backup contains duplicate Stremio playback history keys"
+        }
+        require(data.stremioPlaybackHistory.orEmpty().all { it.contentKey.isNotBlank() }) {
+            "Backup contains an invalid Stremio playback history key"
+        }
         require(data.multiViewPresets.orEmpty().values.sumOf { it.size } <= MAX_SECTION_ITEMS) { "Backup has too many preset entries" }
         require(data.portableMultiViewPresets.orEmpty().values.sumOf { it.size } <= MAX_SECTION_ITEMS) {
             "Backup has too many portable preset entries"
@@ -2440,6 +3043,7 @@ class BackupManagerImpl @Inject constructor(
         return profileDao.getAll().first().map { profile ->
             CombinedM3uProfileBackup(
                 name = profile.name,
+                identityKey = profile.identityKey,
                 enabled = profile.enabled,
                 members = memberDao.getForProfileSync(profile.id).map { member ->
                     val provider = referencesById[member.providerId]
@@ -2456,9 +3060,122 @@ class BackupManagerImpl @Inject constructor(
         }
     }
 
+    private suspend fun buildCombinedLiveChannelOrderBackups(
+        providers: List<Provider>,
+        referencesById: Map<Long, BackupProviderReference>,
+        unresolved: MutableList<String>
+    ): List<PortableCombinedLiveChannelOrderBackup>? {
+        val orderRepository = liveChannelOrderRepository ?: return null
+        val profileDao = combinedM3uProfileDao ?: return null
+        val memberDao = combinedM3uProfileMemberDao ?: return null
+        return buildList {
+            profileDao.getAll().first().forEach { profileEntity ->
+                val members = memberDao.getForProfileSync(profileEntity.id)
+                val profileReferencesByIdentity = members.mapNotNull { member ->
+                    val provider = providers.singleOrNull { it.id == member.providerId } ?: return@mapNotNull null
+                    val reference = referencesById[provider.id] ?: return@mapNotNull null
+                    liveProviderOrderIdentity(provider) to reference
+                }.toMap()
+                val categoryNames = linkedMapOf<String, String>()
+                members.forEach { member ->
+                    val names = categoryDao?.getByProviderAndTypeSync(member.providerId, ContentType.LIVE.name)
+                        ?.map { it.name }
+                        ?: categoryRepository.getCategories(member.providerId).first()
+                            .filter { it.type == ContentType.LIVE && !it.isVirtual }
+                            .map { it.name }
+                    names.forEach { name ->
+                        val key = CombinedCategoryIdentity.keyForName(name)
+                        if (key.isNotBlank()) categoryNames.putIfAbsent(key, name)
+                    }
+                }
+                val categoryScopes = buildList {
+                    add("live:all" to null)
+                    add("live:favorites" to null)
+                    categoryNames.forEach { (key, name) -> add("live:category:$key" to name) }
+                }
+                categoryScopes.forEach { (categoryKey, categoryName) ->
+                    val scope = LiveChannelOrderScope("combined:${profileEntity.identityKey}", categoryKey)
+                    val order = orderRepository.observe(scope).first()
+                    if (order.mode == LiveChannelOrderMode.USE_DEFAULT && order.manualKeys.isEmpty()) return@forEach
+                    val manualChannels = order.manualKeys.mapNotNull { key ->
+                        val marker = key.lastIndexOf("|stream:")
+                        val identity = key.substringBeforeLast("|stream:", missingDelimiterValue = "")
+                        val streamId = key.substringAfterLast("|stream:", missingDelimiterValue = "").toLongOrNull()
+                        val providerReference = profileReferencesByIdentity[identity]
+                        if (marker <= 0 || streamId == null || streamId == 0L || providerReference == null) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                            null
+                        } else {
+                            PortableLiveChannelIdentity(providerReference, streamId)
+                        }
+                    }
+                    add(
+                        PortableCombinedLiveChannelOrderBackup(
+                            profileIdentityKey = profileEntity.identityKey,
+                            categoryKey = categoryKey,
+                            categoryName = categoryName,
+                            mode = order.mode.name,
+                            manualChannels = manualChannels.distinctBy { it.provider to it.streamId }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun buildCombinedCategoryOrderBackups(
+        providers: List<Provider>,
+        unresolved: MutableList<String>
+    ): List<PortableCombinedCategoryOrderBackup>? {
+        val profileDao = combinedM3uProfileDao ?: return null
+        val memberDao = combinedM3uProfileMemberDao ?: return null
+        val providerById = providers.associateBy { it.id }
+        val result = mutableListOf<PortableCombinedCategoryOrderBackup>()
+        for (profile in profileDao.getAll().first()) {
+            val names = mutableListOf<String>()
+            for (member in memberDao.getForProfileSync(profile.id).filter { it.enabled }) {
+                val provider = providerById[member.providerId]
+                if (provider == null) {
+                    unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                    continue
+                }
+                val categories = categoryDao?.getByProviderAndTypeSync(provider.id, ContentType.LIVE.name)
+                    ?.map { it.name }
+                    ?: categoryRepository.getCategories(provider.id).first()
+                        .filter { it.type == ContentType.LIVE && !it.isVirtual }
+                        .map { it.name }
+                names += categories.map(CombinedCategoryIdentity::keyForName).filter(String::isNotBlank)
+            }
+            val distinctNames = names.distinct()
+            val idToKey = distinctNames.groupBy(CombinedCategoryIdentity::idForKey)
+                .mapNotNull { (id, keys) -> keys.singleOrNull()?.let { id to it } }
+                .toMap()
+            val saved = preferencesRepository.getCombinedLiveCategoryOrder(profile.identityKey).first()
+            fun portableKeys(ids: List<Long>): List<String> = ids.mapNotNull { id ->
+                idToKey[id].also { key ->
+                    if (key == null) unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                }
+            }
+            val pinnedKeys = saved.pinnedCategoryIds.mapNotNull { id ->
+                idToKey[id].also { key ->
+                    if (key == null) unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                }
+            }.distinct()
+            result += PortableCombinedCategoryOrderBackup(
+                profileIdentityKey = profile.identityKey,
+                sortMode = saved.sortMode.name,
+                normalCategoryKeys = portableKeys(saved.normalIds).distinct(),
+                pinnedOrderCategoryKeys = portableKeys(saved.pinnedIds).distinct(),
+                pinnedCategoryKeys = pinnedKeys
+            )
+        }
+        return result
+    }
+
     private suspend fun buildActiveLiveSourceBackup(
         providers: List<Provider>
     ): ActiveLiveSourceBackup? {
+        if (providers.isEmpty()) return null
         val source = (preferencesRepository.activeLiveSource ?: flowOf(null)).first() ?: return null
         val referencesById = providers.associate { it.id to it.toBackupProviderReference() }
         return when (source) {
@@ -2480,6 +3197,7 @@ class BackupManagerImpl @Inject constructor(
                 ActiveLiveSourceBackup(
                     type = "combined_m3u",
                     combinedProfileName = profile.name,
+                    combinedProfileIdentityKey = profile.identityKey,
                     combinedProfileProviders = memberProviders
                 )
             }
@@ -2605,7 +3323,8 @@ class BackupManagerImpl @Inject constructor(
                     icon = group.iconEmoji,
                     position = group.position,
                     createdAt = group.createdAt,
-                    members = members
+                    members = members,
+                    identityKey = group.identityKey
                 )
             }
         } else emptyList()
@@ -2670,6 +3389,8 @@ class BackupManagerImpl @Inject constructor(
                 backupData.portableSearchHistory.orEmpty().forEach { add(RESTORE_SECTION_SEARCH_HISTORY to it) }
                 backupData.portableContentPreferences.orEmpty().forEach { add(RESTORE_SECTION_CONTENT_PREFERENCES to it) }
                 backupData.portableVariantChoices.orEmpty().forEach { add(RESTORE_SECTION_VARIANT_CHOICES to it) }
+                backupData.portableProviderPreferences?.vodTrackPreferences.orEmpty()
+                    .forEach { add(RESTORE_SECTION_VOD_TRACK_PREFERENCES to it) }
             }
             if (plan.importMultiViewPresets) {
                 backupData.portableMultiViewPresetsV14.orEmpty().forEach { add(RESTORE_SECTION_MULTIVIEW to it) }
@@ -2691,6 +3412,7 @@ class BackupManagerImpl @Inject constructor(
                     is PortableHiddenContentBackup -> add(payload.content.provider)
                     is PortableContentPreferenceBackup -> add(payload.content.provider)
                     is PortableVariantChoiceBackup -> add(payload.selectedContent.provider)
+                    is PortableVodTrackPreferenceBackup -> add(payload.content.provider)
                     is PortableManualEpgMappingV14Backup -> add(payload.content.provider)
                     is PortableMultiViewPresetV14Backup -> addAll(payload.channels.map { it.provider })
                     is PortableCategoryReference -> add(payload.provider)
@@ -2734,13 +3456,28 @@ class BackupManagerImpl @Inject constructor(
                 if (plan.importMultiViewPresets) {
                     add(RESTORE_SECTION_REPLACE_SCOPE to ReplaceScopePayload(null, RESTORE_SECTION_MULTIVIEW))
                 }
+                val trackPreferencesBackup = backupData.portableProviderPreferences
+                    ?.takeIf { it.vodTrackPreferences != null }
+                if (plan.importPreferences && trackPreferencesBackup != null) {
+                    val trackProviders = trackPreferencesBackup.providers
+                        .plus(trackPreferencesBackup.vodTrackPreferences.orEmpty().map { it.content.provider })
+                        .distinct()
+                    trackProviders.forEach { trackProvider ->
+                        add(
+                            RESTORE_SECTION_REPLACE_SCOPE to ReplaceScopePayload(
+                                trackProvider,
+                                RESTORE_SECTION_VOD_TRACK_PREFERENCES
+                            )
+                        )
+                    }
+                }
             }
         } else emptyList()
         val pendingPayloads = replacementMarkers + contentPayloads
         if (pendingPayloads.isEmpty()) return null
         val ledgerDao = backupRestoreLedgerDao ?: if (backupData.version < 14) {
             // Compatibility for callers built against the pre-ledger constructor. Production
-            // schema 77 always supplies the DAO; unresolved legacy references remain reported.
+            // schema 81 always supplies the DAO; unresolved legacy references remain reported.
             return null
         } else {
             error("Durable backup restore storage is unavailable")
@@ -2755,6 +3492,7 @@ class BackupManagerImpl @Inject constructor(
                 is PortableHiddenContentBackup -> payload.content
                 is PortableContentPreferenceBackup -> payload.content
                 is PortableVariantChoiceBackup -> payload.selectedContent
+                is PortableVodTrackPreferenceBackup -> payload.content
                 is PortableManualEpgMappingV14Backup -> payload.content
                 is PortableMultiViewPresetV14Backup -> null
                 is PortableCategoryReference -> payload
@@ -2830,6 +3568,7 @@ class BackupManagerImpl @Inject constructor(
                     is PortableHiddenContentBackup -> add(payload.content.provider)
                     is PortableContentPreferenceBackup -> add(payload.content.provider)
                     is PortableVariantChoiceBackup -> add(payload.selectedContent.provider)
+                    is PortableVodTrackPreferenceBackup -> add(payload.content.provider)
                     is PortableManualEpgMappingV14Backup -> add(payload.content.provider)
                     is PortableMultiViewPresetV14Backup -> addAll(payload.channels.map { it.provider })
                     is PortableCategoryReference -> add(payload.provider)
@@ -2841,9 +3580,86 @@ class BackupManagerImpl @Inject constructor(
         )
     }
 
+    private suspend fun findCombinedGuideDefaultCategoryName(
+        categoryId: Long,
+        categoriesByProvider: Map<Long, List<com.streamvault.domain.model.Category>>
+    ): String? {
+        val source = (preferencesRepository.activeLiveSource ?: flowOf(null)).first()
+        val combinedSource = source as? ActiveLiveSource.CombinedM3uSource ?: return null
+        val members = combinedM3uProfileMemberDao
+            ?.getForProfileSync(combinedSource.profileId)
+            ?.filter { it.enabled }
+            .orEmpty()
+        val candidates = members.flatMap { member ->
+            categoriesByProvider[member.providerId].orEmpty()
+                .asSequence()
+                .filter { category ->
+                    category.type == ContentType.LIVE &&
+                        !category.isVirtual &&
+                        category.id != com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID
+                }
+                .map { category -> CombinedCategoryIdentity.keyForName(category.name) to category.name }
+                .toList()
+        }.filter { (key, _) -> CombinedCategoryIdentity.idForKey(key) == categoryId }
+        val matchingKeys = candidates.map { it.first }.distinct()
+        val matchingKey = matchingKeys.singleOrNull() ?: return null
+        return candidates.firstOrNull { it.first == matchingKey }?.second
+    }
+
+    private suspend fun buildPortableHiddenChannels(
+        providers: List<Provider>,
+        unresolved: MutableList<String>
+    ): List<PortableChannelReference> {
+        return providers.flatMap { provider ->
+            preferencesRepository.getHiddenChannelIds(provider.id).first().mapNotNull { channelId ->
+                channelDao.getById(channelId)?.takeIf { it.providerId == provider.id }?.let { channel ->
+                    provider.toBackupProviderReference().let { reference ->
+                        PortableChannelReference(
+                            reference,
+                            channel.streamId,
+                            channel.name,
+                            channel.streamUrl,
+                            channel.categoryId
+                        )
+                    }
+                } ?: run {
+                    unresolved += "Hidden channel id $channelId for provider ${provider.name} was not found during export"
+                    null
+                }
+            }
+        }
+    }
+
     internal suspend fun buildPortableProviderPreferences(
-        providers: List<Provider>
+        providers: List<Provider>,
+        includeSavedLibrary: Boolean = true
     ): PortableProviderPreferencesBackup {
+        if (providers.isEmpty()) {
+            // Provider deletion can leave DataStore selections after Room cascades remove
+            // their targets. Export global settings without reviving those local IDs.
+            val guideId = preferencesRepository.guideDefaultCategoryId.first()
+                ?.takeIf { it in PORTABLE_VIRTUAL_CATEGORY_IDS }
+            val homeId = preferencesRepository.defaultCategoryId.first()
+                ?.takeIf { it in PORTABLE_VIRTUAL_CATEGORY_IDS }
+            return PortableProviderPreferencesBackup(
+                guideDefaultVirtualCategoryId = guideId,
+                guideDefaultCategorySpecified = guideId != null,
+                homeDefaultVirtualCategoryId = homeId,
+                homeDefaultCategorySpecified = homeId != null,
+                pinnedCategoriesSpecified = true,
+                categorySortModesSpecified = true,
+                liveChannelOrdersSpecified = liveChannelOrderRepository != null,
+                combinedLiveChannelOrdersSpecified = liveChannelOrderRepository != null && combinedM3uProfileDao != null,
+                combinedLiveCategoryOrdersSpecified = combinedM3uProfileDao != null && combinedM3uProfileMemberDao != null,
+                epgTimeShiftsSpecified = true,
+                liveVariantSelectionsSpecified = true,
+                vodVariantSelectionsSpecified = true,
+                channelPreferencesSpecified = channelPreferenceDao != null,
+                vodTrackPreferences = emptyList(),
+                playbackQualityPreferences = emptyList<PortablePlaybackQualityPreferenceBackup>()
+                    .takeIf { playbackQualityPreferenceDao != null }
+            )
+        }
         val channels = channelDao
         val referencesById = providers.associate { it.id to it.toBackupProviderReference() }
         val unresolved = mutableListOf<String>()
@@ -2862,9 +3678,27 @@ class BackupManagerImpl @Inject constructor(
             }
         }
         val guideId = preferencesRepository.guideDefaultCategoryId.first()
+        val guideDefaultVirtualCategoryId = guideId?.takeIf { it in PORTABLE_VIRTUAL_CATEGORY_IDS }
+        val guideDefaultVirtualGroup = guideId
+            ?.takeIf { it < 0L && it !in PORTABLE_VIRTUAL_CATEGORY_IDS }
+            ?.let { categoryId ->
+                virtualGroupDao.getById(-categoryId)?.takeIf { it.contentType == ContentType.LIVE }
+            }
+            ?.let { group ->
+                referencesById[group.providerId]?.let { provider ->
+                    PortableVirtualGroupReference(provider, group.name, group.contentType, group.identityKey)
+                }
+            }
+        val guideDefaultCombinedCategoryName = guideId
+            ?.takeIf {
+                it != 0L && it !in PORTABLE_VIRTUAL_CATEGORY_IDS && guideDefaultVirtualGroup == null
+            }
+            ?.let { categoryId -> findCombinedGuideDefaultCategoryName(categoryId, categoriesByProvider) }
         val guideDefaultCategory = guideId
-            ?.takeUnless { it == 0L }
-            ?.takeUnless { it in PORTABLE_VIRTUAL_CATEGORY_IDS }
+            ?.takeIf {
+                it > 0L && guideDefaultVirtualCategoryId == null &&
+                    guideDefaultVirtualGroup == null && guideDefaultCombinedCategoryName == null
+            }
             ?.let { categoryId ->
                 val preferredProvider = activeProviderId?.let(categoriesByProvider::get)
                     ?.filter { it.id == categoryId }
@@ -2891,7 +3725,9 @@ class BackupManagerImpl @Inject constructor(
             }.also { reference ->
                 if (guideId != null &&
                     guideId != 0L &&
-                    guideId !in PORTABLE_VIRTUAL_CATEGORY_IDS &&
+                    guideDefaultVirtualCategoryId == null &&
+                    guideDefaultVirtualGroup == null &&
+                    guideDefaultCombinedCategoryName == null &&
                     reference == null
                 ) {
                     unresolved += "Guide category id $guideId was not found unambiguously during export"
@@ -2924,31 +3760,14 @@ class BackupManagerImpl @Inject constructor(
         val promotedGroups = preferencesRepository.promotedLiveGroupIds.first().mapNotNull { groupId ->
             virtualGroupDao.getById(groupId)?.let { group ->
                 referencesById[group.providerId]?.let { provider ->
-                    PortableVirtualGroupReference(provider, group.name, group.contentType)
+                    PortableVirtualGroupReference(provider, group.name, group.contentType, group.identityKey)
                 }
             } ?: run {
                 unresolved += "Promoted group id $groupId was not found during export"
                 null
             }
         }
-        val hiddenChannels = providers.flatMap { provider ->
-            preferencesRepository.getHiddenChannelIds(provider.id).first().mapNotNull { channelId ->
-                channels.getById(channelId)?.takeIf { it.providerId == provider.id }?.let { channel ->
-                    referencesById[provider.id]?.let { reference ->
-                        PortableChannelReference(
-                            reference,
-                            channel.streamId,
-                            channel.name,
-                            channel.streamUrl,
-                            channel.categoryId
-                        )
-                    }
-                } ?: run {
-                    unresolved += "Hidden channel id $channelId for provider ${provider.name} was not found during export"
-                    null
-                }
-            }
-        }
+        val hiddenChannels = if (includeSavedLibrary) buildPortableHiddenChannels(providers, unresolved) else emptyList()
         val hiddenCategories = providers.flatMap { provider ->
             val categories = categoriesByProvider[provider.id].orEmpty()
             ContentType.entries.flatMap { type ->
@@ -2991,6 +3810,122 @@ class BackupManagerImpl @Inject constructor(
                 }
             }.orEmpty()
         }
+        val providerLiveCategoryOrders = providers.mapNotNull { provider ->
+            val reference = referencesById[provider.id] ?: return@mapNotNull null
+            val order = (preferencesRepository.getLiveCategoryOrder(provider.id)
+                ?: flowOf(com.streamvault.domain.model.LiveCategoryOrder())).first()
+            if (order.normalIds.isEmpty() && order.pinnedIds.isEmpty() && order.personalIds.isEmpty()) return@mapNotNull null
+            val builtins = setOf(com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID,
+                com.streamvault.domain.model.VirtualCategoryIds.FAVORITES, com.streamvault.domain.model.VirtualCategoryIds.RECENT)
+            val groupsById = if (order.personalIds.any { it !in builtins }) {
+                virtualGroupDao.getByType(provider.id, ContentType.LIVE.name).first().associateBy { it.id }
+            } else emptyMap()
+            val personal = order.personalIds.mapNotNull { id ->
+                when (id) {
+                    com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID -> "all"
+                    com.streamvault.domain.model.VirtualCategoryIds.FAVORITES -> "favorites"
+                    com.streamvault.domain.model.VirtualCategoryIds.RECENT -> "recent"
+                    else -> groupsById[-id]?.identityKey?.takeIf(String::isNotBlank)?.let { "group:$it" }
+                        ?: run { unresolved += context.getString(R.string.backup_live_order_restore_issue); null }
+                }
+            }
+            PortableProviderLiveCategoryOrderBackup(reference, order.normalIds, order.pinnedIds, personal)
+        }
+        val liveChannelOrders = buildList {
+            val orderRepository = liveChannelOrderRepository ?: return@buildList
+            providers.forEach { provider ->
+                val providerReference = referencesById[provider.id] ?: return@forEach
+                val rawCategories = categoryDao?.getByProviderAndTypeSync(provider.id, ContentType.LIVE.name).orEmpty()
+                val rawChannels = channels.getByProviderSync(provider.id)
+                val byRemoteStreamId = rawChannels.filter { it.streamId != 0L }.associateBy { it.streamId }
+
+                suspend fun exportOrder(
+                    category: com.streamvault.domain.model.Category,
+                    portableCategory: PortableCategoryReference?,
+                    scopeOverride: LiveChannelOrderScope? = null,
+                    isFavorites: Boolean = false,
+                    portableGroup: PortableVirtualGroupReference? = null
+                ) {
+                    val scope = scopeOverride ?: liveChannelOrderScope(provider, category)
+                    val order = orderRepository.observe(scope).first()
+                    if (order.mode == com.streamvault.domain.model.LiveChannelOrderMode.USE_DEFAULT && order.manualKeys.isEmpty()) {
+                        return
+                    }
+                    val portableChannels = order.manualKeys.mapNotNull { key ->
+                        val streamId = key.removePrefix("stream:").takeIf { it != key }?.toLongOrNull()
+                        val row = streamId?.let(byRemoteStreamId::get)
+                        if (row == null) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                            null
+                        } else {
+                            PortableLiveChannelIdentity(providerReference, row.streamId)
+                        }
+                    }
+                    add(
+                        PortableLiveChannelOrderBackup(
+                            provider = providerReference,
+                            category = portableCategory,
+                            mode = order.mode.name,
+                            manualChannels = portableChannels.distinctBy { it.provider to it.streamId },
+                            isFavorites = isFavorites,
+                            group = portableGroup
+                        )
+                    )
+                }
+
+                rawCategories.forEach { category ->
+                    val domainCategory = category.toDomain()
+                    exportOrder(
+                        domainCategory,
+                        PortableCategoryReference(providerReference, category.name, ContentType.LIVE, category.categoryId)
+                    )
+                }
+                exportOrder(
+                    com.streamvault.domain.model.Category(
+                        id = com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID,
+                        name = "",
+                        type = ContentType.LIVE
+                    ),
+                    portableCategory = null
+                )
+                exportOrder(
+                    category = com.streamvault.domain.model.Category(
+                        id = com.streamvault.domain.model.VirtualCategoryIds.FAVORITES,
+                        name = "",
+                        type = ContentType.LIVE,
+                        isVirtual = true
+                    ),
+                    portableCategory = null,
+                    scopeOverride = liveFavoritesOrderScope(liveProviderOrderIdentity(provider)),
+                    isFavorites = true
+                )
+                virtualGroupDao.getByType(provider.id, ContentType.LIVE.name).first().forEach { entity ->
+                    val group = entity.toDomain()
+                    exportOrder(
+                        category = com.streamvault.domain.model.Category(
+                            id = -group.id,
+                            name = group.name,
+                            type = ContentType.LIVE,
+                            isVirtual = true
+                        ),
+                        portableCategory = null,
+                        scopeOverride = liveCustomGroupOrderScope(provider, group),
+                        portableGroup = PortableVirtualGroupReference(
+                            providerReference,
+                            group.name,
+                            group.contentType,
+                            group.identityKey
+                        )
+                    )
+                }
+            }
+        }
+        val combinedLiveChannelOrders = buildCombinedLiveChannelOrderBackups(
+            providers = providers,
+            referencesById = referencesById,
+            unresolved = unresolved
+        )
+        val combinedLiveCategoryOrders = buildCombinedCategoryOrderBackups(providers, unresolved)
         val epgTimeShifts = (preferencesRepository.epgTimeShiftsByProvider ?: flowOf(emptyMap()))
             .first().mapNotNull { (providerId, minutes) ->
                 referencesById[providerId]?.let { reference ->
@@ -3030,11 +3965,62 @@ class BackupManagerImpl @Inject constructor(
                 )
             }
         }
+        val vodTrackPreferences = (preferencesRepository.vodTrackPreferencesByScope ?: flowOf(emptyMap()))
+            .first()
+            .mapNotNull { (scope, trackPreferences) ->
+                val providerReference = referencesById[scope.providerId]
+                    ?: return@mapNotNull null
+                val contentReference = when (scope) {
+                    is VodTrackPreferenceScope.Movie -> movieDao.getById(scope.contentId)
+                        ?.takeIf { it.providerId == scope.providerId }
+                        ?.toPortableContentReference(providerReference)
+                    is VodTrackPreferenceScope.Series -> seriesDao.getById(scope.contentId)
+                        ?.takeIf { it.providerId == scope.providerId }
+                        ?.toPortableContentReference(providerReference)
+                } ?: return@mapNotNull null
+                PortableVodTrackPreferenceBackup(contentReference, trackPreferences)
+            }
+            .distinctBy { it.content.provider to it.content.contentType to it.content.remoteContentId }
+        val playbackQualityPreferences = playbackQualityPreferenceDao?.getAllSync().orEmpty().mapNotNull { entity ->
+            val providerReference = referencesById[entity.providerId]
+                ?: run {
+                    unresolved += "Playback quality preference for provider ${entity.providerId} was not found during export"
+                    return@mapNotNull null
+                }
+            val scopeType = PlaybackQualityPreferenceScopeType.fromStorage(entity.scopeType)
+                ?: run {
+                    unresolved += "Playback quality preference has an unknown scope type"
+                    return@mapNotNull null
+                }
+            val scope = PlaybackQualityPreferenceScope(
+                providerId = entity.providerId,
+                type = scopeType,
+                key = entity.scopeKey,
+                identityVersion = entity.identityVersion
+            )
+            if (!scope.isValid()) {
+                unresolved += "Playback quality preference has an invalid stable scope key"
+                return@mapNotNull null
+            }
+            val preference = entity.toDomainPreference()
+            PortablePlaybackQualityPreferenceBackup(
+                provider = providerReference,
+                scopeType = scopeType.storageValue,
+                scopeKey = entity.scopeKey,
+                identityVersion = entity.identityVersion,
+                heightOverride = preference.maxVideoHeight.portableHeightMode(),
+                maxVideoHeight = preference.maxVideoHeight.portableHeight(),
+                bitrateOverride = preference.maxVideoBitrateBps.portableBitrateMode(),
+                maxVideoBitrateBps = preference.maxVideoBitrateBps.portableBitrate()
+            )
+        }.distinctBy { it.provider to it.scopeType to it.scopeKey to it.identityVersion }
         return PortableProviderPreferencesBackup(
             providers = referencesById.values.toList(),
             activeProvider = activeProvider,
             guideDefaultCategory = guideDefaultCategory,
-            guideDefaultVirtualCategoryId = guideId?.takeIf { it in PORTABLE_VIRTUAL_CATEGORY_IDS },
+            guideDefaultVirtualCategoryId = guideDefaultVirtualCategoryId,
+            guideDefaultVirtualGroup = guideDefaultVirtualGroup,
+            guideDefaultCombinedCategoryName = guideDefaultCombinedCategoryName,
             guideDefaultCategorySpecified = guideId != null && guideId != 0L,
             promotedLiveGroups = promotedGroups.distinct(),
             hiddenChannels = hiddenChannels.distinct(),
@@ -3043,6 +4029,15 @@ class BackupManagerImpl @Inject constructor(
             pinnedCategoriesSpecified = true,
             categorySortModes = categorySortModes.distinct(),
             categorySortModesSpecified = true,
+            providerLiveCategoryOrders = providerLiveCategoryOrders,
+            liveChannelOrders = liveChannelOrders.distinctBy {
+                Triple(it.provider to it.category, it.isFavorites, it.group?.identityKey to it.mode)
+            },
+            liveChannelOrdersSpecified = liveChannelOrderRepository != null,
+            combinedLiveChannelOrders = combinedLiveChannelOrders.orEmpty(),
+            combinedLiveChannelOrdersSpecified = liveChannelOrderRepository != null && combinedM3uProfileDao != null,
+            combinedLiveCategoryOrders = combinedLiveCategoryOrders.orEmpty(),
+            combinedLiveCategoryOrdersSpecified = combinedM3uProfileDao != null && combinedM3uProfileMemberDao != null,
             epgTimeShifts = epgTimeShifts.distinct(),
             epgTimeShiftsSpecified = true,
             liveVariantSelections = liveVariantSelections.distinct(),
@@ -3054,7 +4049,9 @@ class BackupManagerImpl @Inject constructor(
             channelPreferencesSpecified = channelPreferenceDao != null,
             homeDefaultCategory = homeDefaultCategory,
             homeDefaultVirtualCategoryId = homeDefaultId?.takeIf { it in PORTABLE_VIRTUAL_CATEGORY_IDS },
-            homeDefaultCategorySpecified = homeDefaultId != null
+            homeDefaultCategorySpecified = homeDefaultId != null,
+            vodTrackPreferences = vodTrackPreferences,
+            playbackQualityPreferences = playbackQualityPreferences.takeIf { playbackQualityPreferenceDao != null }
         )
     }
 
@@ -3100,70 +4097,93 @@ class BackupManagerImpl @Inject constructor(
         }
     }
 
+    // An explicitly empty section is intentional; an absent section was not exported.
     private fun BackupData.isStructurallyEmpty(): Boolean =
-        preferences.isNullOrEmpty() &&
-            providers.isNullOrEmpty() &&
-            providerSnapshots.isNullOrEmpty() &&
-            providerCredentials.isNullOrEmpty() &&
-            favorites.isNullOrEmpty() &&
-            virtualGroups.isNullOrEmpty() &&
-            playbackHistory.isNullOrEmpty() &&
-            multiViewPresets.orEmpty().all { it.value.isEmpty() } &&
-            portableMultiViewPresets.orEmpty().all { it.value.isEmpty() } &&
-            protectedCategories.isNullOrEmpty() &&
-            scheduledRecordings.isNullOrEmpty() &&
+        preferences == null &&
+            providers == null &&
+            providerSnapshots == null &&
+            providerCredentials == null &&
+            sportsProviders == null &&
+            sportsProviderCredentials == null &&
+            favorites == null &&
+            virtualGroups == null &&
+            playbackHistory == null &&
+            multiViewPresets == null &&
+            portableMultiViewPresets == null &&
+            protectedCategories == null &&
+            scheduledRecordings == null &&
             portableProviderPreferences == null &&
             recordingStorage == null &&
-            epgSources.isNullOrEmpty() &&
-            providerEpgAssignments.isNullOrEmpty() &&
-            manualEpgMappings.isNullOrEmpty() &&
-            m3uClassificationOverrides.isNullOrEmpty() &&
-            m3uClassificationRules.isNullOrEmpty() &&
-            programReminders.isNullOrEmpty() &&
-            combinedM3uProfiles.isNullOrEmpty() &&
+            epgSources == null &&
+            providerEpgAssignments == null &&
+            manualEpgMappings == null &&
+            m3uClassificationOverrides == null &&
+            m3uClassificationRules == null &&
+            programReminders == null &&
+            combinedM3uProfiles == null &&
             activeLiveSource == null &&
-            portableFavorites.isNullOrEmpty() &&
-            portableCustomGroups.isNullOrEmpty() &&
-            portablePlaybackHistory.isNullOrEmpty() &&
-            portableProtectedContent.isNullOrEmpty() &&
-            portableSearchHistory.isNullOrEmpty() &&
-            portableHiddenContent.isNullOrEmpty()
-            && portableContentPreferences.isNullOrEmpty()
-            && portableVariantChoices.isNullOrEmpty()
-            && portableManualEpgMappings.isNullOrEmpty()
-            && portableMultiViewPresetsV14.isNullOrEmpty()
+            portableFavorites == null &&
+            portableCustomGroups == null &&
+            portablePlaybackHistory == null &&
+            portableProtectedContent == null &&
+            portableSearchHistory == null &&
+            portableHiddenContent == null
+            && portableContentPreferences == null
+            && portableVariantChoices == null
+            && portableManualEpgMappings == null
+            && portableMultiViewPresetsV14 == null
+            && stremioAddons == null
+            && stremioPlaybackHistory == null
 
     private suspend fun capturePreferenceSnapshot(providerEntities: List<ProviderEntity>): Map<String, String> {
         val parentalPinBackup = preferencesRepository.exportParentalPinBackup()
         return buildMap {
+            putAll(automaticSyncPreferenceBackup(providerEntities))
             put("parentalControlLevel", preferencesRepository.parentalControlLevel.first().toString())
             put("parentalPinHash", parentalPinBackup?.hash.orEmpty())
             put("parentalPinSalt", parentalPinBackup?.saltBase64.orEmpty())
             put("appLanguage", preferencesRepository.appLanguage.first())
             put("appTimeFormat", preferencesRepository.appTimeFormat.first().storageValue)
+            put("appTheme", preferencesRepository.appTheme.first().storageValue)
             put("defaultViewMode", preferencesRepository.defaultViewMode.first().orEmpty())
             put("appLandingDestination", preferencesRepository.appLandingDestination.first().storageValue)
+            put("dontAskProviderSetupAgain", preferencesRepository.dontAskProviderSetupAgain.first().toString())
             put("appTopLevelDestinations", preferencesRepository.appTopLevelDestinations.first().joinToString(",") { it.storageValue })
+            putAll(sportsSourcePreferenceBackup())
             put("appHomeDashboardShelves", preferencesRepository.appHomeDashboardShelves.first().joinToString(",") { it.storageValue })
             put("remoteShortcutPreferences", gson.toJson(preferencesRepository.remoteShortcutPreferences.first()))
             put("liveTvCategoryFilters", preferencesRepository.liveTvCategoryFilters.first().joinToString("\n"))
             put("liveTvQuickFilterVisibility", preferencesRepository.liveTvQuickFilterVisibility.first() ?: "always")
             put("liveTvChannelMode", preferencesRepository.liveTvChannelMode.first().orEmpty())
+            put("liveTvAutoHideCategories", preferencesRepository.liveTvAutoHideCategories.first().toString())
             put("showLiveSourceSwitcher", preferencesRepository.showLiveSourceSwitcher.first().toString())
             put("showFavoritesCategory", preferencesRepository.showFavoritesCategory.first().toString())
             put("showAllChannelsCategory", preferencesRepository.showAllChannelsCategory.first().toString())
             put("showRecentChannelsCategory", preferencesRepository.showRecentChannelsCategory.first().toString())
             put("hideDecorativeLiveRows", preferencesRepository.hideDecorativeLiveRows.first().toString())
+            put("defaultLiveChannelOrder", preferencesRepository.defaultLiveChannelOrder.first().name)
             put("liveChannelNumberingMode", preferencesRepository.liveChannelNumberingMode.first().name)
             put("liveChannelGroupingMode", preferencesRepository.liveChannelGroupingMode.first().name)
             put("groupedChannelLabelMode", preferencesRepository.groupedChannelLabelMode.first().name)
             put("liveVariantPreferenceMode", preferencesRepository.liveVariantPreferenceMode.first().name)
             put("vodViewMode", preferencesRepository.vodViewMode.first().orEmpty())
+            put("movieFeaturedMode", preferencesRepository.movieFeaturedMode.first().orEmpty())
+            put("seriesFeaturedMode", preferencesRepository.seriesFeaturedMode.first().orEmpty())
+            put("vodTypeBadgeAsIcon", preferencesRepository.vodTypeBadgeAsIcon.first().toString())
             put("vodInfiniteScroll", preferencesRepository.vodInfiniteScroll.first().toString())
+            put("vodPortalSearch", preferencesRepository.vodPortalSearch.first().toString())
+            put("showTraktTrendingMovies", preferencesRepository.showTraktTrendingMovies.first().toString())
+            put("showTraktPopularMovies", preferencesRepository.showTraktPopularMovies.first().toString())
+            put("showTraktTrendingSeries", preferencesRepository.showTraktTrendingSeries.first().toString())
+            put("showTraktPopularSeries", preferencesRepository.showTraktPopularSeries.first().toString())
+            put("traktScrobblingEnabled", preferencesRepository.scrobblingEnabled.first().toString())
+            put("traktHistorySyncEnabled", preferencesRepository.historySyncEnabled.first().toString())
             put("vodCategoryLoadMode", preferencesRepository.vodCategoryLoadMode.first().storageValue)
             put("vodDuplicateHandlingMode", preferencesRepository.vodDuplicateHandlingMode.first().storageValue)
             put("vodVariantPreferenceMode", preferencesRepository.vodVariantPreferenceMode.first().storageValue)
             put("playerMediaSessionEnabled", preferencesRepository.playerMediaSessionEnabled.first().toString())
+            put("playerBackButtonVisibility", preferencesRepository.playerBackButtonVisibility.first().storageValue)
+            put("playerConfirmClosePlayback", preferencesRepository.playerConfirmClosePlayback.first().toString())
             put("playerFastRetryOnTransientFailures", preferencesRepository.playerFastRetryOnTransientFailures.first().toString())
             put("playerAudioDecoderMode", preferencesRepository.playerAudioDecoderMode.first().name)
             put("playerVideoDecoderMode", preferencesRepository.playerVideoDecoderMode.first().name)
@@ -3182,22 +4202,37 @@ class BackupManagerImpl @Inject constructor(
             put("multiViewCenterTwoSlotLayout", preferencesRepository.multiViewCenterTwoSlotLayout.first().toString())
             put("multiViewRespectProviderConnectionLimit", preferencesRepository.multiViewRespectProviderConnectionLimit.first().toString())
             put("preferredAudioLanguage", preferencesRepository.preferredAudioLanguage.first() ?: "auto")
+            put(
+                "playerVodTrackPreferences",
+                gson.toJson(
+                    (preferencesRepository.globalVodTrackPreferences ?: flowOf(null)).first()
+                        ?: VodTrackPreferences()
+                )
+            )
             put("playerSubtitleTextScale", preferencesRepository.playerSubtitleTextScale.first().toString())
             put("playerSubtitleTextColor", preferencesRepository.playerSubtitleTextColor.first().toString())
             put("playerSubtitleBackgroundColor", preferencesRepository.playerSubtitleBackgroundColor.first().toString())
+            put("pinnedSubtitleLanguages", preferencesRepository.pinnedSubtitleLanguages.first().joinToString("\n"))
             put("playerLiveTranslationEnabled", preferencesRepository.playerLiveTranslationEnabled.first().toString())
             put("playerLiveTranslationEndpoint", preferencesRepository.playerLiveTranslationEndpoint.first())
+            put("m3uCatchUpQueryFormat", preferencesRepository.m3uCatchUpQueryFormat.first())
             put("playerControlsTimeoutSeconds", preferencesRepository.playerControlsTimeoutSeconds.first().toString())
             put("playerLiveOverlayTimeoutSeconds", preferencesRepository.playerLiveOverlayTimeoutSeconds.first().toString())
+            put("playerLiveClockEnabled", preferencesRepository.playerLiveClockEnabled.first().toString())
+            put("playerLiveClockPosition", preferencesRepository.playerLiveClockPosition.first().storageValue)
+            put("playerLiveClockSize", preferencesRepository.playerLiveClockSize.first().storageValue)
+            put("playerLiveClockFont", preferencesRepository.playerLiveClockFont.first().storageValue)
             put("playerNoticeTimeoutSeconds", preferencesRepository.playerNoticeTimeoutSeconds.first().toString())
             put("playerDiagnosticsTimeoutSeconds", preferencesRepository.playerDiagnosticsTimeoutSeconds.first().toString())
             put("playerWifiMaxVideoHeight", (preferencesRepository.playerWifiMaxVideoHeight.first() ?: 0).toString())
             put("playerEthernetMaxVideoHeight", (preferencesRepository.playerEthernetMaxVideoHeight.first() ?: 0).toString())
+            put("playbackQualityPreferences", gson.toJson(preferencesRepository.playbackQualityPreferences.first()))
             put("playerTimeshiftEnabled", preferencesRepository.playerTimeshiftEnabled.first().toString())
             put("playerTimeshiftDepthMinutes", preferencesRepository.playerTimeshiftDepthMinutes.first().toString())
             put("playerTimeshiftBackend", preferencesRepository.playerTimeshiftBackend.first().name)
             put("defaultStopPlaybackTimerMinutes", preferencesRepository.defaultStopPlaybackTimerMinutes.first().toString())
             put("defaultIdleStandbyTimerMinutes", preferencesRepository.defaultIdleStandbyTimerMinutes.first().toString())
+            put("playerRefreshRateMatchingEnabled", preferencesRepository.playerRefreshRateMatchingEnabled.first().toString())
             put("preventStandbyDuringPlayback", preferencesRepository.preventStandbyDuringPlayback.first().toString())
             put("zapAutoRevert", preferencesRepository.zapAutoRevert.first().toString())
             put("autoPlayNextEpisode", preferencesRepository.autoPlayNextEpisode.first().toString())
@@ -3208,6 +4243,7 @@ class BackupManagerImpl @Inject constructor(
             put("recordingPaddingAfterMinutes", preferencesRepository.recordingPaddingAfterMinutes.first().toString())
             put("maxConcurrentStreams", preferencesRepository.maxConcurrentStreams.first().toString())
             put("isIncognitoMode", preferencesRepository.isIncognitoMode.first().toString())
+            put("hideStremioAddons", preferencesRepository.hideStremioAddons.first().toString())
             put("useXtreamTextClassification", preferencesRepository.useXtreamTextClassification.first().toString())
             put("xtreamBase64TextCompatibility", preferencesRepository.xtreamBase64TextCompatibility.first().toString())
             put("guideDensity", preferencesRepository.guideDensity.first() ?: "")
@@ -3223,6 +4259,12 @@ class BackupManagerImpl @Inject constructor(
             put(RESTORE_SNAPSHOT_PRESET_3, preferencesRepository.getMultiViewPreset(2).first().joinToString(","))
             channelPreferenceDao?.getAllSync()?.let { preferences ->
                 put(RESTORE_SNAPSHOT_CHANNEL_PREFERENCES, gson.toJson(preferences, CHANNEL_PREFERENCE_ENTITY_LIST_TYPE))
+            }
+            playbackQualityPreferenceDao?.getAllSync()?.let { preferences ->
+                put(
+                    RESTORE_SNAPSHOT_PLAYBACK_QUALITY_PREFERENCES,
+                    gson.toJson(preferences, PLAYBACK_QUALITY_PREFERENCE_ENTITY_LIST_TYPE)
+                )
             }
             providerEntities.forEach { provider ->
                 put(
@@ -3267,14 +4309,36 @@ class BackupManagerImpl @Inject constructor(
                 )
             }
         }.also { snapshot ->
-            PreferenceBackupRegistry.requirePortableCodecs(snapshot.keys)
+            PreferenceBackupRegistry.requirePortableCodecs(
+                snapshot.keys.filterNot { it.startsWith("__restore_snapshot_") }.toSet()
+            )
         }
+    }
+
+    private suspend fun sportsSourcePreferenceBackup(): Map<String, String> {
+        val events = preferencesRepository.eventSourcePreference.first()
+        val scores = preferencesRepository.scoreSourcePreference.first()
+        val standings = preferencesRepository.standingsSourcePreference.first()
+        val metadata = preferencesRepository.metadataSourcePreference.first()
+        return mapOf(
+            "sportsEventSourceMode" to events.mode.name,
+            "sportsEventSourceInstanceId" to events.providerInstanceId.orEmpty(),
+            "sportsScoreSourceMode" to scores.mode.name,
+            "sportsScoreSourceInstanceId" to scores.providerInstanceId.orEmpty(),
+            "sportsStandingsSourceMode" to standings.mode.name,
+            "sportsStandingsSourceInstanceId" to standings.providerInstanceId.orEmpty(),
+            "sportsMetadataSourceMode" to metadata.mode.name,
+            "sportsMetadataSourceInstanceId" to metadata.providerInstanceId.orEmpty()
+        )
     }
 
     private suspend fun restoreCheckpointPreferenceSnapshot(snapshot: Map<String, String>) {
         restorePreferences(snapshot)
         snapshot[RESTORE_SNAPSHOT_CHANNEL_PREFERENCES]?.let { encoded ->
             restoreChannelPreferenceSnapshot(encoded)
+        }
+        snapshot[RESTORE_SNAPSHOT_PLAYBACK_QUALITY_PREFERENCES]?.let { encoded ->
+            restorePlaybackQualityPreferenceSnapshot(encoded)
         }
         snapshot["lastActiveProviderId"]?.toLongOrNull()?.let {
             preferencesRepository.setLastActiveProviderId(it)
@@ -3290,6 +4354,16 @@ class BackupManagerImpl @Inject constructor(
         ).orEmpty()
         dao.deleteAll()
         preferences.forEach { preference -> dao.upsert(preference) }
+    }
+
+    private suspend fun restorePlaybackQualityPreferenceSnapshot(encoded: String) {
+        val dao = playbackQualityPreferenceDao ?: return
+        val preferences = gson.fromJson<List<PlaybackQualityPreferenceEntity>>(
+            encoded,
+            PLAYBACK_QUALITY_PREFERENCE_ENTITY_LIST_TYPE
+        ).orEmpty()
+        dao.deleteAll()
+        preferences.forEach { dao.upsert(it) }
     }
 
     private suspend fun restoreCheckpointMultiViewPresets(snapshot: Map<String, String>) {
@@ -3337,6 +4411,43 @@ class BackupManagerImpl @Inject constructor(
         return unresolved.distinct()
     }
 
+    /** Legacy profile IDs were local row IDs; never resolve them directly on another device. */
+    internal suspend fun remapLegacyCombinedOrderReferences(
+        backup: BackupData,
+        portable: PortableProviderPreferencesBackup,
+        storedProviders: List<Provider>
+    ): PortableProviderPreferencesBackup {
+        val legacy = Regex("legacy-combined-[0-9]+")
+        if (portable.combinedLiveChannelOrders.none { it.profileIdentityKey.matches(legacy) } &&
+            portable.combinedLiveCategoryOrders.none { it.profileIdentityKey.matches(legacy) }) return portable
+        val sourceProfiles = backup.combinedM3uProfiles.orEmpty().filter { it.identityKey?.matches(legacy) == true }
+            .groupBy { it.identityKey }
+        val localProfiles = combinedM3uProfileDao?.getAll()?.first().orEmpty()
+        val localMembers = combinedM3uProfileMemberDao
+        val providersById = storedProviders.associateBy { it.id }
+        val mapped = mutableMapOf<String, String>()
+        if (localMembers != null) for ((key, candidates) in sourceProfiles) {
+            val source = candidates.singleOrNull() ?: continue
+            val sourceMembers = source.members.sortedBy { it.priority }.map { it.provider }
+            if (sourceMembers.isEmpty()) continue
+            val matching = mutableListOf<com.streamvault.data.local.entity.CombinedM3uProfileEntity>()
+            for (local in localProfiles.filter { it.name.equals(source.name, true) }) {
+                val localReferences = localMembers.getForProfileSync(local.id).sortedBy { it.priority }
+                    .mapNotNull { providersById[it.providerId]?.toBackupProviderReference() }
+                if (localReferences == sourceMembers && !local.identityKey.matches(legacy)) matching += local
+            }
+            matching.singleOrNull()?.let { mapped[checkNotNull(key)] = it.identityKey }
+        }
+        fun resolve(key: String): String {
+            if (!key.matches(legacy)) return key
+            return mapped[key] ?: "unresolved-legacy:$key"
+        }
+        return portable.copy(
+            combinedLiveChannelOrders = portable.combinedLiveChannelOrders.map { it.copy(profileIdentityKey = resolve(it.profileIdentityKey)) },
+            combinedLiveCategoryOrders = portable.combinedLiveCategoryOrders.map { it.copy(profileIdentityKey = resolve(it.profileIdentityKey)) }
+        )
+    }
+
     private suspend fun restorePortableProviderPreferences(
         portable: PortableProviderPreferencesBackup,
         storedProviders: List<Provider>
@@ -3353,15 +4464,26 @@ class BackupManagerImpl @Inject constructor(
             addAll(portable.providers)
             portable.activeProvider?.let(::add)
             portable.guideDefaultCategory?.provider?.let(::add)
+            portable.guideDefaultVirtualGroup?.provider?.let(::add)
             portable.promotedLiveGroups.forEach { add(it.provider) }
             portable.hiddenChannels.forEach { add(it.provider) }
             portable.hiddenCategories.forEach { add(it.provider) }
             portable.pinnedCategories.forEach { add(it.provider) }
             portable.categorySortModes.forEach { add(it.provider) }
+            portable.providerLiveCategoryOrders.orEmpty().forEach { add(it.provider) }
+            portable.liveChannelOrders.forEach { order ->
+                add(order.provider)
+                order.group?.provider?.let(::add)
+                order.manualChannels.forEach { add(it.provider) }
+            }
+            portable.combinedLiveChannelOrders.forEach { order ->
+                order.manualChannels.forEach { add(it.provider) }
+            }
             portable.epgTimeShifts.forEach { add(it.provider) }
             portable.liveVariantSelections.forEach { add(it.provider) }
             portable.vodVariantSelections.forEach { add(it.provider) }
             portable.channelPreferences.forEach { add(it.channel.provider) }
+            portable.playbackQualityPreferences.orEmpty().forEach { add(it.provider) }
         }
         val resolvedProviders = referencedProviders.mapNotNull { reference ->
             resolveProvider(reference)?.let { reference to it }
@@ -3369,6 +4491,357 @@ class BackupManagerImpl @Inject constructor(
         }.toMap()
         val categories = resolvedProviders.values.associate { provider ->
             provider.id to categoryRepository.getCategories(provider.id).first()
+        }
+        if (portable.combinedLiveCategoryOrdersSpecified) {
+            val profileDao = combinedM3uProfileDao
+            val memberDao = combinedM3uProfileMemberDao
+            if (profileDao == null || memberDao == null) {
+                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+            } else {
+                val profilesByIdentity = profileDao.getAll().first().groupBy { it.identityKey }
+                val storedProvidersById = storedProviders.associateBy { it.id }
+                val seenProfiles = hashSetOf<String>()
+                portable.combinedLiveCategoryOrders.forEach { saved ->
+                    val keys = saved.normalCategoryKeys + saved.pinnedOrderCategoryKeys + saved.pinnedCategoryKeys
+                    val validKeys = keys.all { key ->
+                        key.isNotBlank() && CombinedCategoryIdentity.keyForName(key) == key
+                    } && saved.normalCategoryKeys.distinct().size == saved.normalCategoryKeys.size &&
+                        saved.pinnedOrderCategoryKeys.distinct().size == saved.pinnedOrderCategoryKeys.size &&
+                        saved.pinnedCategoryKeys.distinct().size == saved.pinnedCategoryKeys.size
+                    val mode = com.streamvault.domain.model.CategorySortMode.entries
+                        .firstOrNull { it.name == saved.sortMode }
+                    if (saved.profileIdentityKey.isBlank() || !seenProfiles.add(saved.profileIdentityKey) ||
+                        !validKeys || mode == null
+                    ) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val profile = profilesByIdentity[saved.profileIdentityKey]?.singleOrNull()
+                    if (profile == null) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val categoryNames = memberDao.getForProfileSync(profile.id)
+                        .filter { it.enabled }
+                        .flatMap { member ->
+                            val provider = storedProvidersById[member.providerId]
+                            if (provider == null) emptyList() else categoryRepository.getCategories(provider.id).first()
+                                .filter { it.type == ContentType.LIVE && !it.isVirtual }
+                                .map { it.name }
+                        }
+                        .map(CombinedCategoryIdentity::keyForName)
+                        .filter(String::isNotBlank)
+                        .distinct()
+                    val currentCategoryIds = categoryNames.map(CombinedCategoryIdentity::idForKey)
+                    val currentIdsByKey = categoryNames.associateWith(CombinedCategoryIdentity::idForKey)
+                    val pins = saved.pinnedCategoryKeys.mapNotNull(currentIdsByKey::get).toSet()
+                    val normalIds = (saved.normalCategoryKeys.mapNotNull(currentIdsByKey::get) + currentCategoryIds).distinct()
+                    val pinnedIds = (saved.pinnedOrderCategoryKeys.mapNotNull(currentIdsByKey::get) + pins).distinct()
+                    val identity = profile.identityKey
+                    val current = preferencesRepository.getCombinedLiveCategoryOrder(identity).first()
+                    val requested = com.streamvault.domain.model.LiveCategoryOrder(
+                        sortMode = mode,
+                        normalIds = normalIds,
+                        pinnedIds = pinnedIds,
+                        personalIds = emptyList(),
+                        pinnedCategoryIds = pins
+                    )
+                    when (preferencesRepository.saveCombinedLiveCategoryOrder(identity, current.revision, requested)) {
+                        is com.streamvault.domain.model.SaveLiveCategoryOrderResult.Saved -> Unit
+                        is com.streamvault.domain.model.SaveLiveCategoryOrderResult.Conflict ->
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                    }
+                }
+            }
+        }
+        if (portable.liveChannelOrdersSpecified) {
+            val orderRepository = liveChannelOrderRepository
+            if (orderRepository == null) {
+                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+            } else {
+                resolvedProviders.forEach { (providerReference, provider) ->
+                    val rawCategories = categoryDao?.getByProviderAndTypeSync(provider.id, ContentType.LIVE.name).orEmpty()
+                    val liveCategories = if (categoryDao != null) {
+                        rawCategories.map { it.toDomain() }
+                    } else {
+                        categories[provider.id].orEmpty().filter { it.type == ContentType.LIVE && !it.isVirtual }
+                    }
+                    val providerChannels = channels.getByProviderSync(provider.id).map { it.toDomain() }
+                    val sourceOrders = portable.liveChannelOrders.filter {
+                        it.provider == providerReference && !it.isFavorites && it.group == null
+                    }
+
+                    suspend fun restoreOrder(
+                        category: com.streamvault.domain.model.Category,
+                        categoryReference: PortableCategoryReference?,
+                        scopeOverride: LiveChannelOrderScope? = null,
+                        isFavorites: Boolean = false,
+                        groupReference: PortableVirtualGroupReference? = null,
+                        completeRowsOverride: List<com.streamvault.domain.model.Channel>? = null,
+                        candidateOrders: List<PortableLiveChannelOrderBackup> = sourceOrders
+                    ) {
+                        val scope = scopeOverride ?: liveChannelOrderScope(provider, category)
+                        val matching = candidateOrders.filter { saved ->
+                            val savedCategory = saved.category
+                            when {
+                                groupReference != null -> savedCategory == null && saved.group?.let { backupGroup ->
+                                    backupGroup.provider == groupReference.provider &&
+                                        backupGroup.contentType == groupReference.contentType &&
+                                        if (!backupGroup.identityKey.isNullOrBlank() && !groupReference.identityKey.isNullOrBlank()) {
+                                            backupGroup.identityKey == groupReference.identityKey
+                                        } else backupGroup.name.equals(groupReference.name, ignoreCase = true)
+                                } == true
+                                isFavorites -> savedCategory == null && saved.isFavorites && saved.group == null
+                                categoryReference == null -> savedCategory == null && !saved.isFavorites && saved.group == null
+                                savedCategory == null -> false
+                                saved.isFavorites || saved.group != null -> false
+                                savedCategory.provider != providerReference -> false
+                                savedCategory.type != ContentType.LIVE -> false
+                                else -> savedCategory.remoteCategoryId == categoryReference.remoteCategoryId
+                            }
+                        }
+                        if (matching.size > 1) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                            return
+                        }
+                        val saved = matching.singleOrNull()
+                        val mode = saved?.mode?.let { name -> LiveChannelOrderMode.entries.firstOrNull { it.name == name } }
+                        if (saved != null && mode == null) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        }
+                        val restoredMode = mode ?: LiveChannelOrderMode.USE_DEFAULT
+                        val identityRows = saved?.manualChannels.orEmpty().mapNotNull { identity ->
+                            if (identity.provider != providerReference) {
+                                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                                return@mapNotNull null
+                            }
+                            providerChannels.singleOrNull { it.streamId == identity.streamId }
+                                ?: run {
+                                    unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                                    null
+                                }
+                        }
+                        val proposedKeys = identityRows.map { "stream:${it.streamId}" }
+                        if (proposedKeys.distinct().size != proposedKeys.size) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                            return
+                        }
+                        val completeRows = completeRowsOverride ?: if (categoryReference == null) providerChannels else {
+                            providerChannels.filter { it.categoryId == category.id }
+                        }
+                        val completeKeys = completeRows.asSequence()
+                            .mapNotNull { it.streamId.takeIf { streamId -> streamId != 0L }?.let { streamId -> "stream:$streamId" } }
+                            .distinct()
+                            .toList()
+                        val baseOrder = if (restoredMode == LiveChannelOrderMode.MANUAL || proposedKeys.isNotEmpty()) {
+                            LiveChannelOrder(restoredMode, proposedKeys).reconcile(completeKeys)
+                        } else {
+                            LiveChannelOrder(restoredMode)
+                        }
+                        val current = orderRepository.observe(scope).first()
+                        val requested = baseOrder.copy(revision = current.revision, catalogRevision = current.catalogRevision)
+                        when (orderRepository.save(scope, current.revision, requested)) {
+                            is LiveChannelOrderSaveResult.Saved -> Unit
+                            is LiveChannelOrderSaveResult.Conflict ->
+                                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        }
+                    }
+
+                    liveCategories.forEach { category ->
+                        val remoteId = rawCategories.firstOrNull { it.categoryId == category.id }?.categoryId
+                            ?: category.id
+                        val categoryReferenceFromBackup = PortableCategoryReference(
+                            providerReference,
+                            category.name,
+                            ContentType.LIVE,
+                            remoteId
+                        )
+                        val backupCategory = sourceOrders.mapNotNull { it.category }
+                            .firstOrNull { it.provider == providerReference && it.type == ContentType.LIVE && it.remoteCategoryId == remoteId }
+                        val portableCategory = backupCategory ?: categoryReferenceFromBackup
+                        restoreOrder(category, portableCategory)
+                    }
+                    restoreOrder(
+                        com.streamvault.domain.model.Category(
+                            id = com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID,
+                            name = "",
+                            type = ContentType.LIVE
+                        ),
+                        categoryReference = null
+                    )
+
+                    val favoriteOrders = portable.liveChannelOrders.filter {
+                        it.provider == providerReference && it.isFavorites && it.group == null
+                    }
+                    if (favoriteOrders.size > 1) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                    } else {
+                        val favoriteRows = favoriteDao.getAllByType(provider.id, ContentType.LIVE.name).first()
+                            .filter { it.groupId == null }
+                            .mapNotNull { favorite -> providerChannels.singleOrNull { it.id == favorite.contentId } }
+                        restoreOrder(
+                            category = com.streamvault.domain.model.Category(
+                                id = com.streamvault.domain.model.VirtualCategoryIds.FAVORITES,
+                                name = "",
+                                type = ContentType.LIVE,
+                                isVirtual = true
+                            ),
+                            categoryReference = null,
+                            scopeOverride = liveFavoritesOrderScope(liveProviderOrderIdentity(provider)),
+                            isFavorites = true,
+                            completeRowsOverride = favoriteRows,
+                            candidateOrders = favoriteOrders
+                        )
+                    }
+
+                    val groupOrders = portable.liveChannelOrders.filter {
+                        it.provider == providerReference && it.group != null && !it.isFavorites
+                    }
+                    val liveGroups = virtualGroupDao.getByType(provider.id, ContentType.LIVE.name).first()
+                    liveGroups.forEach { groupEntity ->
+                        val group = groupEntity.toDomain()
+                        val portableGroup = PortableVirtualGroupReference(
+                            providerReference,
+                            group.name,
+                            group.contentType,
+                            group.identityKey
+                        )
+                        val groupFavorites = favoriteDao.getAllByType(provider.id, ContentType.LIVE.name).first()
+                            .filter { it.groupId == group.id }
+                        val groupRows = groupFavorites.mapNotNull { favorite ->
+                            providerChannels.singleOrNull { it.id == favorite.contentId }
+                        }
+                        val matches = groupOrders.filter { saved ->
+                            saved.group?.let { backupGroup ->
+                                backupGroup.provider == providerReference && backupGroup.contentType == group.contentType &&
+                                    if (!backupGroup.identityKey.isNullOrBlank()) backupGroup.identityKey == group.identityKey
+                                    else backupGroup.name.equals(group.name, ignoreCase = true)
+                            } == true
+                        }
+                        if (matches.size > 1) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        } else {
+                            restoreOrder(
+                                category = com.streamvault.domain.model.Category(
+                                    id = -group.id,
+                                    name = group.name,
+                                    type = group.contentType,
+                                    isVirtual = true
+                                ),
+                                categoryReference = null,
+                                scopeOverride = liveCustomGroupOrderScope(provider, group),
+                                groupReference = portableGroup,
+                                completeRowsOverride = groupRows,
+                                candidateOrders = matches
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (portable.combinedLiveChannelOrdersSpecified) {
+            val orderRepository = liveChannelOrderRepository
+            val profileDao = combinedM3uProfileDao
+            val memberDao = combinedM3uProfileMemberDao
+            if (orderRepository == null || profileDao == null || memberDao == null) {
+                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+            } else {
+                val profilesByIdentity = profileDao.getAll().first().groupBy { it.identityKey }
+                portable.combinedLiveChannelOrders.forEach { saved ->
+                    val isCategory = saved.categoryKey.startsWith("live:category:")
+                    if (saved.profileIdentityKey.isBlank() ||
+                        saved.categoryKey != "live:all" && saved.categoryKey != "live:favorites" && !isCategory ||
+                        isCategory && CombinedCategoryIdentity.keyForName(saved.categoryName.orEmpty()) != saved.categoryKey.removePrefix("live:category:") ||
+                        !isCategory && saved.categoryName != null
+                    ) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val profile = profilesByIdentity[saved.profileIdentityKey]?.singleOrNull()
+                    if (profile == null) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val mode = LiveChannelOrderMode.entries.firstOrNull { it.name == saved.mode }
+                    if (mode == null) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val enabledMemberIds = memberDao.getForProfileSync(profile.id)
+                        .filter { it.enabled }
+                        .map { it.providerId }
+                        .distinct()
+                    val enabledMemberIdSet = enabledMemberIds.toSet()
+                    val providerById = resolvedProviders.values.associateBy { it.id }
+                    val memberProviders = enabledMemberIds.mapNotNull { providerId ->
+                        providerById[providerId]?.let { provider -> providerId to provider }
+                    }.toMap()
+                    val localRows = memberProviders.mapValues { (_, provider) ->
+                        channels.getByProviderSync(provider.id).map { it.toDomain() }
+                    }
+                    val favoriteIdsByProvider = if (saved.categoryKey == "live:favorites" && enabledMemberIds.isNotEmpty()) {
+                        favoriteDao.getAllByTypeForProviders(enabledMemberIds, ContentType.LIVE.name).first()
+                            .filter { it.groupId == null }
+                            .groupBy({ it.providerId }, { it.contentId })
+                            .mapValues { it.value.toSet() }
+                    } else emptyMap()
+                    val categoryIdsByProvider = if (isCategory) {
+                        memberProviders.mapValues { (_, provider) ->
+                            categoryRepository.getCategories(provider.id).first()
+                                .filter { it.type == ContentType.LIVE && !it.isVirtual }
+                                .filter { CombinedCategoryIdentity.keyForName(it.name) == saved.categoryKey.removePrefix("live:category:") }
+                                .map { it.id }
+                                .toSet()
+                        }
+                    } else emptyMap()
+                    fun isInScope(providerId: Long, channel: Channel): Boolean = when (saved.categoryKey) {
+                        "live:all" -> true
+                        "live:favorites" -> channel.id in favoriteIdsByProvider[providerId].orEmpty()
+                        else -> channel.categoryId in categoryIdsByProvider[providerId].orEmpty()
+                    }
+                    val completeRows = enabledMemberIds.flatMap { providerId ->
+                        localRows[providerId].orEmpty().filter { isInScope(providerId, it) }
+                    }
+                    val completeKeys = completeRows.flatMap { channel ->
+                        memberProviders[channel.providerId]?.let { provider ->
+                            channel.liveOrderKeys(liveProviderOrderIdentity(provider))
+                        }.orEmpty()
+                    }.distinct()
+                    val manualKeys = saved.manualChannels.mapNotNull { identity ->
+                        val provider = resolvedProviders[identity.provider]
+                        if (provider == null || identity.streamId == 0L) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                            null
+                        } else if (provider.id !in enabledMemberIdSet) {
+                            // A removed or disabled member is pruned; stable provider identity prevents ID reuse.
+                            null
+                        } else {
+                            val channel = localRows[provider.id].orEmpty().singleOrNull { it.streamId == identity.streamId }
+                            if (channel == null) {
+                                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                                null
+                            } else if (!isInScope(provider.id, channel)) {
+                                null
+                            } else {
+                                "${liveProviderOrderIdentity(provider)}|stream:${identity.streamId}"
+                            }
+                        }
+                    }
+                    if (manualKeys.distinct().size != manualKeys.size) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        return@forEach
+                    }
+                    val scope = LiveChannelOrderScope("combined:${profile.identityKey}", saved.categoryKey)
+                    val current = orderRepository.observe(scope).first()
+                    val base = if (mode == LiveChannelOrderMode.MANUAL || manualKeys.isNotEmpty()) {
+                        LiveChannelOrder(mode, manualKeys).reconcile(completeKeys)
+                    } else LiveChannelOrder(mode)
+                    val requested = base.copy(revision = current.revision, catalogRevision = current.catalogRevision)
+                    if (orderRepository.save(scope, current.revision, requested) is LiveChannelOrderSaveResult.Conflict) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                    }
+                }
+            }
         }
         portable.activeProvider?.let { reference ->
             resolveProvider(reference)?.let { provider ->
@@ -3378,10 +4851,32 @@ class BackupManagerImpl @Inject constructor(
             }
         }
         val guideVirtualCategoryId = portable.guideDefaultVirtualCategoryId
+        val guideVirtualGroup = portable.guideDefaultVirtualGroup
+        val guideCombinedCategoryName = portable.guideDefaultCombinedCategoryName
         val guideCategoryReference = portable.guideDefaultCategory
         when {
             guideVirtualCategoryId != null ->
                 preferencesRepository.setGuideDefaultCategoryId(guideVirtualCategoryId)
+            guideVirtualGroup != null -> {
+                val reference = guideVirtualGroup
+                val provider = resolveProvider(reference.provider)
+                val groupId = provider?.let { resolved ->
+                    virtualGroupDao.getByType(resolved.id, reference.contentType.name).first()
+                        .filter { group ->
+                            if (!reference.identityKey.isNullOrBlank()) group.identityKey == reference.identityKey
+                            else group.name.equals(reference.name, ignoreCase = true)
+                        }
+                        .singleOrNull()
+                        ?.id
+                }
+                groupId?.let { preferencesRepository.setGuideDefaultCategoryId(-it) }
+                    ?: run { unresolved += reference.unresolvedLabel("Group") }
+            }
+            guideCombinedCategoryName != null -> {
+                preferencesRepository.setGuideDefaultCategoryId(
+                    CombinedCategoryIdentity.idForName(guideCombinedCategoryName)
+                )
+            }
             guideCategoryReference != null -> {
                 val reference = guideCategoryReference
                 val provider = resolveProvider(reference.provider)
@@ -3416,7 +4911,10 @@ class BackupManagerImpl @Inject constructor(
                 return@mapNotNull null
             }
             virtualGroupDao.getByType(provider.id, reference.contentType.name).first()
-                .filter { it.name.equals(reference.name, true) }.singleOrNull()?.id
+                .filter { group ->
+                    if (!reference.identityKey.isNullOrBlank()) group.identityKey == reference.identityKey
+                    else group.name.equals(reference.name, true)
+                }.singleOrNull()?.id
                 ?: run {
                     promotedCanApply = false
                     unresolved += reference.unresolvedLabel("Group")
@@ -3484,6 +4982,41 @@ class BackupManagerImpl @Inject constructor(
                         ?.let { mode -> com.streamvault.domain.model.CategorySortMode.entries.firstOrNull { it.name == mode } }
                         ?: com.streamvault.domain.model.CategorySortMode.DEFAULT
                     preferencesRepository.setCategorySortMode(provider.id, type, savedMode)
+                }
+            }
+            portable.providerLiveCategoryOrders?.let { orders ->
+                val matches = orders.filter { it.provider == reference }
+                if (matches.size > 1) {
+                    unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                } else matches.singleOrNull()?.let { saved ->
+                    val validCategoryIds = categories[provider.id].orEmpty()
+                        .filter { it.type == ContentType.LIVE && !it.isVirtual }.map { it.id }.toSet()
+                    val groupsByIdentity = if (saved.personalKeys.any { it.startsWith("group:") }) {
+                        virtualGroupDao.getByType(provider.id, ContentType.LIVE.name).first().groupBy { it.identityKey }
+                    } else emptyMap()
+                    val personal = saved.personalKeys.mapNotNull { key -> when (key) {
+                        "all" -> com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID
+                        "favorites" -> com.streamvault.domain.model.VirtualCategoryIds.FAVORITES
+                        "recent" -> com.streamvault.domain.model.VirtualCategoryIds.RECENT
+                        else -> key.removePrefix("group:").takeIf { key.startsWith("group:") }
+                            ?.let(groupsByIdentity::get)?.singleOrNull()?.id?.let { -it }
+                    } }
+                    if (saved.normalCategoryIds.any { it !in validCategoryIds } ||
+                        saved.pinnedOrderCategoryIds.any { it !in validCategoryIds } ||
+                        personal.size != saved.personalKeys.size ||
+                        saved.normalCategoryIds.distinct().size != saved.normalCategoryIds.size ||
+                        saved.pinnedOrderCategoryIds.distinct().size != saved.pinnedOrderCategoryIds.size ||
+                        personal.distinct().size != personal.size) {
+                        unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                    } else {
+                        val current = preferencesRepository.getLiveCategoryOrder(provider.id).first()
+                        val requested = current.copy(normalIds = saved.normalCategoryIds,
+                            pinnedIds = saved.pinnedOrderCategoryIds, personalIds = personal)
+                        if (preferencesRepository.saveLiveCategoryOrder(provider.id, current.revision, requested)
+                            is com.streamvault.domain.model.SaveLiveCategoryOrderResult.Conflict) {
+                            unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                        }
+                    }
                 }
             }
         }
@@ -3561,6 +5094,89 @@ class BackupManagerImpl @Inject constructor(
                 }
             }
         }
+        portable.playbackQualityPreferences?.let { qualityPreferences ->
+            unresolved += restorePortablePlaybackQualityPreferences(
+                providerReferences = portable.providers,
+                entries = qualityPreferences,
+                storedProviders = storedProviders
+            )
+        }
+        return unresolved.distinct()
+    }
+
+    private suspend fun restorePortablePlaybackQualityPreferences(
+        providerReferences: List<BackupProviderReference>,
+        entries: List<PortablePlaybackQualityPreferenceBackup>,
+        storedProviders: List<Provider>
+    ): List<String> {
+        val dao = playbackQualityPreferenceDao
+            ?: return listOf("Scoped playback quality preference storage is unavailable")
+        val unresolved = mutableListOf<String>()
+        val allProviderReferences = (providerReferences + entries.map { it.provider }).distinct()
+        val resolvedProviders = allProviderReferences.associateWith { reference ->
+            storedProviders.findUnambiguousPortableProvider(reference)
+        }
+        val invalidProviders = mutableSetOf<BackupProviderReference>()
+        resolvedProviders.forEach { (reference, provider) ->
+            if (provider == null) {
+                unresolved += reference.unresolvedLabel("Playback quality preference provider")
+                invalidProviders += reference
+            }
+        }
+
+        val duplicateEntries = entries.groupBy { entry ->
+            listOf(entry.provider, entry.scopeType, entry.scopeKey, entry.identityVersion)
+        }.filterValues { it.size > 1 }.values.flatten().toSet()
+        duplicateEntries.map { it.provider }.distinct().forEach { provider ->
+            invalidProviders += provider
+            unresolved += provider.unresolvedLabel("Duplicate playback quality preference scope")
+        }
+
+        val validEntries = mutableMapOf<BackupProviderReference, MutableList<Pair<PlaybackQualityPreferenceScope, com.streamvault.domain.settings.ScopedPlaybackQualityPreference>>>()
+        entries.forEach { entry ->
+            val provider = resolvedProviders[entry.provider]
+            if (provider == null) return@forEach
+            if (entry in duplicateEntries) {
+                return@forEach
+            }
+            val scopeType = entry.scopeType?.let { value ->
+                PlaybackQualityPreferenceScopeType.fromStorage(value)
+                    ?: PlaybackQualityPreferenceScopeType.entries.firstOrNull { it.name == value }
+            }
+            val scopeKey = entry.scopeKey
+            if (scopeType == null || scopeKey == null) {
+                invalidProviders += entry.provider
+                unresolved += entry.provider.unresolvedLabel("Invalid playback quality preference scope")
+                return@forEach
+            }
+            val scope = PlaybackQualityPreferenceScope(
+                providerId = provider.id,
+                type = scopeType,
+                key = scopeKey,
+                identityVersion = entry.identityVersion
+            )
+            if (!scope.isValid()) {
+                invalidProviders += entry.provider
+                unresolved += entry.provider.unresolvedLabel("Invalid playback quality preference scope")
+                return@forEach
+            }
+            val preference = entry.toDomainPreferenceOrNull()
+            if (preference == null) {
+                invalidProviders += entry.provider
+                unresolved += entry.provider.unresolvedLabel("Invalid playback quality preference values")
+                return@forEach
+            }
+            validEntries.getOrPut(entry.provider) { mutableListOf() } += scope to preference
+        }
+
+        allProviderReferences.forEach { reference ->
+            val provider = resolvedProviders[reference] ?: return@forEach
+            if (reference in invalidProviders) return@forEach
+            dao.deleteByProvider(provider.id)
+            validEntries[reference].orEmpty().forEach { (scope, preference) ->
+                preferencesRepository.setPlaybackQualityPreference(scope, preference)
+            }
+        }
         return unresolved.distinct()
     }
 
@@ -3583,8 +5199,24 @@ class BackupManagerImpl @Inject constructor(
 
     private suspend fun restorePreferences(
         prefs: Map<String, String>,
-        skipProviderScopedReferences: Boolean = false
+        skipProviderScopedReferences: Boolean = false,
+        skipSportsProviderReferences: Boolean = false
     ) {
+        prefs["automaticSyncDefaults"]?.let { encoded ->
+            val settings = gson.fromJson(encoded, com.streamvault.domain.sync.AutomaticSyncSettings::class.java)
+            preferencesRepository.setAutomaticSyncSettings(null, settings.normalized())
+        }
+        if (prefs.keys.any { it.startsWith("automaticSyncProvider_") }) {
+            providerDao.getAllSync().forEach { provider ->
+                val key = provider.toDomain().toBackupProviderReference().stableIdentityKey()
+                prefs["automaticSyncProvider_$key"]?.let { encoded ->
+                    val settings = encoded.takeIf { it.isNotBlank() }?.let {
+                        gson.fromJson(it, com.streamvault.domain.sync.AutomaticSyncSettings::class.java).normalized()
+                    }
+                    preferencesRepository.setAutomaticSyncSettings(provider.id, settings)
+                }
+            }
+        }
         prefs["parentalControlLevel"]?.toIntOrNull()?.let {
             preferencesRepository.setParentalControlLevel(it)
         }
@@ -3600,6 +5232,11 @@ class BackupManagerImpl @Inject constructor(
                 com.streamvault.domain.model.AppTimeFormat.fromStorage(savedFormat)
             )
         }
+        prefs["appTheme"]?.takeIf { it.isNotBlank() }?.let { savedTheme ->
+            preferencesRepository.setAppTheme(
+                com.streamvault.domain.model.AppTheme.fromStorage(savedTheme)
+            )
+        }
         prefs["defaultViewMode"]?.takeIf { it.isNotBlank() }
             ?.let { preferencesRepository.setDefaultViewMode(it) }
         prefs["appLandingDestination"]?.takeIf { it.isNotBlank() }?.let { savedDestination ->
@@ -3607,6 +5244,8 @@ class BackupManagerImpl @Inject constructor(
                 com.streamvault.domain.model.AppLandingDestination.fromStorage(savedDestination)
             )
         }
+        prefs["dontAskProviderSetupAgain"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setDontAskProviderSetupAgain(it) }
         prefs["appTopLevelDestinations"]?.let { encoded ->
             val destinations = encoded
                 .split(',')
@@ -3615,6 +5254,7 @@ class BackupManagerImpl @Inject constructor(
                 preferencesRepository.setAppTopLevelDestinations(destinations)
             }
         }
+        if (!skipSportsProviderReferences) restoreSportsSourcePreferences(prefs)
         if (prefs.containsKey("appHomeDashboardShelves")) {
             val shelves = prefs["appHomeDashboardShelves"]
                 .orEmpty()
@@ -3630,6 +5270,8 @@ class BackupManagerImpl @Inject constructor(
             ?.let { preferencesRepository.setLiveTvQuickFilterVisibility(it) }
         prefs["liveTvChannelMode"]?.takeIf { it.isNotBlank() }
             ?.let { preferencesRepository.setLiveTvChannelMode(it) }
+        prefs["liveTvAutoHideCategories"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setLiveTvAutoHideCategories(it) }
         prefs["showLiveSourceSwitcher"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setShowLiveSourceSwitcher(it) }
         prefs["showFavoritesCategory"]?.toBooleanStrictOrNull()
@@ -3640,6 +5282,10 @@ class BackupManagerImpl @Inject constructor(
             ?.let { preferencesRepository.setShowRecentChannelsCategory(it) }
         prefs["hideDecorativeLiveRows"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setHideDecorativeLiveRows(it) }
+        prefs["defaultLiveChannelOrder"]?.let { savedMode ->
+            com.streamvault.domain.policy.liveChannelPresetModes.firstOrNull { it.name == savedMode }
+                ?.let { preferencesRepository.setDefaultLiveChannelOrder(it) }
+        }
         prefs["liveChannelNumberingMode"]?.let { savedMode ->
             preferencesRepository.setLiveChannelNumberingMode(
                 com.streamvault.domain.model.ChannelNumberingMode.fromStorage(savedMode)
@@ -3660,8 +5306,28 @@ class BackupManagerImpl @Inject constructor(
         }
         prefs["vodViewMode"]?.takeIf { it.isNotBlank() }
             ?.let { preferencesRepository.setVodViewMode(it) }
+        prefs["movieFeaturedMode"]?.takeIf { it.isNotBlank() }
+            ?.let { preferencesRepository.setVodFeaturedMode(series = false, mode = it) }
+        prefs["seriesFeaturedMode"]?.takeIf { it.isNotBlank() }
+            ?.let { preferencesRepository.setVodFeaturedMode(series = true, mode = it) }
+        prefs["vodTypeBadgeAsIcon"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setVodTypeBadgeAsIcon(it) }
         prefs["vodInfiniteScroll"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setVodInfiniteScroll(it) }
+        prefs["vodPortalSearch"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setVodPortalSearch(it) }
+        prefs["showTraktTrendingMovies"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setShowTraktTrendingMovies(it) }
+        prefs["showTraktPopularMovies"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setShowTraktPopularMovies(it) }
+        prefs["showTraktTrendingSeries"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setShowTraktTrendingSeries(it) }
+        prefs["showTraktPopularSeries"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setShowTraktPopularSeries(it) }
+        prefs["traktScrobblingEnabled"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setScrobblingEnabled(it) }
+        prefs["traktHistorySyncEnabled"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setHistorySyncEnabled(it) }
         prefs["vodCategoryLoadMode"]?.let { savedMode ->
             preferencesRepository.setVodCategoryLoadMode(
                 com.streamvault.domain.model.VodCategoryLoadMode.fromStorage(savedMode)
@@ -3679,6 +5345,19 @@ class BackupManagerImpl @Inject constructor(
         }
         prefs["playerMediaSessionEnabled"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setPlayerMediaSessionEnabled(it) }
+        prefs["playerBackButtonVisibility"]
+            ?.takeIf { savedVisibility ->
+                PlayerBackButtonVisibility.entries.any { visibility ->
+                    visibility.storageValue.equals(savedVisibility.trim(), ignoreCase = true)
+                }
+            }
+            ?.let { savedVisibility ->
+                preferencesRepository.setPlayerBackButtonVisibility(
+                    PlayerBackButtonVisibility.fromStorage(savedVisibility)
+                )
+            }
+        prefs["playerConfirmClosePlayback"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setPlayerConfirmClosePlayback(it) }
         prefs["playerFastRetryOnTransientFailures"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setPlayerFastRetryOnTransientFailures(it) }
         val legacyDecoderMode = prefs["playerDecoderMode"]
@@ -3758,22 +5437,55 @@ class BackupManagerImpl @Inject constructor(
         prefs["multiViewRespectProviderConnectionLimit"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setMultiViewRespectProviderConnectionLimit(it) }
         preferencesRepository.setPreferredAudioLanguage(prefs["preferredAudioLanguage"])
+        prefs["playerVodTrackPreferences"]?.let { encoded ->
+            runCatching { gson.fromJson(encoded, VodTrackPreferences::class.java) }
+                .getOrNull()
+                ?.let { preferencesRepository.setGlobalVodTrackPreferences(it) }
+        }
         prefs["playerSubtitleTextScale"]?.toFloatOrNull()?.let { preferencesRepository.setPlayerSubtitleTextScale(it) }
         prefs["playerSubtitleTextColor"]?.toIntOrNull()?.let { preferencesRepository.setPlayerSubtitleTextColor(it) }
         prefs["playerSubtitleBackgroundColor"]?.toIntOrNull()?.let { preferencesRepository.setPlayerSubtitleBackgroundColor(it) }
+        prefs["pinnedSubtitleLanguages"]?.let { preferencesRepository.setPinnedSubtitleLanguages(it.split('\n')) }
         prefs["playerLiveTranslationEnabled"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setPlayerLiveTranslationEnabled(it) }
         prefs["playerLiveTranslationEndpoint"]?.let { preferencesRepository.setPlayerLiveTranslationEndpoint(it) }
+        prefs["m3uCatchUpQueryFormat"]?.let { preferencesRepository.setM3uCatchUpQueryFormat(it) }
         prefs["playerControlsTimeoutSeconds"]?.toIntOrNull()
             ?.let { preferencesRepository.setPlayerControlsTimeoutSeconds(it) }
         prefs["playerLiveOverlayTimeoutSeconds"]?.toIntOrNull()
             ?.let { preferencesRepository.setPlayerLiveOverlayTimeoutSeconds(it) }
+        prefs["playerLiveClockEnabled"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setPlayerLiveClockEnabled(it) }
+        prefs["playerLiveClockPosition"]?.let { savedPosition ->
+            preferencesRepository.setPlayerLiveClockPosition(
+                com.streamvault.domain.model.LiveClockPosition.fromStorage(savedPosition)
+            )
+        }
+        prefs["playerLiveClockSize"]?.let { savedSize ->
+            preferencesRepository.setPlayerLiveClockSize(
+                com.streamvault.domain.model.LiveClockSize.fromStorage(savedSize)
+            )
+        }
+        prefs["playerLiveClockFont"]?.let { savedFont ->
+            preferencesRepository.setPlayerLiveClockFont(
+                com.streamvault.domain.model.LiveClockFont.fromStorage(savedFont)
+            )
+        }
         prefs["playerNoticeTimeoutSeconds"]?.toIntOrNull()
             ?.let { preferencesRepository.setPlayerNoticeTimeoutSeconds(it) }
         prefs["playerDiagnosticsTimeoutSeconds"]?.toIntOrNull()
             ?.let { preferencesRepository.setPlayerDiagnosticsTimeoutSeconds(it) }
-        preferencesRepository.setPlayerWifiMaxVideoHeight(prefs["playerWifiMaxVideoHeight"]?.toIntOrNull()?.takeIf { it > 0 })
-        preferencesRepository.setPlayerEthernetMaxVideoHeight(prefs["playerEthernetMaxVideoHeight"]?.toIntOrNull()?.takeIf { it > 0 })
+        prefs["playbackQualityPreferences"]?.let { encoded ->
+            runCatching { gson.fromJson(encoded, PlaybackQualityPreferences::class.java)?.normalized() }
+                .getOrNull()
+                ?.let { preferencesRepository.setPlaybackQualityPreferences(it) }
+        }
+        prefs["playerWifiMaxVideoHeight"]?.toIntOrNull()?.let { savedHeight ->
+            preferencesRepository.setPlayerWifiMaxVideoHeight(savedHeight.takeIf { it > 0 })
+        }
+        prefs["playerEthernetMaxVideoHeight"]?.toIntOrNull()?.let { savedHeight ->
+            preferencesRepository.setPlayerEthernetMaxVideoHeight(savedHeight.takeIf { it > 0 })
+        }
         prefs["playerTimeshiftEnabled"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setPlayerTimeshiftEnabled(it) }
         prefs["playerTimeshiftDepthMinutes"]?.toIntOrNull()
@@ -3787,6 +5499,8 @@ class BackupManagerImpl @Inject constructor(
             ?.let { preferencesRepository.setDefaultStopPlaybackTimerMinutes(it) }
         prefs["defaultIdleStandbyTimerMinutes"]?.toIntOrNull()
             ?.let { preferencesRepository.setDefaultIdleStandbyTimerMinutes(it) }
+        prefs["playerRefreshRateMatchingEnabled"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setPlayerRefreshRateMatchingEnabled(it) }
         prefs["preventStandbyDuringPlayback"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setPreventStandbyDuringPlayback(it) }
         prefs["zapAutoRevert"]?.toBooleanStrictOrNull()
@@ -3807,6 +5521,8 @@ class BackupManagerImpl @Inject constructor(
             ?.let { preferencesRepository.setMaxConcurrentStreams(it) }
         prefs["isIncognitoMode"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setIncognitoMode(it) }
+        prefs["hideStremioAddons"]?.toBooleanStrictOrNull()
+            ?.let { preferencesRepository.setHideStremioAddons(it) }
         prefs["useXtreamTextClassification"]?.toBooleanStrictOrNull()
             ?.let { preferencesRepository.setUseXtreamTextClassification(it) }
         prefs["xtreamBase64TextCompatibility"]?.toBooleanStrictOrNull()
@@ -3912,6 +5628,100 @@ class BackupManagerImpl @Inject constructor(
             }
     }
 
+    private suspend fun restoreSportsSourcePreferences(prefs: Map<String, String>) {
+        val validId = Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+        val eventMode: SportsEventSourceMode? = prefs["sportsEventSourceMode"]
+            ?.let { raw -> SportsEventSourceMode.entries.firstOrNull { it.name == raw } }
+        when (eventMode) {
+            SportsEventSourceMode.AUTOMATIC ->
+                preferencesRepository.setEventSourcePreference(SportsEventSourcePreference.AUTOMATIC)
+            SportsEventSourceMode.EPG ->
+                preferencesRepository.setEventSourcePreference(SportsEventSourcePreference.EPG)
+            SportsEventSourceMode.PROVIDER -> prefs["sportsEventSourceInstanceId"]
+                ?.takeIf(validId::matches)
+                ?.let { instanceId -> preferencesRepository.setEventSourcePreference(SportsEventSourcePreference.provider(instanceId)) }
+            null -> Unit
+        }
+
+        val scoreMode: SportsScoreSourceMode? = prefs["sportsScoreSourceMode"]
+            ?.let { raw -> SportsScoreSourceMode.entries.firstOrNull { it.name == raw } }
+        when (scoreMode) {
+            SportsScoreSourceMode.AUTOMATIC ->
+                preferencesRepository.setScoreSourcePreference(SportsScoreSourcePreference.AUTOMATIC)
+            SportsScoreSourceMode.OFF ->
+                preferencesRepository.setScoreSourcePreference(SportsScoreSourcePreference.OFF)
+            SportsScoreSourceMode.PROVIDER -> prefs["sportsScoreSourceInstanceId"]
+                ?.takeIf(validId::matches)
+                ?.let { instanceId -> preferencesRepository.setScoreSourcePreference(SportsScoreSourcePreference.provider(instanceId)) }
+            null -> Unit
+        }
+
+        val standingsMode: SportsStandingsSourceMode? = prefs["sportsStandingsSourceMode"]
+            ?.let { raw -> SportsStandingsSourceMode.entries.firstOrNull { it.name == raw } }
+        when (standingsMode) {
+            SportsStandingsSourceMode.AUTOMATIC ->
+                preferencesRepository.setStandingsSourcePreference(SportsStandingsSourcePreference.AUTOMATIC)
+            SportsStandingsSourceMode.OFF ->
+                preferencesRepository.setStandingsSourcePreference(SportsStandingsSourcePreference.OFF)
+            SportsStandingsSourceMode.PROVIDER -> prefs["sportsStandingsSourceInstanceId"]
+                ?.takeIf(validId::matches)
+                ?.let { instanceId -> preferencesRepository.setStandingsSourcePreference(SportsStandingsSourcePreference.provider(instanceId)) }
+            null -> Unit
+        }
+
+        val metadataMode: SportsMetadataSourceMode? = prefs["sportsMetadataSourceMode"]
+            ?.let { raw -> SportsMetadataSourceMode.entries.firstOrNull { it.name == raw } }
+        when (metadataMode) {
+            SportsMetadataSourceMode.AUTOMATIC ->
+                preferencesRepository.setMetadataSourcePreference(SportsMetadataSourcePreference.AUTOMATIC)
+            SportsMetadataSourceMode.OFF ->
+                preferencesRepository.setMetadataSourcePreference(SportsMetadataSourcePreference.OFF)
+            SportsMetadataSourceMode.PROVIDER -> prefs["sportsMetadataSourceInstanceId"]
+                ?.takeIf(validId::matches)
+                ?.let { instanceId -> preferencesRepository.setMetadataSourcePreference(SportsMetadataSourcePreference.provider(instanceId)) }
+            null -> Unit
+        }
+    }
+
+    private suspend fun restoreSportsProviders(
+        providers: List<SportsProviderBackup>,
+        credentials: List<SportsProviderCredentialsBackup>,
+        conflictStrategy: BackupConflictStrategy
+    ) {
+        val store = checkNotNull(sportsProviderStore)
+        val configsById = store.configurations().associateByTo(linkedMapOf()) { it.instanceId }
+        val credentialsById = credentials.associateBy { it.instanceId }
+        providers.forEach { backup ->
+            val imported = backup.toSportsProviderConfig()
+            val existing = configsById[imported.instanceId]
+            if (existing != null && conflictStrategy == BackupConflictStrategy.KEEP_EXISTING) {
+                return@forEach
+            }
+            val restoredCredentials = credentialsById[imported.instanceId]?.let { saved ->
+                SportsProviderCredentials(secret = saved.secret, username = saved.username)
+            }
+            val existingCredentials = existing?.let { store.credentials(it.instanceId) }
+            val credentialsChanged = when {
+                existingCredentials == null -> restoredCredentials != null
+                restoredCredentials == null -> true
+                else -> existingCredentials.secret != restoredCredentials.secret ||
+                    existingCredentials.username != restoredCredentials.username
+            }
+            if (existing != null && (existing.typeId != imported.typeId || restoredCredentials == null)) {
+                store.remove(imported.instanceId)
+            }
+            val cacheRevision = when {
+                existing == null -> 0L
+                existing.typeId != imported.typeId -> 0L
+                existing.toBackup() == backup && !credentialsChanged -> existing.cacheRevision
+                else -> Math.addExact(existing.cacheRevision, 1L)
+            }
+            val config = imported.copy(cacheRevision = cacheRevision)
+            store.save(config, restoredCredentials)
+            configsById[config.instanceId] = config
+        }
+    }
+
     private suspend fun restoreRemoteShortcutPreferences(encoded: String) {
         val restored = runCatching {
             gson.fromJson(
@@ -3933,7 +5743,8 @@ class BackupManagerImpl @Inject constructor(
     ): RoomRestoreResult {
         val importProviders = plan.importProviders ||
             (backupData.version >= 14 && backupData.providerSnapshots != null)
-        if (!importProviders && !plan.importSavedLibrary && !plan.importPlaybackHistory) {
+        val hasStremioAddonPayload = plan.importStremioAddons && backupData.stremioAddons != null
+        if (!importProviders && !plan.importSavedLibrary && !plan.importPlaybackHistory && !hasStremioAddonPayload) {
             return RoomRestoreResult(
                 storedProviders = initialStoredProviders,
                 importedSections = emptyList(),
@@ -3942,6 +5753,7 @@ class BackupManagerImpl @Inject constructor(
                     add("Combined M3U Profiles")
                     add("Saved Library")
                     add("Playback History")
+                    if (!plan.importStremioAddons || backupData.stremioAddons == null) add(BACKUP_SECTION_STREMIO_ADDONS)
                 },
                 unresolvedReferences = emptyList()
             )
@@ -4136,6 +5948,7 @@ class BackupManagerImpl @Inject constructor(
             }
 
             if (plan.importPlaybackHistory) {
+                var importedHistory = false
                 backupData.playbackHistory?.let { history ->
                     unresolvedReferences += restorePlaybackHistory(
                         history = history,
@@ -4143,10 +5956,28 @@ class BackupManagerImpl @Inject constructor(
                         backupProviders = backupData.providers.orEmpty(),
                         conflictStrategy = plan.conflictStrategy
                     )
+                    importedHistory = true
+                }
+                backupData.stremioPlaybackHistory?.let { history ->
+                    restoreStremioPlaybackHistory(history, plan.conflictStrategy)
+                    importedHistory = true
+                }
+                if (importedHistory || backupData.portablePlaybackHistory != null) {
                     importedSections += "Playback History"
-                } ?: run { skippedSections += "Playback History" }
+                } else {
+                    skippedSections += "Playback History"
+                }
             } else {
                 skippedSections += "Playback History"
+            }
+
+            if (plan.importStremioAddons) {
+                backupData.stremioAddons?.let { addons ->
+                    restoreStremioAddons(addons, plan.conflictStrategy)
+                    importedSections += BACKUP_SECTION_STREMIO_ADDONS
+                } ?: run { skippedSections += BACKUP_SECTION_STREMIO_ADDONS }
+            } else {
+                skippedSections += BACKUP_SECTION_STREMIO_ADDONS
             }
         }
 
@@ -4389,13 +6220,34 @@ class BackupManagerImpl @Inject constructor(
         var existingProfiles = profileDao.getAll().first()
 
         profiles.forEach { backup ->
-            val existing = existingProfiles.firstOrNull { it.name.equals(backup.name, ignoreCase = true) }
+            val legacyIdentity = backup.identityKey?.matches(Regex("legacy-combined-[0-9]+")) == true
+            val existing = if (legacyIdentity) {
+                val sourceMembers = backup.members.sortedBy { it.priority }.map { it.provider }
+                if (sourceMembers.isEmpty()) null else {
+                    val matches = mutableListOf<CombinedM3uProfileEntity>()
+                    for (candidate in existingProfiles.filter { it.name.equals(backup.name, ignoreCase = true) }) {
+                        val references = memberDao.getForProfileSync(candidate.id).sortedBy { it.priority }
+                            .mapNotNull { member -> storedProviders.firstOrNull { it.id == member.providerId }?.toBackupProviderReference() }
+                        if (references == sourceMembers) matches += candidate
+                    }
+                    matches.singleOrNull()
+                }
+            } else backup.identityKey?.takeIf { it.isNotBlank() }
+                ?.let { identity -> existingProfiles.firstOrNull { it.identityKey == identity } }
+                ?: existingProfiles.firstOrNull { it.name.equals(backup.name, ignoreCase = true) }
+            if (legacyIdentity && existing?.identityKey?.matches(Regex("legacy-combined-[0-9]+")) == true) {
+                unresolved += context.getString(R.string.backup_live_order_restore_issue)
+                return@forEach
+            }
             val profileId = if (existing != null && conflictStrategy == BackupConflictStrategy.KEEP_EXISTING) {
                 existing.id
             } else {
                 val now = System.currentTimeMillis()
                 val entity = CombinedM3uProfileEntity(
                     id = existing?.id ?: 0L,
+                    identityKey = backup.identityKey?.takeIf { it.isNotBlank() && !legacyIdentity }
+                        ?: existing?.identityKey
+                        ?: java.util.UUID.randomUUID().toString(),
                     name = backup.name,
                     enabled = backup.enabled,
                     createdAt = backup.createdAt.takeIf { it > 0L } ?: existing?.createdAt ?: now,
@@ -4437,25 +6289,33 @@ class BackupManagerImpl @Inject constructor(
                     }
                 }
                 "combined_m3u" -> {
-                    val profilesByName = profileDao.getAll().first()
+                    val allProfiles = profileDao.getAll().first()
+                    val legacyIdentity = source.combinedProfileIdentityKey
+                        ?.matches(Regex("legacy-combined-[0-9]+")) == true
+                    val exactIdentity = source.combinedProfileIdentityKey?.takeUnless { legacyIdentity }?.let { key ->
+                        allProfiles.firstOrNull { it.identityKey == key }
+                    }
+                    val profilesByName = allProfiles
                         .filter { profile -> profile.name.equals(source.combinedProfileName, true) }
                     val profileByMembers = if (source.combinedProfileProviders.isEmpty()) {
                         null
                     } else {
-                        profilesByName.firstOrNull { profile ->
+                        profilesByName.filter { profile ->
                             val localProviders = memberDao.getForProfileSync(profile.id)
                                 .sortedWith(compareBy({ member -> member.priority }, { member -> member.id }))
                                 .mapNotNull { member ->
                                     storedProviders.firstOrNull { provider -> provider.id == member.providerId }
                                         ?.toBackupProviderReference()
                                 }
-                            localProviders == source.combinedProfileProviders
-                        }
+                            localProviders == source.combinedProfileProviders &&
+                                (!legacyIdentity || !profile.identityKey.matches(Regex("legacy-combined-[0-9]+")))
+                        }.singleOrNull()
                     }
-                    val profileId = profileByMembers?.id
-                        ?: source.combinedProfileName
-                            ?.let { restoredProfileIdsByName[it.lowercase()] }
-                        ?: profilesByName.firstOrNull()?.id
+                    val profileId = exactIdentity?.id ?: profileByMembers?.id
+                        ?: if (legacyIdentity) null else {
+                            source.combinedProfileName?.let { restoredProfileIdsByName[it.lowercase()] }
+                                ?: profilesByName.singleOrNull()?.id
+                        }
                     if (profileId == null) {
                         unresolved += "Active combined M3U profile '${source.combinedProfileName.orEmpty()}' was not found"
                     } else {
@@ -4546,7 +6406,12 @@ class BackupManagerImpl @Inject constructor(
                     return@forEach
                 }
                 val insertedId = virtualGroupDao.insert(
-                    group.copy(id = 0L, providerId = resolvedProviderId).toEntity()
+                    group.copy(
+                        id = 0L,
+                        providerId = resolvedProviderId,
+                        identityKey = group.identityKey.orEmpty().takeIf(String::isNotBlank)
+                            ?: java.util.UUID.randomUUID().toString()
+                    ).toEntity()
                 )
                 groupIdMap[group.id] = insertedId
             }
@@ -4723,6 +6588,32 @@ class BackupManagerImpl @Inject constructor(
             provider.id to stored.id
         }
     }.toMap()
+
+    private suspend fun restoreStremioAddons(
+        addons: List<StremioAddonBackup>,
+        conflictStrategy: BackupConflictStrategy
+    ) {
+        val dao = stremioAddonDao ?: error("Stremio addon storage is unavailable")
+        addons.forEach { backup ->
+            val existing = dao.getByInstallUrl(backup.installUrl)
+            if (existing != null && conflictStrategy == BackupConflictStrategy.KEEP_EXISTING) return@forEach
+            val restored = backup.toEntity(id = existing?.id ?: 0L)
+            if (existing == null) dao.insert(restored) else dao.update(restored)
+        }
+    }
+
+    private suspend fun restoreStremioPlaybackHistory(
+        history: List<StremioPlaybackHistoryBackup>,
+        conflictStrategy: BackupConflictStrategy
+    ) {
+        val dao = stremioPlaybackHistoryDao ?: error("Stremio playback history storage is unavailable")
+        history.forEach { backup ->
+            if (conflictStrategy == BackupConflictStrategy.KEEP_EXISTING && dao.get(backup.contentKey) != null) {
+                return@forEach
+            }
+            dao.upsert(backup.toEntity())
+        }
+    }
 
     private suspend fun restorePlaybackHistory(
         history: List<com.streamvault.domain.model.PlaybackHistory>,
@@ -5616,12 +7507,35 @@ private data class SavedFavoriteConflictKey(
 private data class SavedHistoryConflictKey(
     val providerId: Long,
     val contentType: ContentType,
-    val remoteContentId: String
+    val remoteContentId: String,
+    val parentRemoteContentId: String? = null
 )
 
 private fun com.streamvault.domain.model.LegacyProvider.toSecureEntityForBackup(
     credentialCrypto: CredentialCrypto
 ) = copy(password = credentialCrypto.encryptIfNeeded(password)).toEntity()
+
+private fun SportsProviderConfig.toBackup(): SportsProviderBackup = SportsProviderBackup(
+    instanceId = instanceId,
+    typeId = typeId,
+    configurationVersion = configurationVersion,
+    enabled = enabled,
+    priority = priority,
+    baseUrl = baseUrl,
+    eventLeagueIds = eventLeagueIds,
+    customDefinitionJson = customDefinitionJson
+)
+
+private fun SportsProviderBackup.toSportsProviderConfig(): SportsProviderConfig = SportsProviderConfig(
+    instanceId = instanceId,
+    typeId = typeId,
+    configurationVersion = configurationVersion,
+    enabled = enabled,
+    priority = priority,
+    baseUrl = baseUrl,
+    eventLeagueIds = eventLeagueIds,
+    customDefinitionJson = customDefinitionJson
+)
 
 private fun Provider.toBackupCredentials(): ProviderCredentials? {
     if (username.isBlank() || password.isBlank()) return null
@@ -5670,6 +7584,40 @@ private val RAW_CHECKSUM_FIELD_PATTERN = Regex("\\\"checksum\\\"\\s*:\\s*\\\"[^\
     is com.streamvault.domain.model.JellyfinConfig -> ProviderBackupSnapshot(provider, accountRuntime, jellyfinConfig = this)
 }
 
+private fun QualityLimitOverride<Int>.portableHeightMode(): String = when (this) {
+    QualityLimitOverride.Inherit -> "INHERIT"
+    QualityLimitOverride.NoAdditionalLimit -> "NO_ADDITIONAL_LIMIT"
+    is QualityLimitOverride.Maximum -> "MAXIMUM"
+}
+
+private fun QualityLimitOverride<Int>.portableHeight(): Int? =
+    (this as? QualityLimitOverride.Maximum)?.value?.takeIf { it > 0 }
+
+private fun QualityLimitOverride<Long>.portableBitrateMode(): String = when (this) {
+    QualityLimitOverride.Inherit -> "INHERIT"
+    QualityLimitOverride.NoAdditionalLimit -> "NO_ADDITIONAL_LIMIT"
+    is QualityLimitOverride.Maximum -> "MAXIMUM"
+}
+
+private fun QualityLimitOverride<Long>.portableBitrate(): Long? =
+    (this as? QualityLimitOverride.Maximum)?.value?.takeIf { it > 0L }
+
+private fun PortablePlaybackQualityPreferenceBackup.toDomainPreferenceOrNull(): ScopedPlaybackQualityPreference? {
+    val height = when (heightOverride) {
+        "INHERIT" -> if (maxVideoHeight == null) QualityLimitOverride.Inherit else null
+        "NO_ADDITIONAL_LIMIT" -> if (maxVideoHeight == null) QualityLimitOverride.NoAdditionalLimit else null
+        "MAXIMUM" -> maxVideoHeight?.takeIf { it > 0 }?.let { QualityLimitOverride.Maximum(it) }
+        else -> null
+    } ?: return null
+    val bitrate = when (bitrateOverride) {
+        "INHERIT" -> if (maxVideoBitrateBps == null) QualityLimitOverride.Inherit else null
+        "NO_ADDITIONAL_LIMIT" -> if (maxVideoBitrateBps == null) QualityLimitOverride.NoAdditionalLimit else null
+        "MAXIMUM" -> maxVideoBitrateBps?.takeIf { it > 0L }?.let { QualityLimitOverride.Maximum(it) }
+        else -> null
+    } ?: return null
+    return ScopedPlaybackQualityPreference(height, bitrate)
+}
+
 private const val RESTORE_STATE_RUNNING = "RUNNING"
 private const val RESTORE_STATE_COMPLETE = "COMPLETE"
 private const val RESTORE_STATE_PARTIAL = "PARTIAL"
@@ -5679,7 +7627,8 @@ private const val RESTORE_SNAPSHOT_PRESET_1 = "__restore_snapshot_preset_1"
 private const val RESTORE_SNAPSHOT_PRESET_2 = "__restore_snapshot_preset_2"
 private const val RESTORE_SNAPSHOT_PRESET_3 = "__restore_snapshot_preset_3"
 private const val RESTORE_SNAPSHOT_CHANNEL_PREFERENCES = "__restore_snapshot_channel_preferences"
-private const val CURRENT_BACKUP_VERSION = 14
+private const val RESTORE_SNAPSHOT_PLAYBACK_QUALITY_PREFERENCES = "__restore_snapshot_playback_quality_preferences"
+private const val CURRENT_BACKUP_VERSION = 19
 private const val RESTORE_SECTION_FAVORITES = "FAVORITES"
 private const val RESTORE_SECTION_CUSTOM_GROUPS = "CUSTOM_GROUPS"
 private const val RESTORE_SECTION_PLAYBACK_HISTORY = "PLAYBACK_HISTORY"
@@ -5688,6 +7637,7 @@ private const val RESTORE_SECTION_HIDDEN_CONTENT = "HIDDEN_CONTENT"
 private const val RESTORE_SECTION_HIDDEN_CATEGORIES = "HIDDEN_CATEGORIES"
 private const val RESTORE_SECTION_CONTENT_PREFERENCES = "CONTENT_PREFERENCES"
 private const val RESTORE_SECTION_VARIANT_CHOICES = "VARIANT_CHOICES"
+private const val RESTORE_SECTION_VOD_TRACK_PREFERENCES = "VOD_TRACK_PREFERENCES"
 private const val RESTORE_SECTION_MANUAL_EPG = "MANUAL_EPG"
 private const val RESTORE_SECTION_MULTIVIEW = "MULTIVIEW"
 private const val RESTORE_SECTION_RECORDING_SCHEDULES = "RECORDING_SCHEDULES"
@@ -5698,11 +7648,17 @@ private const val GLOBAL_RESTORE_PROVIDER_KEY = "__GLOBAL__"
 private const val LEGACY_NO_ACTIVE_PROVIDER_WARNING =
     "Active provider id -1 was not found during export"
 private const val FILE_URI_SCHEME = "file"
-private val PORTABLE_VIRTUAL_CATEGORY_IDS = setOf(-998L, -999L)
+private val PORTABLE_VIRTUAL_CATEGORY_IDS = setOf(
+    -998L,
+    -999L,
+    com.streamvault.domain.repository.ChannelRepository.ALL_CHANNELS_ID
+)
 private val MAP_STRING_STRING_TYPE: Type = object : TypeToken<Map<String, String>>() {}.type
 private val PROVIDER_TYPE: Type = com.streamvault.domain.model.LegacyProvider::class.java
 private val PROVIDER_SNAPSHOT_TYPE: Type = ProviderBackupSnapshot::class.java
 private val PROVIDER_CREDENTIALS_TYPE: Type = ProviderCredentials::class.java
+private val SPORTS_PROVIDER_BACKUP_TYPE: Type = SportsProviderBackup::class.java
+private val SPORTS_PROVIDER_CREDENTIALS_BACKUP_TYPE: Type = SportsProviderCredentialsBackup::class.java
 private val FAVORITE_TYPE: Type = com.streamvault.domain.model.Favorite::class.java
 private val VIRTUAL_GROUP_TYPE: Type = com.streamvault.domain.model.VirtualGroup::class.java
 private val PLAYBACK_HISTORY_TYPE: Type = com.streamvault.domain.model.PlaybackHistory::class.java
@@ -5712,19 +7668,34 @@ private val RECORDING_STORAGE_TYPE: Type = RecordingStorageBackup::class.java
 private val BACKUP_PROVIDER_REFERENCE_TYPE: Type = BackupProviderReference::class.java
 private val PORTABLE_CATEGORY_REFERENCE_TYPE: Type = PortableCategoryReference::class.java
 private val PORTABLE_CATEGORY_SORT_REFERENCE_TYPE: Type = PortableCategorySortReference::class.java
+private val PORTABLE_LIVE_CHANNEL_ORDER_TYPE: Type = PortableLiveChannelOrderBackup::class.java
+private val PORTABLE_LIVE_CHANNEL_IDENTITY_TYPE: Type = PortableLiveChannelIdentity::class.java
+private val PORTABLE_COMBINED_LIVE_CHANNEL_ORDER_TYPE: Type = PortableCombinedLiveChannelOrderBackup::class.java
+private val PORTABLE_COMBINED_LIVE_CHANNEL_ORDER_LIST_TYPE: Type =
+    object : TypeToken<List<PortableCombinedLiveChannelOrderBackup>>() {}.type
+private val PORTABLE_COMBINED_CATEGORY_ORDER_TYPE: Type = PortableCombinedCategoryOrderBackup::class.java
 private val PORTABLE_GROUP_REFERENCE_TYPE: Type = PortableVirtualGroupReference::class.java
 private val PORTABLE_CHANNEL_REFERENCE_TYPE: Type = PortableChannelReference::class.java
 private val PORTABLE_CHANNEL_PREFERENCE_REFERENCE_TYPE: Type = PortableChannelPreferenceReference::class.java
 private val PORTABLE_EPG_TIME_SHIFT_REFERENCE_TYPE: Type = PortableEpgTimeShiftReference::class.java
 private val PORTABLE_VARIANT_SELECTION_REFERENCE_TYPE: Type = PortableVariantSelectionReference::class.java
+private val PORTABLE_CONTENT_REFERENCE_TYPE: Type = PortableContentReference::class.java
+private val PORTABLE_VOD_TRACK_PREFERENCE_TYPE: Type = PortableVodTrackPreferenceBackup::class.java
+private val VOD_TRACK_PREFERENCES_TYPE: Type = VodTrackPreferences::class.java
+private val VOD_TRACK_PREFERENCE_TYPE: Type = VodTrackPreference::class.java
+private val PORTABLE_PLAYBACK_QUALITY_PREFERENCE_TYPE: Type = PortablePlaybackQualityPreferenceBackup::class.java
 private val COMBINED_M3U_PROFILE_TYPE: Type = CombinedM3uProfileBackup::class.java
 private val COMBINED_M3U_PROFILE_LIST_TYPE: Type = object : TypeToken<List<CombinedM3uProfileBackup>>() {}.type
 private val ACTIVE_LIVE_SOURCE_BACKUP_TYPE: Type = ActiveLiveSourceBackup::class.java
+private val PORTABLE_SEARCH_HISTORY_TYPE: Type = PortableSearchHistoryBackup::class.java
 private val LONG_TYPE: Type = java.lang.Long::class.java
 private val STRING_TYPE: Type = String::class.java
 private val PROVIDER_LIST_TYPE: Type = object : TypeToken<List<com.streamvault.domain.model.LegacyProvider>>() {}.type
 private val PROVIDER_SNAPSHOT_LIST_TYPE: Type = object : TypeToken<List<ProviderBackupSnapshot>>() {}.type
 private val PROVIDER_CREDENTIALS_LIST_TYPE: Type = object : TypeToken<List<ProviderCredentials>>() {}.type
+private val SPORTS_PROVIDER_BACKUP_LIST_TYPE: Type = object : TypeToken<List<SportsProviderBackup>>() {}.type
+private val SPORTS_PROVIDER_CREDENTIALS_BACKUP_LIST_TYPE: Type =
+    object : TypeToken<List<SportsProviderCredentialsBackup>>() {}.type
 private val EPG_SOURCE_TYPE: Type = com.streamvault.domain.model.EpgSource::class.java
 private val EPG_SOURCE_LIST_TYPE: Type =
     object : TypeToken<List<com.streamvault.domain.model.EpgSource>>() {}.type
@@ -5745,7 +7716,6 @@ private val PORTABLE_FAVORITE_TYPE: Type = PortableFavoriteBackup::class.java
 private val PORTABLE_CUSTOM_GROUP_TYPE: Type = PortableCustomGroupBackup::class.java
 private val PORTABLE_PLAYBACK_HISTORY_TYPE: Type = PortablePlaybackHistoryBackup::class.java
 private val PORTABLE_PROTECTED_CONTENT_TYPE: Type = PortableProtectedContentBackup::class.java
-private val PORTABLE_SEARCH_HISTORY_TYPE: Type = PortableSearchHistoryBackup::class.java
 private val PORTABLE_HIDDEN_CONTENT_TYPE: Type = PortableHiddenContentBackup::class.java
 private val PORTABLE_CONTENT_PREFERENCE_TYPE: Type = PortableContentPreferenceBackup::class.java
 private val PORTABLE_VARIANT_CHOICE_TYPE: Type = PortableVariantChoiceBackup::class.java
@@ -5767,6 +7737,72 @@ private val PORTABLE_CONTENT_PREFERENCE_LIST_TYPE: Type = object : TypeToken<Lis
 private val PORTABLE_VARIANT_CHOICE_LIST_TYPE: Type = object : TypeToken<List<PortableVariantChoiceBackup>>() {}.type
 private val PORTABLE_MANUAL_EPG_V14_LIST_TYPE: Type = object : TypeToken<List<PortableManualEpgMappingV14Backup>>() {}.type
 private val PORTABLE_MULTIVIEW_V14_LIST_TYPE: Type = object : TypeToken<List<PortableMultiViewPresetV14Backup>>() {}.type
+private val STREMIO_ADDON_BACKUP_TYPE: Type = StremioAddonBackup::class.java
+private val STREMIO_ADDON_BACKUP_LIST_TYPE: Type = object : TypeToken<List<StremioAddonBackup>>() {}.type
+private val STREMIO_PLAYBACK_HISTORY_BACKUP_TYPE: Type = StremioPlaybackHistoryBackup::class.java
+private val STREMIO_PLAYBACK_HISTORY_BACKUP_LIST_TYPE: Type =
+    object : TypeToken<List<StremioPlaybackHistoryBackup>>() {}.type
+
+private fun StremioAddonEntity.toBackup() = StremioAddonBackup(
+    installUrl = installUrl,
+    manifestId = manifestId,
+    name = name,
+    version = version,
+    manifestJson = manifestJson,
+    enabled = enabled,
+    sortOrder = sortOrder,
+    catalogSettingsJson = catalogSettingsJson,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+    manifestRefreshedAt = manifestRefreshedAt
+)
+
+private fun StremioAddonBackup.toEntity(id: Long) = StremioAddonEntity(
+    id = id,
+    installUrl = installUrl,
+    manifestId = manifestId,
+    name = name,
+    version = version,
+    manifestJson = manifestJson,
+    enabled = enabled,
+    sortOrder = sortOrder,
+    catalogSettingsJson = catalogSettingsJson,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+    manifestRefreshedAt = manifestRefreshedAt
+)
+
+private fun StremioPlaybackHistoryEntity.toBackup() = StremioPlaybackHistoryBackup(
+    contentKey = contentKey,
+    mediaType = mediaType,
+    exactVideoId = exactVideoId,
+    parentSeriesId = parentSeriesId,
+    title = title,
+    posterUrl = posterUrl,
+    resumePositionMs = resumePositionMs,
+    totalDurationMs = totalDurationMs,
+    isWatched = isWatched,
+    lastWatchedAt = lastWatchedAt,
+    catalogOriginKey = catalogOriginKey,
+    streamOriginKeyHint = streamOriginKeyHint,
+    dismissedAtMs = dismissedAtMs
+)
+
+private fun StremioPlaybackHistoryBackup.toEntity() = StremioPlaybackHistoryEntity(
+    contentKey = contentKey,
+    mediaType = mediaType,
+    exactVideoId = exactVideoId,
+    parentSeriesId = parentSeriesId,
+    title = title,
+    posterUrl = posterUrl,
+    resumePositionMs = resumePositionMs,
+    totalDurationMs = totalDurationMs,
+    isWatched = isWatched,
+    lastWatchedAt = lastWatchedAt,
+    catalogOriginKey = catalogOriginKey,
+    streamOriginKeyHint = streamOriginKeyHint,
+    dismissedAtMs = dismissedAtMs
+)
 private val FAVORITE_LIST_TYPE: Type = object : TypeToken<List<com.streamvault.domain.model.Favorite>>() {}.type
 private val VIRTUAL_GROUP_LIST_TYPE: Type = object : TypeToken<List<com.streamvault.domain.model.VirtualGroup>>() {}.type
 private val PLAYBACK_HISTORY_LIST_TYPE: Type = object : TypeToken<List<com.streamvault.domain.model.PlaybackHistory>>() {}.type
@@ -5775,3 +7811,5 @@ private val PORTABLE_MULTIVIEW_PRESETS_TYPE: Type = object : TypeToken<Map<Strin
 private val PROTECTED_CATEGORY_LIST_TYPE: Type = object : TypeToken<List<ProtectedCategoryBackup>>() {}.type
 private val SCHEDULED_RECORDING_LIST_TYPE: Type = object : TypeToken<List<ScheduledRecordingBackup>>() {}.type
 private val CHANNEL_PREFERENCE_ENTITY_LIST_TYPE: Type = object : TypeToken<List<ChannelPreferenceEntity>>() {}.type
+private val PLAYBACK_QUALITY_PREFERENCE_ENTITY_LIST_TYPE: Type =
+    object : TypeToken<List<PlaybackQualityPreferenceEntity>>() {}.type

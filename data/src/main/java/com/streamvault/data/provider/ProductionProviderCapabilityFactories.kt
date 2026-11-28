@@ -243,6 +243,7 @@ private class XtreamCapabilityAdapter(
         val streamId = directToken?.streamId ?: request.content.numericRemoteId()
             ?: return Result.error("Xtream playback stream ID is missing")
         val resolvedExtension = clients.resolveLiveContainerExtension(
+            snapshot,
             kind,
             directToken?.containerExtension ?: request.containerExtension
         )
@@ -259,6 +260,9 @@ private class XtreamCapabilityAdapter(
         )
         val sourceIsInternal = token != null
         val resolvedUrl = when {
+            kind == XtreamStreamKind.LIVE && XtreamUrlFactory.isGeneratedCatchUpUrl(
+                request.sourceUrl, config.serverUrl, config.username, config.password, streamId
+            ) -> request.sourceUrl
             request.preferStableUrl -> stableUrl
             directSource != null -> directSource
             sourceIsInternal -> stableUrl
@@ -355,7 +359,15 @@ private class M3uCapabilityAdapter(
     }
     override suspend fun buildCatchUpUrl(streamId: Long, start: Long, end: Long): String? = null
     override suspend fun buildCatchUpUrls(request: CatchUpRequest): List<String> =
-        request.sourceCatchUpTemplate?.let { buildM3uCatchUpUrls(it, request.start, request.end) }.orEmpty()
+        buildM3uCatchUpUrls(
+            source = request.sourceCatchUpTemplate,
+            streamUrl = request.sourceStreamUrl,
+            catchUpType = request.sourceCatchUpType,
+            start = request.start,
+            end = request.end,
+            correctionSeconds = request.catchUpCorrectionSeconds,
+            fallbackTemplate = request.fallbackCatchUpTemplate
+        )
 
     private companion object {
         const val GUIDE_LOOKBACK_MILLIS = 12L * 60L * 60L * 1000L

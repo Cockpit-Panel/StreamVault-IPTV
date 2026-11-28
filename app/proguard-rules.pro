@@ -43,6 +43,19 @@
 -keep class * implements com.google.gson.JsonDeserializer
 # Keep fields that GSON accesses via reflection
 -keepclassmembers class com.streamvault.data.remote.** { <fields>; }
+# OAuth records must retain their schema and reflective constructors across releases.
+-keep class com.streamvault.data.trakt.TraktTokens { *; }
+-keep class com.streamvault.data.trakt.TraktPendingLogin { *; }
+-keep class com.streamvault.data.trakt.TraktDeviceCode { *; }
+-keep class com.streamvault.data.trakt.TraktPendingDevice { *; }
+-keep class com.streamvault.data.trakt.TraktStoredSession { *; }
+
+# Encrypted webhook configuration/outbox uses Gson. Preserve its persisted field
+# and enum names across minified updates, plus the worker restored by WorkManager.
+-keep class com.streamvault.domain.playback.events.** { *; }
+-keep class com.streamvault.data.webhook.StoredWebhooks { *; }
+-keep class com.streamvault.data.webhook.PendingWebhook { *; }
+-keep class com.streamvault.data.webhook.PlaybackWebhookRecoveryWorker { *; }
 
 # ── Room ────────────────────────────────────────────────────
 -keep class * extends androidx.room.RoomDatabase
@@ -54,12 +67,21 @@
 -keep class com.streamvault.domain.manager.BackupData { *; }
 -keep class com.streamvault.domain.manager.ProviderBackupSnapshot { *; }
 -keep class com.streamvault.domain.manager.PortableProviderPreferencesBackup { *; }
+-keep class com.streamvault.domain.manager.PortablePlaybackQualityPreferenceBackup { *; }
 -keep class com.streamvault.domain.manager.BackupProviderReference { *; }
 -keep class com.streamvault.domain.manager.PortableCategoryReference { *; }
 -keep class com.streamvault.domain.manager.PortableVirtualGroupReference { *; }
 -keep class com.streamvault.domain.manager.PortableChannelReference { *; }
 -keep class com.streamvault.domain.manager.ProtectedCategoryBackup { *; }
 -keep class com.streamvault.domain.manager.ScheduledRecordingBackup { *; }
+# Gson reads backup DTO fields reflectively. Keep every portable and *Backup wire
+# type's field names stable; the importer still accepts compact aliases emitted by
+# older minified releases.
+-keep class com.streamvault.domain.manager.Portable* { *; }
+-keep class com.streamvault.domain.manager.*Backup { *; }
+-keep class com.streamvault.domain.manager.ProviderCredentials { *; }
+-keep class com.streamvault.domain.settings.VodTrackPreference { *; }
+-keep class com.streamvault.domain.settings.VodTrackPreferences { *; }
 -keep class com.streamvault.data.local.entity.** { *; }
 -keep class com.streamvault.data.remote.xtream.model.** { *; }
 
@@ -78,6 +100,9 @@
 -keep class androidx.media3.decoder.ffmpeg.** { *; }
 -dontwarn androidx.media3.decoder.ffmpeg.**
 -dontwarn androidx.media3.**
+
+# libtorrent4j's generated SWIG wrappers are called from the native JNI library.
+-keep class org.libtorrent4j.** { *; }
 
 # ── Coroutines ──────────────────────────────────────────────
 -keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
@@ -101,3 +126,17 @@
 -keepattributes SourceFile,LineNumberTable       # Better crash reports
 -renamesourcefileattribute SourceFile
 -keepattributes RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations
+
+# jcifs-ng loads these Bouncy Castle MD4 classes by name during NTLM authentication.
+-keepnames class org.bouncycastle.jcajce.provider.digest.MD4
+-keep class org.bouncycastle.jcajce.provider.digest.MD4$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.digest.MD4$Digest { *; }
+
+# SMB3 signing also resolves AES-CMAC through Bouncy Castle's reflective registry.
+# Keeping MD4 alone lets NTLM complete but fails later with "Session setup failed".
+-keepnames class org.bouncycastle.jcajce.provider.symmetric.AES
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES$Mappings { *; }
+-keep class org.bouncycastle.jcajce.provider.symmetric.AES$AESCMAC { *; }
+
+# SLF4J's binding is optional; jcifs-ng uses the API without bundling a backend.
+-dontwarn org.slf4j.impl.StaticLoggerBinder

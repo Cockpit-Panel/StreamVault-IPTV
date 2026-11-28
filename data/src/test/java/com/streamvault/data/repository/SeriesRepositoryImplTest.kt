@@ -13,6 +13,7 @@ import com.streamvault.data.local.dao.XtreamContentIndexDao
 import com.streamvault.data.local.dao.XtreamIndexJobDao
 import com.streamvault.data.local.entity.EpisodeBrowseEntity
 import com.streamvault.data.local.entity.EpisodeEntity
+import com.streamvault.data.local.entity.CategoryEntity
 import com.streamvault.data.local.entity.SeriesEntity
 import com.streamvault.data.local.entity.SeriesBrowseEntity
 import com.streamvault.data.local.entity.SeriesCategoryHydrationEntity
@@ -34,16 +35,19 @@ import com.streamvault.data.remote.stalker.StalkerPagedItems
 import com.streamvault.data.remote.stalker.StalkerProviderProfile
 import com.streamvault.data.remote.stalker.StalkerProvider
 import com.streamvault.data.remote.stalker.StalkerRemoteIdentityResolver
+import com.streamvault.data.remote.stalker.stalkerStableHashId
 import com.streamvault.data.remote.stalker.StalkerSeasonRecord
 import com.streamvault.data.remote.stalker.StalkerSeriesDetails
 import com.streamvault.data.remote.stalker.StalkerSession
 import com.streamvault.data.remote.dto.XtreamCategory
 import com.streamvault.data.remote.dto.XtreamSeriesItem
 import com.streamvault.data.remote.stalker.StalkerApiService
+import com.streamvault.data.remote.stalker.delegateSortedPagingToBasicStubs
 import com.streamvault.data.remote.xtream.XtreamParsingException
 import com.streamvault.data.remote.xtream.XtreamApiService
 import com.streamvault.data.remote.xtream.XtreamStreamUrlResolver
 import com.streamvault.data.security.CredentialCrypto
+import com.streamvault.data.security.CredentialDecryptionException
 import com.streamvault.data.sync.SyncManager
 import com.streamvault.domain.model.ContentType
 import com.streamvault.domain.model.LibraryBrowseQuery
@@ -65,6 +69,7 @@ import com.streamvault.domain.model.VodSeriesVariant
 import com.streamvault.domain.model.VodVariantObservation
 import com.streamvault.domain.model.VodVariantPreferenceMode
 import com.streamvault.domain.repository.PlaybackHistoryRepository
+import com.streamvault.domain.repository.SeriesDetailsUnavailableException
 import com.streamvault.domain.provider.CapabilityResolution
 import com.streamvault.domain.provider.ProviderCapabilitySet
 import com.streamvault.domain.provider.ProviderContentReference
@@ -75,7 +80,11 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import org.junit.Before
 import org.junit.Test
+import org.mockito.Mockito.timeout
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
@@ -102,6 +111,13 @@ class SeriesRepositoryImplTest {
     private val preferencesRepository: PreferencesRepository = mock()
     private val xtreamStreamUrlResolver: XtreamStreamUrlResolver = mock()
     private val seriesCategoryHydrationDao: SeriesCategoryHydrationDao = mock()
+
+    @Before
+    fun clearStalkerCaches() {
+        kotlinx.coroutines.runBlocking { stalkerApiService.delegateSortedPagingToBasicStubs() }
+        StalkerProvider.clearSharedAuthCacheForTests()
+        StalkerProvider.clearResolvedStreamUrlCacheForTests()
+    }
     private val jellyfinProvider: JellyfinProvider = mock()
     private val xtreamContentIndexDao: XtreamContentIndexDao = mock()
     private val xtreamIndexJobDao: XtreamIndexJobDao = mock()
@@ -156,6 +172,61 @@ class SeriesRepositoryImplTest {
         verify(seriesDao, never()).replaceCategory(eq(7L), eq(77L), any())
         verify(xtreamApiService, never()).getSeriesList(any(), any())
         verify(episodeDao, never()).deleteOrphans()
+    }
+
+    @Test
+    fun `series preview keeps local catalog when provider credentials are unreadable`() = runTest {
+        whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+        whenever(categoryDao.getByProviderAndType(7L, ContentType.SERIES.name)).thenReturn(
+            flowOf(listOf(CategoryEntity(providerId = 7L, categoryId = 77L, name = "Drama", type = ContentType.SERIES)))
+        )
+        whenever(seriesDao.getByCategoryPreview(7L, 77L, 18)).thenReturn(flowOf(emptyList()))
+        whenever(providerCapabilityResolver.snapshot(7L)).thenThrow(CredentialDecryptionException())
+
+        val result = createRepository().getCategoryPreviewRows(7L, listOf(77L), 18).first()
+
+        assertThat(result).containsKey(77L)
+        assertThat(result.getValue(77L)).isEmpty()
+        verifyNoInteractions(stalkerApiService, xtreamApiService)
+    }
+
+    @Test
+    fun `series preview contains background provider credential decryption failure`() = runTest {
+        val uncaughtExceptionLatch = CountDownLatch(1)
+        var uncaughtException: Throwable? = null
+        val previousUncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { _, error ->
+            uncaughtException = error
+            uncaughtExceptionLatch.countDown()
+        }
+
+        try {
+            whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+            whenever(categoryDao.getByProviderAndType(7L, ContentType.SERIES.name)).thenReturn(
+                flowOf(listOf(CategoryEntity(providerId = 7L, categoryId = 77L, name = "Drama", type = ContentType.SERIES)))
+            )
+            whenever(seriesDao.getCountByCategory(7L, 77L)).thenReturn(flowOf(0))
+            whenever(seriesDao.getByCategoryPreview(7L, 77L, 18)).thenReturn(flowOf(emptyList()))
+            whenever(seriesCategoryHydrationDao.get(7L, 77L)).thenReturn(null)
+            whenever(stalkerRemoteIdentityResolver.reverse(7L, ContentType.SERIES, 77L)).thenReturn("77")
+
+            val provider = stalkerProvider()
+            stubProvider(provider)
+            val snapshot = provider.toProviderSnapshot()
+            whenever(providerCapabilityResolver.snapshot(7L))
+                .thenReturn(snapshot, snapshot)
+                .thenThrow(CredentialDecryptionException())
+
+            val result = createRepository().getCategoryPreviewRows(7L, listOf(77L), 18).first()
+
+            assertThat(result).containsKey(77L)
+            verify(providerCapabilityResolver, timeout(1_000).times(3)).snapshot(7L)
+            assertThat(uncaughtExceptionLatch.await(300, TimeUnit.MILLISECONDS)).isFalse()
+            assertThat(uncaughtException).isNull()
+            verifyNoInteractions(stalkerApiService)
+        } finally {
+            Thread.setDefaultUncaughtExceptionHandler(previousUncaughtExceptionHandler)
+        }
     }
 
     @Test
@@ -221,13 +292,98 @@ class SeriesRepositoryImplTest {
                 status = ProviderStatus.ACTIVE
             )
         )
-        whenever(episodeDao.getBySeriesSync(99L)).thenReturn(emptyList())
+        whenever(episodeDao.getBySeriesSync(99L)).thenReturn(
+            listOf(
+                EpisodeBrowseEntity(
+                    id = 1L,
+                    episodeId = 301L,
+                    title = "Episode 1",
+                    episodeNumber = 1,
+                    seasonNumber = 1,
+                    seriesId = 99L,
+                    providerId = 7L
+                )
+            )
+        )
 
         val result = createRepository().getSeriesDetails(7L, 99L)
 
         assertThat(result.getOrNull()?.name).isEqualTo("Cached Series")
         verify(xtreamApiService, never()).getSeriesInfo(any(), any())
         verify(xtreamContentIndexDao, never()).markDetailHydrated(any(), any(), any(), any(), anyOrNull(), any())
+    }
+
+    @Test
+    fun `getSeriesDetails rehydrates fresh xtream series that lost its episodes`() = runTest {
+        val hydratedAt = System.currentTimeMillis()
+        val seriesEntity = SeriesEntity(
+            id = 99L,
+            seriesId = 301L,
+            name = "Cached Series",
+            providerId = 7L,
+            cacheState = "DETAIL_HYDRATED",
+            detailHydratedAt = hydratedAt
+        )
+        whenever(seriesDao.getById(99L)).thenReturn(seriesEntity)
+        stubProvider(
+            Provider(
+                id = 7L,
+                name = "Xtream",
+                type = ProviderType.XTREAM_CODES,
+                serverUrl = "http://example.com",
+                username = "user",
+                password = "pass",
+                status = ProviderStatus.ACTIVE
+            )
+        )
+        whenever(episodeDao.getBySeriesSync(99L)).thenReturn(emptyList())
+
+        createRepository().getSeriesDetails(7L, 99L)
+
+        verify(seriesCatalogSource).hydrateSeries(any(), any())
+        verify(xtreamContentIndexDao).markDetailHydrated(any(), any(), any(), any(), anyOrNull(), any())
+    }
+
+    @Test
+    fun `getSeriesDetails refreshes xtream details cached longer than six hours`() = runTest {
+        val hydratedAt = System.currentTimeMillis() - 13L * 60L * 60L * 1000L
+        val seriesEntity = SeriesEntity(
+            id = 99L,
+            seriesId = 301L,
+            name = "Cached Series",
+            providerId = 7L,
+            cacheState = "DETAIL_HYDRATED",
+            detailHydratedAt = hydratedAt
+        )
+        whenever(seriesDao.getById(99L)).thenReturn(seriesEntity)
+        stubProvider(
+            Provider(
+                id = 7L,
+                name = "Xtream",
+                type = ProviderType.XTREAM_CODES,
+                serverUrl = "http://example.com",
+                username = "user",
+                password = "pass",
+                status = ProviderStatus.ACTIVE
+            )
+        )
+        whenever(episodeDao.getBySeriesSync(99L)).thenReturn(
+            listOf(
+                EpisodeBrowseEntity(
+                    id = 1L,
+                    episodeId = 301L,
+                    title = "Episode 1",
+                    episodeNumber = 1,
+                    seasonNumber = 1,
+                    seriesId = 99L,
+                    providerId = 7L
+                )
+            )
+        )
+
+        createRepository().getSeriesDetails(7L, 99L)
+
+        verify(seriesCatalogSource).hydrateSeries(any(), any())
     }
 
     @Test
@@ -463,8 +619,47 @@ class SeriesRepositoryImplTest {
 
         repository.getCategoryPreviewRows(7L, listOf(77L), 18).first()
 
-        verify(stalkerApiService).getSeriesPage(any(), any(), anyOrNull(), eq(1))
+        verify(stalkerApiService, timeout(5_000)).getSeriesPage(any(), any(), anyOrNull(), eq(1))
         verify(stalkerApiService, never()).getSeriesPage(any(), any(), anyOrNull(), eq(2))
+    }
+
+    @Test
+    fun `stalker preview keeps wildcard-only series category`() = runTest {
+        val wildcardId = stalkerStableHashId(7L, ContentType.SERIES, "*")
+        whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
+        whenever(categoryDao.getByProviderAndType(7L, ContentType.SERIES.name)).thenReturn(
+            flowOf(
+                listOf(
+                    CategoryEntity(
+                        providerId = 7L,
+                        categoryId = wildcardId,
+                        name = "*",
+                        type = ContentType.SERIES
+                    )
+                )
+            )
+        )
+        whenever(seriesDao.getCountByCategory(7L, wildcardId)).thenReturn(flowOf(18))
+        whenever(seriesCategoryHydrationDao.get(7L, wildcardId)).thenReturn(null)
+        whenever(seriesDao.getByCategoryPreview(7L, wildcardId, 18)).thenReturn(
+            flowOf(
+                listOf(
+                    SeriesBrowseEntity(
+                        id = 1L,
+                        seriesId = 1L,
+                        providerSeriesId = "1",
+                        name = "Series",
+                        categoryId = wildcardId,
+                        providerId = 7L
+                    )
+                )
+            )
+        )
+        stubProvider(stalkerProvider())
+
+        val result = createRepository().getCategoryPreviewRows(7L, listOf(wildcardId), 18).first()
+
+        assertThat(result[wildcardId]).hasSize(1)
     }
 
     @Test
@@ -494,6 +689,7 @@ class SeriesRepositoryImplTest {
 
     @Test
     fun `scrolling cached stalker series category appends exactly one natural page`() = runTest {
+        whenever(seriesDao.countByCategoryAndOrigin(any(), any(), any())).thenReturn(0)
         whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
         whenever(seriesDao.getCountByCategory(7L, 77L)).thenReturn(flowOf(42), flowOf(56))
         whenever(seriesDao.getByCategoryPage(7L, 77L, 60, 60)).thenReturn(flowOf(emptyList()))
@@ -519,7 +715,7 @@ class SeriesRepositoryImplTest {
             Result.success(stalkerSeriesPage(page = 4, itemCount = 14))
         )
 
-        createRepository().getSeriesByCategoryPage(7L, 77L, limit = 60, offset = 60).first()
+        createRepository().requestCategoryHydration(7L, 77L, com.streamvault.domain.model.VodCategoryHydrationRequest.NEXT_PAGE)
 
         verify(stalkerApiService).getSeriesPage(any(), any(), anyOrNull(), eq(4))
         verify(stalkerApiService, never()).getSeriesPage(any(), any(), anyOrNull(), eq(5))
@@ -698,7 +894,7 @@ class SeriesRepositoryImplTest {
     }
 
     @Test
-    fun `getSeriesDetails returns local series when xtream details fail`() = runTest {
+    fun `getSeriesDetails returns summary only series when remote payload has no episodes`() = runTest {
         whenever(preferencesRepository.xtreamBase64TextCompatibility).thenReturn(flowOf(false))
         val seriesEntity = SeriesEntity(
             id = 15L,
@@ -721,7 +917,6 @@ class SeriesRepositoryImplTest {
             )
         )
         whenever(episodeDao.getBySeriesSync(15L)).thenReturn(emptyList())
-        whenever(xtreamApiService.getSeriesInfo(any(), any())).thenThrow(RuntimeException("bad response"))
 
         val repository = createRepository()
 
@@ -735,7 +930,7 @@ class SeriesRepositoryImplTest {
     }
 
     @Test
-    fun `getSeriesDetails returns local series when xtream details hang`() = runTest {
+    fun `getSeriesDetails returns error when xtream details fail and no episodes are cached`() = runTest {
         whenever(preferencesRepository.xtreamBase64TextCompatibility).thenReturn(flowOf(false))
         val seriesEntity = SeriesEntity(
             id = 15L,
@@ -767,16 +962,124 @@ class SeriesRepositoryImplTest {
 
         val result = createRepository().getSeriesDetails(7L, 301L)
 
-        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Success::class.java)
-        val series = (result as com.streamvault.domain.model.Result.Success).data
-        assertThat(series.id).isEqualTo(15L)
-        assertThat(series.name).isEqualTo("Stored Series")
-        assertThat(series.posterUrl).isEqualTo("https://img.example.test/poster.jpg")
+        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Error::class.java)
+        assertThat((result as com.streamvault.domain.model.Result.Error).message)
+            .isEqualTo("Xtream series detail hydration timed out")
+        assertThat((result as com.streamvault.domain.model.Result.Error).exception)
+            .isInstanceOf(SeriesDetailsUnavailableException::class.java)
         verify(xtreamContentIndexDao).markDetailHydrationError(
             providerId = eq(7L),
             contentType = eq(ContentType.SERIES.name),
             remoteId = eq("301"),
             errorState = eq("DETAIL_FAILED_TIMEOUT")
+        )
+    }
+
+    @Test
+    fun `getSeriesDetails returns cached series when xtream details fail and episodes are cached`() = runTest {
+        whenever(preferencesRepository.xtreamBase64TextCompatibility).thenReturn(flowOf(false))
+        val seriesEntity = SeriesEntity(
+            id = 15L,
+            seriesId = 301L,
+            name = "Stored Series",
+            providerId = 7L
+        )
+        whenever(seriesDao.getById(15L)).thenReturn(seriesEntity)
+        stubProvider(
+            Provider(
+                id = 7L,
+                name = "Xtream",
+                type = ProviderType.XTREAM_CODES,
+                serverUrl = "http://example.com",
+                username = "user",
+                password = "pass",
+                status = ProviderStatus.ACTIVE
+            )
+        )
+        whenever(episodeDao.getBySeriesSync(15L)).thenReturn(
+            listOf(
+                EpisodeBrowseEntity(
+                    id = 1L,
+                    episodeId = 7001L,
+                    title = "Pilot",
+                    episodeNumber = 1,
+                    seasonNumber = 1,
+                    streamUrl = "internal://episode/7001",
+                    seriesId = 15L,
+                    providerId = 7L
+                )
+            )
+        )
+        whenever(seriesCatalogSource.hydrateSeries(any(), any())).thenReturn(
+            Result.error("bad response", RuntimeException("bad response"))
+        )
+
+        val result = createRepository().getSeriesDetails(7L, 15L)
+
+        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Success::class.java)
+        val series = (result as com.streamvault.domain.model.Result.Success).data
+        assertThat(series.id).isEqualTo(15L)
+        assertThat(series.name).isEqualTo("Stored Series")
+        assertThat(series.seasons.flatMap { it.episodes }.map { it.title }).containsExactly("Pilot")
+    }
+
+    @Test
+    fun `getSeriesDetails returns cached series when provider access throws and episodes are cached`() = runTest {
+        val seriesEntity = SeriesEntity(
+            id = 15L,
+            seriesId = 256103980L,
+            providerSeriesId = "55000:55000",
+            name = "Stored Series",
+            providerId = 7L
+        )
+        whenever(seriesDao.getById(15L)).thenReturn(seriesEntity)
+        stubProvider(stalkerProvider())
+        whenever(providerCapabilityResolver.resolve(7L)).thenThrow(RuntimeException("portal unavailable"))
+        whenever(episodeDao.getBySeriesSync(15L)).thenReturn(
+            listOf(
+                EpisodeBrowseEntity(
+                    id = 1L,
+                    episodeId = 7001L,
+                    title = "Pilot",
+                    episodeNumber = 1,
+                    seasonNumber = 1,
+                    seriesId = 15L,
+                    providerId = 7L
+                )
+            )
+        )
+
+        val result = createRepository().getSeriesDetails(7L, 15L)
+
+        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Success::class.java)
+        val series = (result as com.streamvault.domain.model.Result.Success).data
+        assertThat(series.seasons.flatMap { it.episodes }.map { it.title }).containsExactly("Pilot")
+    }
+
+    @Test
+    fun `getSeriesDetails returns error when provider access throws and no episodes are cached`() = runTest {
+        val seriesEntity = SeriesEntity(
+            id = 15L,
+            seriesId = 256103980L,
+            providerSeriesId = "55000:55000",
+            name = "Stored Series",
+            providerId = 7L
+        )
+        whenever(seriesDao.getById(15L)).thenReturn(seriesEntity)
+        stubProvider(stalkerProvider())
+        whenever(providerCapabilityResolver.resolve(7L)).thenThrow(RuntimeException("portal unavailable"))
+        whenever(episodeDao.getBySeriesSync(15L)).thenReturn(emptyList())
+
+        val result = createRepository().getSeriesDetails(7L, 15L)
+
+        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Error::class.java)
+        assertThat((result as com.streamvault.domain.model.Result.Error).exception)
+            .isInstanceOf(SeriesDetailsUnavailableException::class.java)
+        verify(xtreamContentIndexDao, never()).markDetailHydrationError(
+            providerId = eq(7L),
+            contentType = eq(ContentType.SERIES.name),
+            remoteId = any(),
+            errorState = any()
         )
     }
 
@@ -836,6 +1139,85 @@ class SeriesRepositoryImplTest {
         assertThat(series.seasons).hasSize(1)
         assertThat(series.seasons.first().name).isEqualTo("Season 1")
         assertThat(series.seasons.first().episodes.map { it.title }).containsExactly("Pilot")
+    }
+
+    @Test
+    fun `getSeriesDetails keeps persisted episodes when remote returns a partial set`() = runTest {
+        whenever(preferencesRepository.xtreamBase64TextCompatibility).thenReturn(flowOf(false))
+        val seriesEntity = SeriesEntity(
+            id = 15L,
+            seriesId = 301L,
+            name = "Stored Series",
+            providerId = 7L
+        )
+        whenever(seriesDao.getById(15L)).thenReturn(seriesEntity)
+        stubProvider(
+            Provider(
+                id = 7L,
+                name = "Xtream",
+                type = ProviderType.XTREAM_CODES,
+                serverUrl = "http://example.com",
+                username = "user",
+                password = "pass",
+                status = ProviderStatus.ACTIVE
+            )
+        )
+        whenever(episodeDao.getBySeriesSync(15L)).thenReturn(
+            listOf(
+                EpisodeBrowseEntity(
+                    id = 1L,
+                    episodeId = 7001L,
+                    title = "Episode 1",
+                    episodeNumber = 1,
+                    seasonNumber = 1,
+                    seriesId = 15L,
+                    providerId = 7L
+                ),
+                EpisodeBrowseEntity(
+                    id = 2L,
+                    episodeId = 7002L,
+                    title = "Episode 2",
+                    episodeNumber = 2,
+                    seasonNumber = 1,
+                    seriesId = 15L,
+                    providerId = 7L
+                )
+            )
+        )
+        whenever(seriesCatalogSource.hydrateSeries(any(), any())).thenReturn(
+            Result.success(
+                Series(
+                    id = 15L,
+                    name = "Stored Series",
+                    providerId = 7L,
+                    seriesId = 301L,
+                    seasons = listOf(
+                        Season(
+                            seasonNumber = 1,
+                            episodes = listOf(
+                                Episode(
+                                    id = 0L,
+                                    episodeId = 7001L,
+                                    title = "Episode 1",
+                                    episodeNumber = 1,
+                                    seasonNumber = 1,
+                                    seriesId = 15L,
+                                    providerId = 7L
+                                )
+                            ),
+                            episodeCount = 1
+                        )
+                    )
+                )
+            )
+        )
+
+        val result = createRepository().getSeriesDetails(7L, 15L)
+
+        assertThat(result).isInstanceOf(com.streamvault.domain.model.Result.Success::class.java)
+        val series = (result as com.streamvault.domain.model.Result.Success).data
+        assertThat(series.seasons.flatMap { it.episodes }.map { it.title }).containsExactly("Episode 1", "Episode 2")
+        verify(episodeDao, never()).replaceAll(any(), any(), any())
     }
 
     @Test
@@ -903,12 +1285,12 @@ class SeriesRepositoryImplTest {
     }
 
     @Test
-    fun `searchSeries returns empty list when sqlite throws for malformed fts query`() = runTest {
+    fun `searchSeries falls back to paged browse rows when fts query throws`() = runTest {
         whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
         whenever(seriesDao.search(eq(7L), any(), any())).thenReturn(
             flow { throw SQLiteException("malformed MATCH expression") }
         )
-        whenever(seriesDao.searchFallback(eq(7L), any(), any())).thenReturn(
+        whenever(seriesDao.getByProviderPage(eq(7L), any(), any())).thenReturn(
             flowOf(
                 listOf(
                     SeriesBrowseEntity(
@@ -999,29 +1381,27 @@ class SeriesRepositoryImplTest {
     fun `browseSeries groups duplicate series when duplicate handling is enabled`() = runTest {
         whenever(preferencesRepository.parentalControlLevel).thenReturn(flowOf(0))
         whenever(seriesDao.getCount(7L)).thenReturn(flowOf(2))
-        whenever(seriesDao.getByProviderPage(7L, 100, 0)).thenReturn(
-            flowOf(
-                listOf(
-                    SeriesBrowseEntity(
-                        id = 17L,
-                        seriesId = 1700L,
-                        providerSeriesId = "1700",
-                        name = "Drama HD",
-                        providerId = 7L,
-                        releaseDate = "2024-01-01",
-                        tmdbId = 5000L,
-                        lastModified = 10L
-                    ),
-                    SeriesBrowseEntity(
-                        id = 18L,
-                        seriesId = 1800L,
-                        providerSeriesId = "1800",
-                        name = "Drama 4K",
-                        providerId = 7L,
-                        releaseDate = "2024-02-01",
-                        tmdbId = 5000L,
-                        lastModified = 20L
-                    )
+        whenever(seriesDao.getFreshCursorPage(7L, 40)).thenReturn(
+            listOf(
+                SeriesBrowseEntity(
+                    id = 17L,
+                    seriesId = 1700L,
+                    providerSeriesId = "1700",
+                    name = "Drama HD",
+                    providerId = 7L,
+                    releaseDate = "2024-01-01",
+                    tmdbId = 5000L,
+                    lastModified = 10L
+                ),
+                SeriesBrowseEntity(
+                    id = 18L,
+                    seriesId = 1800L,
+                    providerSeriesId = "1800",
+                    name = "Drama 4K",
+                    providerId = 7L,
+                    releaseDate = "2024-02-01",
+                    tmdbId = 5000L,
+                    lastModified = 20L
                 )
             )
         )
@@ -1044,7 +1424,8 @@ class SeriesRepositoryImplTest {
         assertThat(result.items).hasSize(1)
         assertThat(result.items.single().selectedVariantId).isEqualTo(18L)
         assertThat(result.items.single().variants.map { it.rawSeriesId }).containsExactly(18L, 17L).inOrder()
-        verify(seriesDao, never()).getFreshCursorPage(any(), any())
+        verify(seriesDao).getFreshCursorPage(7L, 40)
+        verify(seriesDao, never()).getByProviderPage(any(), any(), any())
     }
 
     @Test
@@ -1086,6 +1467,54 @@ class SeriesRepositoryImplTest {
         assertThat(result).hasSize(1)
         assertThat(result.single().selectedVariantId).isEqualTo(18L)
         assertThat(result.single().variants.map { it.rawSeriesId }).containsExactly(18L, 17L).inOrder()
+    }
+
+    private suspend fun stubFallbackSeries() {
+        val source = SeriesEntity(id = 17L, seriesId = 1700L, name = "Drama 1080p", providerId = 7L, tmdbId = 5000L)
+        val candidate = source.copy(id = 18L, seriesId = 1800L, name = "Drama 720p")
+        whenever(seriesDao.getById(17L)).thenReturn(source)
+        whenever(seriesDao.getById(18L)).thenReturn(candidate)
+        whenever(seriesDao.getByProviderAndTmdbIdSync(7L, 5000L)).thenReturn(listOf(source, candidate))
+    }
+
+    @Test
+    fun currentAndStaleSavedChoiceBlockFallback() = runTest {
+        stubFallbackSeries()
+        for (selections in listOf(mapOf("7|series:7:tmdb:5000" to 999L), mapOf("7|series:7:drama:2024" to 18L))) {
+            assertThat(createRepository(VodDuplicateHandlingMode.SMART, preferredVariants = selections)
+                .hasExplicitSeriesVariantSelection(17L)).isTrue()
+        }
+        verifyNoInteractions(seriesCatalogSource, xtreamApiService)
+    }
+
+    @Test
+    fun otherProviderChoiceDoesNotBlock() = runTest {
+        stubFallbackSeries()
+        val repository = createRepository(VodDuplicateHandlingMode.SMART,
+            preferredVariants = mapOf("8|series:8:tmdb:5000" to 18L, "7|unrelated" to 99L))
+        assertThat(repository.hasExplicitSeriesVariantSelection(17L)).isFalse()
+    }
+
+    @Test
+    fun autoPresentedSelectedIdIsNotManual() = runTest {
+        stubFallbackSeries()
+        val repository = createRepository(VodDuplicateHandlingMode.SMART)
+        assertThat(repository.getSeriesVariants(17L).map { it.rawSeriesId }).containsExactly(17L, 18L)
+        assertThat(repository.hasExplicitSeriesVariantSelection(17L)).isFalse()
+        verifyNoInteractions(seriesCatalogSource, xtreamApiService)
+    }
+
+    @Test
+    fun showAllDoesNotInventVariants() = runTest {
+        stubFallbackSeries()
+        assertThat(createRepository().getSeriesVariants(17L)).isEmpty()
+        verifyNoInteractions(seriesCatalogSource, xtreamApiService)
+    }
+
+    @Test
+    fun missingSeriesBlocksFallback() = runTest {
+        assertThat(createRepository().hasExplicitSeriesVariantSelection(999L)).isTrue()
+        assertThat(createRepository().getSeriesVariants(999L)).isEmpty()
     }
 
     private fun createRepository(

@@ -12,7 +12,6 @@ import com.streamvault.data.remote.stalker.StalkerPortalStateStore
 import com.streamvault.data.remote.stalker.StalkerProvider
 import com.streamvault.data.remote.stalker.StalkerRequestCoordinator
 import com.streamvault.data.remote.stalker.StalkerRequestDescriptor
-import com.streamvault.data.remote.stalker.StalkerTelemetry
 import com.streamvault.data.remote.xtream.XtreamUrlFactory
 import com.streamvault.data.util.UrlSecurityPolicy
 import com.streamvault.data.util.runSuspendCatching
@@ -135,15 +134,11 @@ internal class ProviderEpgSyncExecutor(
         if (shouldUseProviderGuide(provider.guideSourcePolicy) &&
             (force || ContentCachePolicy.shouldRefresh(metadata.lastEpgSuccess, ContentCachePolicy.EPG_TTL_MILLIS, now))
         ) {
-            val learnedEpgSupport = stalkerPortalStateStore.getValidated(provider.id)?.epgSupported
-            if (learnedEpgSupport == false && provider.epgUrl.isBlank()) {
-                StalkerTelemetry.strategySelected(provider.id, "EPG_SKIP", "EPG_KNOWN_UNSUPPORTED")
-                warnings += "Stalker portal guide is known to be unsupported; keeping cached guide data."
-            } else {
-                val stalkerWarnings = syncStalkerPreferredEpg(provider, now, onProgress)
-                retryable = stalkerWarnings.isNotEmpty()
-                warnings += stalkerWarnings
-            }
+            // Older versions learned "unsupported" from transient failures. Re-probe so
+            // those saved observations cannot permanently suppress guide recovery.
+            val stalkerWarnings = syncStalkerPreferredEpg(provider, now, onProgress)
+            retryable = stalkerWarnings.isNotEmpty()
+            warnings += stalkerWarnings
         }
         retryable
     }
@@ -171,13 +166,15 @@ internal class ProviderEpgSyncExecutor(
                     }
                     val epgCount = programDao.countByProvider(provider.id)
                     if (epgCount > 0) {
-                        syncMetadataRepository.updateMetadata(
-                            (syncMetadataRepository.getMetadata(provider.id) ?: SyncMetadata(provider.id)).copy(
-                                lastEpgSync = now,
-                                lastEpgSuccess = now,
-                                epgCount = epgCount
+                        transactionRunner.inTransaction {
+                            syncMetadataRepository.updateMetadata(
+                                (syncMetadataRepository.getMetadata(provider.id) ?: SyncMetadata(provider.id)).copy(
+                                    lastEpgSync = now,
+                                    lastEpgSuccess = now,
+                                    epgCount = epgCount
+                                )
                             )
-                        )
+                        }
                     } else {
                         warnings.add("Portal XMLTV imported zero programs; using the Stalker portal guide instead.")
                         shouldUseNativeGuide = true
@@ -231,6 +228,8 @@ internal class ProviderEpgSyncExecutor(
         val bulkCoveredChannelKeys = linkedSetOf<String>()
         var importedProgramCount = 0
         var providerRateLimited = false
+        var bulkGuideFailed = false
+        var bulkEpgReturnedEmpty = false
 
         suspend fun flushPrograms() {
             if (insertBuffer.isEmpty()) return
@@ -273,15 +272,24 @@ internal class ProviderEpgSyncExecutor(
                 if (result is Result.Error) {
                     throw result.exception ?: IllegalStateException(result.message)
                 }
+                if (result is Result.Success && result.data == 0) {
+                    bulkEpgReturnedEmpty = true
+                }
             }
         }.onFailure { error ->
+            bulkGuideFailed = true
             providerRateLimited = error.hasStalkerRateLimit()
             Log.d(TAG, "Bulk Stalker portal EPG fetch unavailable for provider ${provider.id}", error)
         }
 
         val uncoveredGuideRequests = guideRequests.filterNot { it.channelKey in bulkCoveredChannelKeys }
-        val perChannelGuideWindowed = uncoveredGuideRequests.size > STALKER_PER_CHANNEL_EPG_REQUESTS_PER_RUN
-        val fallbackGuideRequests = if (providerRateLimited) {
+        // Bulk coverage avoids per-channel crawling of intentionally omitted channels.
+        // A failed bulk response remains incomplete and is retried by its owning worker.
+        val bulkGuideUsable = bulkCoveredChannelKeys.isNotEmpty()
+        // Incremental rows survive a broken response, but they do not establish a complete guide.
+        val bulkGuideIncomplete = bulkGuideFailed && bulkGuideUsable
+        val perChannelGuideWindowed = !bulkGuideUsable && uncoveredGuideRequests.size > STALKER_PER_CHANNEL_EPG_REQUESTS_PER_RUN
+        val fallbackGuideRequests = if (providerRateLimited || bulkGuideUsable) {
             emptyList()
         } else if (perChannelGuideWindowed) {
             val windowCount = (uncoveredGuideRequests.size + STALKER_PER_CHANNEL_EPG_REQUESTS_PER_RUN - 1) /
@@ -327,6 +335,14 @@ internal class ProviderEpgSyncExecutor(
                 if (streamResult is Result.Error) {
                     throw streamResult.exception ?: IllegalStateException(streamResult.message)
                 }
+                if (bulkEpgReturnedEmpty && perChannelRecordCount == 0) {
+                    ignorePerChannelGuide = true
+                    Log.w(
+                        TAG,
+                        "Stalker portal returned empty bulk and per-channel EPG; " +
+                            "skipping remaining per-channel guide calls."
+                    )
+                }
             }.onFailure { error ->
                 if (error.hasStalkerRateLimit()) {
                     providerRateLimited = true
@@ -356,7 +372,6 @@ internal class ProviderEpgSyncExecutor(
         flushPrograms()
 
         if (replacedChannelKeys.isEmpty() && failedChannels.isNotEmpty()) {
-            api.recordEpgCapability(supported = false)
             return listOf(
                 "Stalker portal guide sync failed for all ${failedChannels.size} channels; keeping existing guide data."
             )
@@ -367,14 +382,16 @@ internal class ProviderEpgSyncExecutor(
             api.recordEpgCapability(supported = true)
         }
         val guideLooksHealthy = epgCount >= STALKER_MIN_HEALTHY_EPG_PROGRAMS || previousProgramCount == 0
-        val existingMetadata = syncMetadataRepository.getMetadata(provider.id) ?: SyncMetadata(provider.id)
-        syncMetadataRepository.updateMetadata(
-            existingMetadata.copy(
-                lastEpgSync = now,
-                lastEpgSuccess = if (guideLooksHealthy) now else existingMetadata.lastEpgSuccess,
-                epgCount = epgCount
+        transactionRunner.inTransaction {
+            val existingMetadata = syncMetadataRepository.getMetadata(provider.id) ?: SyncMetadata(provider.id)
+            syncMetadataRepository.updateMetadata(
+                existingMetadata.copy(
+                    lastEpgSync = now,
+                    lastEpgSuccess = if (guideLooksHealthy && !bulkGuideIncomplete) now else existingMetadata.lastEpgSuccess,
+                    epgCount = epgCount
+                )
             )
-        )
+        }
 
         val warnings = mutableListOf<String>()
         if (providerRateLimited) {
@@ -392,7 +409,7 @@ internal class ProviderEpgSyncExecutor(
                 "Stalker portal guide imported $epgCount programs, but ${failedChannels.size} channels failed (${summarizeChannelNames(failedChannels)})."
             )
         }
-        if (!guideLooksHealthy && previousProgramCount >= STALKER_MIN_HEALTHY_EPG_PROGRAMS) {
+        if (bulkGuideIncomplete || (!guideLooksHealthy && previousProgramCount >= STALKER_MIN_HEALTHY_EPG_PROGRAMS)) {
             warnings.add(
                 "Stalker portal guide import looked incomplete ($importedProgramCount programs across ${replacedChannelKeys.size} channels); preserved untouched prior guide data for the rest."
             )
@@ -540,8 +557,8 @@ internal class ProviderEpgSyncExecutor(
         val hiddenLiveCategoryIds = preferencesRepository.getHiddenCategoryIds(provider.id, ContentType.LIVE).first()
         when {
             shouldUseExternalGuide(provider.guideSourcePolicy) -> {
-                hasRetryableFailure = hasRetryableFailure ||
-                    refreshExternalGuide(provider, hiddenLiveCategoryIds, onProgress, warnings)
+                val externalFailure = refreshExternalGuide(provider, hiddenLiveCategoryIds, onProgress, warnings)
+                hasRetryableFailure = hasRetryableFailure || externalFailure
             }
             provider.guideSourcePolicy == GuideSourcePolicy.DISABLED -> {
                 progress(provider.id, onProgress, "Guide data disabled for this provider.")
@@ -550,6 +567,14 @@ internal class ProviderEpgSyncExecutor(
             else -> {
                 progress(provider.id, onProgress, "Resolving provider EPG mappings...")
                 epgSourceRepository.resolveForProvider(provider.id, hiddenLiveCategoryIds)
+            }
+        }
+        if (provider.guideSourcePolicy == GuideSourcePolicy.EXTERNAL_ONLY && warnings.isEmpty() && !hasRetryableFailure) {
+            transactionRunner.inTransaction {
+                val current = syncMetadataRepository.getMetadata(provider.id) ?: metadata
+                syncMetadataRepository.updateMetadata(current.copy(
+                    lastEpgSync = now, lastEpgSuccess = now, epgCount = programDao.countByProvider(provider.id)
+                ))
             }
         }
         return ProviderGuideSyncResult(warnings, hasRetryableFailure)
@@ -612,7 +637,7 @@ internal class ProviderEpgSyncExecutor(
 
     private companion object {
         const val TAG = "ProviderEpgSync"
-        const val STALKER_GUIDE_PROGRAM_BATCH_SIZE = 500
+        const val STALKER_GUIDE_PROGRAM_BATCH_SIZE = 5_000
         const val STALKER_MIN_HEALTHY_EPG_PROGRAMS = 3
         const val STALKER_PER_CHANNEL_RECORD_SANITY_CAP = 5_000
         const val STALKER_PER_CHANNEL_EPG_REQUESTS_PER_RUN = 48

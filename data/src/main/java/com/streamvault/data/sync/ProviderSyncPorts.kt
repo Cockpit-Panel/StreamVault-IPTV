@@ -5,12 +5,23 @@ import com.streamvault.domain.model.LegacyProvider as Provider
 import com.streamvault.domain.model.ProviderEpgSyncMode
 import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.SyncState
+import com.streamvault.domain.sync.ProviderSectionSyncResult
 import com.streamvault.domain.model.VodCategoryHydrationRequest
 import kotlinx.coroutines.flow.Flow
 
 /** Commands needed by provider repositories and background workers. */
 interface ProviderSyncCommands {
+    fun scheduleAutomaticSyncCheck() {}
+
     fun currentSyncState(providerId: Long): SyncState
+
+    /** Resume queued primary work; implementations may coalesce an already completed catalog. */
+    suspend fun resumePrimaryCatalog(providerId: Long, trackInitialLiveOnboarding: Boolean): Result<Unit> =
+        sync(providerId, force = false, trackInitialLiveOnboarding = trackInitialLiveOnboarding)
+
+    /** Complete Stalker bootstrap in one worker without rebuilding its committed VOD category shells. */
+    suspend fun resumeStalkerBootstrap(providerId: Long): Result<Unit> =
+        resumePrimaryCatalog(providerId, trackInitialLiveOnboarding = false)
 
     suspend fun sync(
         providerId: Long,
@@ -19,6 +30,24 @@ interface ProviderSyncCommands {
         epgSyncModeOverride: ProviderEpgSyncMode? = null,
         onProgress: ((String) -> Unit)? = null,
         trackInitialLiveOnboarding: Boolean = false
+    ): Result<Unit> = sync(
+        providerId = providerId,
+        force = force,
+        movieFastSyncOverride = movieFastSyncOverride,
+        epgSyncModeOverride = epgSyncModeOverride,
+        onProgress = onProgress,
+        trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+        bootstrap = false
+    )
+
+    suspend fun sync(
+        providerId: Long,
+        force: Boolean = false,
+        movieFastSyncOverride: Boolean? = null,
+        epgSyncModeOverride: ProviderEpgSyncMode? = null,
+        onProgress: ((String) -> Unit)? = null,
+        trackInitialLiveOnboarding: Boolean = false,
+        bootstrap: Boolean
     ): Result<Unit>
 
     suspend fun syncWithProviderOverride(
@@ -30,6 +59,28 @@ interface ProviderSyncCommands {
         trackInitialLiveOnboarding: Boolean = false,
         providerOverride: Provider? = null,
         afterCatalogApply: (suspend () -> Unit)? = null
+    ): Result<Unit> = syncWithProviderOverride(
+        providerId = providerId,
+        force = force,
+        movieFastSyncOverride = movieFastSyncOverride,
+        epgSyncModeOverride = epgSyncModeOverride,
+        onProgress = onProgress,
+        trackInitialLiveOnboarding = trackInitialLiveOnboarding,
+        providerOverride = providerOverride,
+        afterCatalogApply = afterCatalogApply,
+        bootstrap = false
+    )
+
+    suspend fun syncWithProviderOverride(
+        providerId: Long,
+        force: Boolean = false,
+        movieFastSyncOverride: Boolean? = null,
+        epgSyncModeOverride: ProviderEpgSyncMode? = null,
+        onProgress: ((String) -> Unit)? = null,
+        trackInitialLiveOnboarding: Boolean = false,
+        providerOverride: Provider? = null,
+        afterCatalogApply: (suspend () -> Unit)? = null,
+        bootstrap: Boolean
     ): Result<Unit>
 
     suspend fun syncEpg(
@@ -46,11 +97,31 @@ interface ProviderSyncCommands {
         onProgress: ((String) -> Unit)? = null
     ): Result<Unit>
 
+    suspend fun refreshScheduledPlaylist(providerId: Long, live: Boolean, movies: Boolean): Result<ProviderSectionSyncResult> =
+        syncSection(providerId, if (live) SyncRepairSection.LIVE else SyncRepairSection.MOVIES)
+
+    suspend fun refreshPlaylistCatalog(providerId: Long, onProgress: ((String) -> Unit)? = null): Result<ProviderSectionSyncResult> =
+        refreshScheduledPlaylist(providerId, live = true, movies = true)
+
+    fun scheduleManualEpgSync(providerId: Long) { scheduleBackgroundEpgSync(providerId) }
+
+    suspend fun refreshScheduledSection(providerId: Long, section: SyncRepairSection): Result<ProviderSectionSyncResult> =
+        syncSection(providerId, section)
+
+    /** Explicit refresh, distinct from the failed-category repair used by workers. */
+    suspend fun syncSection(
+        providerId: Long,
+        section: SyncRepairSection,
+        onProgress: ((String) -> Unit)? = null
+    ): Result<ProviderSectionSyncResult>
+
     suspend fun processQueuedXtreamIndexJobs(
         providerId: Long,
         section: ContentType? = null,
         force: Boolean = false,
         maxCategoriesPerSection: Int? = null,
+        maxRowsPerSection: Int? = null,
+        maxDurationMillis: Long? = null,
         onProgress: ((String) -> Unit)? = null
     ): Result<Unit>
 
@@ -59,13 +130,21 @@ interface ProviderSyncCommands {
         section: ContentType? = null,
         force: Boolean = false,
         maxCategoriesPerSection: Int? = null,
-        onProgress: ((String) -> Unit)? = null
+        onProgress: ((String) -> Unit)? = null,
+        maxPagesPerSection: Int? = null,
+        categoryHeadsOnly: Boolean = false,
+        scheduleContinuation: Boolean = true
     ): Result<Unit>
 
     suspend fun rebuildXtreamIndex(
         providerId: Long,
         onProgress: ((String) -> Unit)? = null
     ): Result<Unit>
+
+    suspend fun rebuildIndex(
+        providerId: Long,
+        onProgress: ((String) -> Unit)? = null
+    ): Result<ProviderSectionSyncResult>
 
     fun scheduleProviderSyncResume(providerId: Long, configurationGeneration: Long? = null)
 

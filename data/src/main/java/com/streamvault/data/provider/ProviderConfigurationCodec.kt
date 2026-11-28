@@ -19,17 +19,68 @@ class ProviderConfigurationCodec @Inject constructor(
     private val gson: Gson,
     private val credentialCrypto: CredentialCrypto
 ) {
-    fun encode(configuration: ProviderConfiguration): String = gson.toJson(configuration.encryptSecrets())
+    internal data class MigrationDecodeResult(
+        val configuration: ProviderConfiguration,
+        val requiresReencryption: Boolean
+    )
 
-    fun decode(type: ProviderType, payload: String): ProviderConfiguration {
-        val encrypted = when (type) {
-            ProviderType.XTREAM_CODES -> gson.fromJson(payload, XtreamConfig::class.java)
-            ProviderType.M3U -> gson.fromJson(payload, M3uConfig::class.java)
-            ProviderType.STALKER_PORTAL -> gson.fromJson(payload, StalkerConfig::class.java)
-            ProviderType.JELLYFIN -> gson.fromJson(payload, JellyfinConfig::class.java)
-        } ?: throw IllegalArgumentException("Provider configuration payload is empty")
-        require(encrypted.type == type) { "Configuration payload does not match stored provider type" }
-        return encrypted.decryptSecrets()
+    internal data class MigrationEncodeResult(
+        val payload: String,
+        val usesPreferredKey: Boolean
+    )
+
+    fun encode(configuration: ProviderConfiguration): String =
+        encodeProviderConfiguration(gson, credentialCrypto, configuration)
+
+    internal fun encodeForKeyMigration(configuration: ProviderConfiguration): MigrationEncodeResult {
+        var usesPreferredKey = true
+        fun encrypt(value: String): String {
+            val result = credentialCrypto.encryptWithKeyMigration(value)
+            usesPreferredKey = usesPreferredKey && result.usesPreferredKey
+            return result.encryptedValue
+        }
+        val encrypted = when (configuration) {
+            is XtreamConfig -> configuration.copy(password = encrypt(configuration.password))
+            is M3uConfig -> configuration
+            is StalkerConfig -> configuration.copy(password = encrypt(configuration.password))
+            is JellyfinConfig -> configuration.copy(credential = encrypt(configuration.credential))
+        }
+        return MigrationEncodeResult(gson.toJson(encrypted), usesPreferredKey)
+    }
+
+    fun decode(type: ProviderType, payload: String): ProviderConfiguration =
+        decodeProviderConfigurationCompat(gson, credentialCrypto, type, payload)
+
+    internal fun decodeForKeyMigration(type: ProviderType, payload: String): MigrationDecodeResult {
+        var requiresReencryption = false
+        val configuration = decodeProviderConfigurationCompat(
+            gson = gson,
+            credentialCrypto = credentialCrypto,
+            type = type,
+            payload = payload,
+            onCredentialReencrypted = { requiresReencryption = true }
+        )
+        return MigrationDecodeResult(configuration, requiresReencryption)
+    }
+
+    /**
+     * Decode provider metadata for public projections without asking Android Keystore to open
+     * credentials that the projection will immediately discard.
+     */
+    fun decodeForPublicProjection(type: ProviderType, payload: String): ProviderConfiguration {
+        val configuration = decodeProviderConfigurationCompat(
+            gson = gson,
+            credentialCrypto = credentialCrypto,
+            type = type,
+            payload = payload,
+            decryptCredentials = false
+        )
+        return when (configuration) {
+            is XtreamConfig -> configuration.copy(password = "")
+            is M3uConfig -> configuration
+            is StalkerConfig -> configuration.copy(password = "")
+            is JellyfinConfig -> configuration.copy(credential = "")
+        }
     }
 
     fun identityKey(configuration: ProviderConfiguration): String {
@@ -47,20 +98,6 @@ class ProviderConfigurationCodec @Inject constructor(
         return MessageDigest.getInstance("SHA-256")
             .digest(canonical.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
-    }
-
-    private fun ProviderConfiguration.encryptSecrets(): ProviderConfiguration = when (this) {
-        is XtreamConfig -> copy(password = credentialCrypto.encryptIfNeeded(password))
-        is M3uConfig -> this
-        is StalkerConfig -> copy(password = credentialCrypto.encryptIfNeeded(password))
-        is JellyfinConfig -> copy(credential = credentialCrypto.encryptIfNeeded(credential))
-    }
-
-    private fun ProviderConfiguration.decryptSecrets(): ProviderConfiguration = when (this) {
-        is XtreamConfig -> copy(password = credentialCrypto.decryptIfNeeded(password))
-        is M3uConfig -> this
-        is StalkerConfig -> copy(password = credentialCrypto.decryptIfNeeded(password))
-        is JellyfinConfig -> copy(credential = credentialCrypto.decryptIfNeeded(credential))
     }
 
     private fun normalizeOrigin(value: String): String = runCatching {

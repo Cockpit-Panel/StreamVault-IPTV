@@ -19,8 +19,10 @@ import com.streamvault.data.local.dao.VirtualGroupDao
 import com.streamvault.data.local.entity.BackupRestoreItemEntity
 import com.streamvault.data.local.entity.ChannelEntity
 import com.streamvault.data.local.entity.CategoryEntity
+import com.streamvault.data.local.entity.EpisodeEntity
 import com.streamvault.data.local.entity.FavoriteEntity
 import com.streamvault.data.local.entity.ProviderEntity
+import com.streamvault.data.local.entity.SeriesEntity
 import com.streamvault.data.provider.toProviderSnapshot
 import com.streamvault.domain.manager.BackupProviderReference
 import com.streamvault.domain.manager.PortableContentReference
@@ -50,6 +52,15 @@ import org.mockito.kotlin.whenever
 import org.mockito.kotlin.never
 
 class PendingBackupRestoreCoordinatorTest {
+    @Test
+    fun `every deferred section must have state matrix or replace scope coverage`() {
+        val implemented = PendingBackupRestoreCoordinator::class.java.declaredFields
+            .filter { it.name.startsWith("SECTION_") }
+            .map { field -> field.isAccessible = true; field.get(null) as String }
+        val covered = PendingBackupRestoreStateMatrixTest.cases().map { it[0] }.toSet() + "REPLACE_SCOPE"
+        assertThat(implemented).containsExactlyElementsIn(covered)
+    }
+
     @Test
     fun `cancellation leaves restore instruction retryable`() = runBlocking {
         val ledger: BackupRestoreLedgerDao = mock()
@@ -411,6 +422,110 @@ class PendingBackupRestoreCoordinatorTest {
     }
 
     @Test
+    fun `episode favorite resolves within its parent series when episode ids collide`() = runBlocking {
+        val fixture = EpisodeFavoriteFixture()
+        whenever(fixture.seriesDao.getBySeriesId(77, 3002)).thenReturn(
+            SeriesEntity(id = 31, seriesId = 3002, name = "Owner", providerId = 77)
+        )
+        whenever(fixture.episodeDao.getByProviderSeriesAndEpisodeId(77, 31, 10001)).thenReturn(
+            EpisodeEntity(id = 501, episodeId = 10001, title = "S01E01", episodeNumber = 1, seasonNumber = 1, seriesId = 31, providerId = 77)
+        )
+
+        val result = fixture.coordinator().applyForProvider(77)
+
+        assertThat(result.appliedCount).isEqualTo(1)
+        verify(fixture.favoriteDao).insert(
+            argThat<FavoriteEntity> { contentId == 501L && contentType == ContentType.SERIES_EPISODE }
+        )
+        verify(fixture.episodeDao, never()).getAllByProviderAndEpisodeId(any(), any())
+        Unit
+    }
+
+    @Test
+    fun `episode favorite stays pending when its parent series cannot be resolved`() = runBlocking {
+        val fixture = EpisodeFavoriteFixture()
+        // Another series' episode shares the synthesized id; it must not be picked.
+        whenever(fixture.episodeDao.getAllByProviderAndEpisodeId(77, 10001)).thenReturn(
+            listOf(EpisodeEntity(id = 400, episodeId = 10001, title = "S01E01", episodeNumber = 1, seasonNumber = 1, seriesId = 30, providerId = 77))
+        )
+
+        val result = fixture.coordinator().applyForProvider(77)
+
+        assertThat(result.appliedCount).isEqualTo(0)
+        verify(fixture.favoriteDao, never()).insert(any())
+        Unit
+    }
+
+    @Test
+    fun `episode favorite without parent ignores ambiguous remote ids`() = runBlocking {
+        val fixture = EpisodeFavoriteFixture(parentRemoteContentId = null)
+        whenever(fixture.episodeDao.getAllByProviderAndEpisodeId(77, 10001)).thenReturn(
+            listOf(
+                EpisodeEntity(id = 400, episodeId = 10001, title = "Pilot A", episodeNumber = 1, seasonNumber = 1, seriesId = 30, providerId = 77),
+                EpisodeEntity(id = 501, episodeId = 10001, title = "Pilot B", episodeNumber = 1, seasonNumber = 1, seriesId = 31, providerId = 77)
+            )
+        )
+
+        val result = fixture.coordinator().applyForProvider(77)
+
+        assertThat(result.appliedCount).isEqualTo(0)
+        verify(fixture.favoriteDao, never()).insert(any())
+        Unit
+    }
+
+    private class EpisodeFavoriteFixture(parentRemoteContentId: String? = "3002") {
+        val ledger: BackupRestoreLedgerDao = mock()
+        val providerDao: ProviderDao = mock()
+        val favoriteDao: FavoriteDao = mock()
+        val seriesDao: SeriesDao = mock()
+        val episodeDao: EpisodeDao = mock()
+        val gson = Gson()
+
+        init {
+            val reference = PortableContentReference(
+                provider = BackupProviderReference(
+                    serverUrl = "https://example.com/",
+                    username = "user",
+                    providerType = ProviderType.XTREAM_CODES
+                ),
+                contentType = ContentType.SERIES_EPISODE,
+                remoteContentId = "10001",
+                parentRemoteContentId = parentRemoteContentId,
+                name = "S01E01"
+            )
+            val item = BackupRestoreItemEntity(
+                id = 6,
+                jobId = "job",
+                providerIdentityKey = "https://example.com|user|XTREAM_CODES|",
+                section = "FAVORITES",
+                contentType = "SERIES_EPISODE",
+                stableReferenceKey = "provider|SERIES_EPISODE:10001",
+                referenceJson = gson.toJson(reference),
+                payloadJson = gson.toJson(PortableFavoriteBackup(reference, position = 1, addedAt = 1)),
+                createdAt = 1,
+                updatedAt = 1
+            )
+            runBlocking {
+                whenever(providerDao.getById(77)).thenReturn(
+                    ProviderEntity(id = 77, name = "Provider", type = ProviderType.XTREAM_CODES)
+                )
+                whenever(ledger.getRetryableItemsByLocalProviderId(77)).thenReturn(listOf(item))
+                whenever(ledger.getRetryableItems("__GLOBAL__")).thenReturn(emptyList())
+            }
+        }
+    }
+
+    private fun EpisodeFavoriteFixture.coordinator() = coordinator(
+        ledger = ledger,
+        providerDao = providerDao,
+        favoriteDao = favoriteDao,
+        channelDao = mock(),
+        gson = gson,
+        seriesDao = seriesDao,
+        episodeDao = episodeDao
+    )
+
+    @Test
     fun `provider pass applies hidden category after category catalog is available`() = runBlocking {
         val ledger: BackupRestoreLedgerDao = mock()
         val providerDao: ProviderDao = mock()
@@ -484,12 +599,90 @@ class PendingBackupRestoreCoordinatorTest {
         Unit
     }
 
+    @Test
+    fun `replace scope never clears favorites while any target is unavailable`() = runBlocking {
+        val ledger: BackupRestoreLedgerDao = mock()
+        val providers: ProviderDao = mock()
+        val favorites: FavoriteDao = mock()
+        val channels: ChannelDao = mock()
+        val gson = Gson()
+        val reference = PortableContentReference(
+            BackupProviderReference("https://example.com", "user", providerType = ProviderType.XTREAM_CODES),
+            ContentType.LIVE, "42"
+        )
+        val marker = BackupRestoreItemEntity(
+            id = 1, jobId = "job", providerIdentityKey = "provider", localProviderId = 77,
+            section = "REPLACE_SCOPE", contentType = "LIVE", stableReferenceKey = "scope",
+            referenceJson = "{}",
+            payloadJson = """{"targetSection":"FAVORITES","contentType":"LIVE"}""",
+            createdAt = 1, updatedAt = 1
+        )
+        val target = marker.copy(id = 2, section = "FAVORITES", stableReferenceKey = "LIVE:42",
+            referenceJson = gson.toJson(reference), payloadJson = gson.toJson(PortableFavoriteBackup(reference)))
+        whenever(providers.getById(77)).thenReturn(ProviderEntity(id = 77, name = "Provider", type = ProviderType.XTREAM_CODES))
+        whenever(ledger.getRetryableItemsByLocalProviderId(77)).thenReturn(listOf(marker, target))
+        whenever(ledger.getItems("job")).thenReturn(listOf(marker, target))
+        whenever(channels.getByProviderSync(77)).thenReturn(emptyList())
+        val subject = coordinator(ledger, providers, favorites, channels, gson)
+        assertThat(subject.applyForProvider(77)).isEqualTo(RestoreResolutionSummary(unresolvedCount = 2))
+        verify(favorites, never()).deleteGlobalByProviderAndType(any(), any())
+        verify(favorites, never()).insert(any())
+
+        whenever(channels.getByStreamId(77, 42)).thenReturn(ChannelEntity(id = 900, streamId = 42, name = "News", providerId = 77))
+        assertThat(subject.applyForProvider(77)).isEqualTo(RestoreResolutionSummary(appliedCount = 1))
+        verify(favorites).deleteGlobalByProviderAndType(77, "LIVE")
+        verify(favorites, org.mockito.kotlin.times(1)).insert(any())
+        verify(ledger).updateItemStatus(eq(2), eq(BackupRestoreItemEntity.STATUS_APPLIED), eq(77), eq(1), isNull(), any())
+    }
+
+    @Test
+    fun `global multiview waits for every provider and restores channels in saved order`() = runBlocking {
+        val ledger: BackupRestoreLedgerDao = mock()
+        val providers: ProviderDao = mock()
+        val snapshots: ProviderSnapshotRepository = mock()
+        val channels: ChannelDao = mock()
+        val preferences: PreferencesRepository = mock()
+        val gson = Gson()
+        val first = LegacyProvider(id = 77, name = "First", type = ProviderType.XTREAM_CODES,
+            serverUrl = "https://first.example", username = "user")
+        val second = first.copy(id = 88, name = "Second", serverUrl = "https://second.example")
+        fun reference(provider: LegacyProvider) = PortableContentReference(
+            BackupProviderReference(provider.serverUrl, provider.username, providerType = provider.type),
+            ContentType.LIVE, "42"
+        )
+        val item = BackupRestoreItemEntity(
+            id = 1, jobId = "job", providerIdentityKey = "__GLOBAL__", section = "MULTIVIEW",
+            stableReferenceKey = "preset_2", referenceJson = "{}",
+            payloadJson = gson.toJson(PortableMultiViewPresetV14Backup("preset_2", listOf(reference(second), reference(first)))),
+            createdAt = 1, updatedAt = 1
+        )
+        fun entity(provider: LegacyProvider) = ProviderEntity(id = provider.id, name = provider.name, type = provider.type)
+        whenever(ledger.getRetryableItems("__GLOBAL__")).thenReturn(listOf(item))
+        whenever(providers.getAllSync()).thenReturn(listOf(entity(first)))
+        whenever(snapshots.getSnapshot(77)).thenReturn(first.toProviderSnapshot())
+        whenever(snapshots.getSnapshot(88)).thenReturn(second.toProviderSnapshot())
+        whenever(channels.getByStreamId(77, 42)).thenReturn(ChannelEntity(id = 900, streamId = 42, name = "First news", providerId = 77))
+        whenever(channels.getByStreamId(88, 42)).thenReturn(ChannelEntity(id = 901, streamId = 42, name = "Second news", providerId = 88))
+        val subject = PendingBackupRestoreCoordinator(
+            ledger, providers, mock(), mock(), mock(), channels, mock(), mock(), mock(),
+            mock(), mock(), mock(), mock(), preferences, snapshots, mock(), gson
+        )
+        assertThat(subject.applyGlobal()).isEqualTo(RestoreResolutionSummary(unresolvedCount = 1))
+        verify(preferences, never()).setMultiViewPreset(any(), any())
+        whenever(providers.getAllSync()).thenReturn(listOf(entity(first), entity(second)))
+        assertThat(subject.applyGlobal()).isEqualTo(RestoreResolutionSummary(appliedCount = 1))
+        verify(preferences).setMultiViewPreset(1, listOf(901L, 900L))
+        verify(ledger).updateItemStatus(eq(1), eq(BackupRestoreItemEntity.STATUS_APPLIED), isNull(), eq(1), isNull(), any())
+    }
+
     private fun coordinator(
         ledger: BackupRestoreLedgerDao,
         providerDao: ProviderDao,
         favoriteDao: FavoriteDao,
         channelDao: ChannelDao,
-        gson: Gson
+        gson: Gson,
+        seriesDao: SeriesDao = mock(),
+        episodeDao: EpisodeDao = mock()
     ) = PendingBackupRestoreCoordinator(
         ledgerDao = ledger,
         providerDao = providerDao,
@@ -498,8 +691,8 @@ class PendingBackupRestoreCoordinatorTest {
         playbackHistoryDao = mock(),
         channelDao = channelDao,
         movieDao = mock(),
-        seriesDao = mock(),
-        episodeDao = mock(),
+        seriesDao = seriesDao,
+        episodeDao = episodeDao,
         searchHistoryDao = mock(),
         channelPreferenceDao = mock(),
         channelEpgMappingDao = mock(),

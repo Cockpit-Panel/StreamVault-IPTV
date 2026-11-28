@@ -34,7 +34,9 @@ class SearchRepositoryImplTest {
         movieRepository = movieRepository,
         seriesRepository = seriesRepository,
         providerDao = mock(),
-        stalkerIndexJobDao = mock()
+        stalkerIndexJobDao = mock(),
+        providerSnapshotDao = mock(),
+        vodRepository = mock()
     )
 
     @Test
@@ -137,7 +139,7 @@ class SearchRepositoryImplTest {
 
         verify(searchDao).searchAll(
             providerId = eq(PROVIDER_ID),
-            ftsQuery = eq("NeWs*"),
+            ftsQuery = eq("news*"),
             rawQuery = eq("NeWs"),
             prefixLike = eq("NeWs%"),
             limitPerSection = eq(LIMIT)

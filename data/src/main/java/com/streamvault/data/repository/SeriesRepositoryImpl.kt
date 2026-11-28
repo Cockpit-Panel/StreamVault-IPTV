@@ -16,14 +16,17 @@ import com.streamvault.data.remote.stalker.StalkerSeriesDetailDialect
 import com.streamvault.data.remote.stalker.StalkerUrlFactory
 import com.streamvault.data.remote.stalker.StalkerVodPlaybackDialect
 import com.streamvault.data.remote.xtream.XtreamStreamUrlResolver
+import com.streamvault.data.security.CredentialDecryptionException
 import com.streamvault.data.sync.ContentCachePolicy
 import com.streamvault.data.sync.CatalogHydrationCommands
 import com.streamvault.data.util.SeriesPresentationSettings
 import com.streamvault.data.util.buildPresentedSeries
+import com.streamvault.data.util.seriesLogicalGroupId
 import com.streamvault.domain.model.*
 import com.streamvault.domain.model.LegacyProvider as Provider
 import com.streamvault.domain.model.Result.Success
 import com.streamvault.domain.repository.PlaybackHistoryRepository
+import com.streamvault.domain.repository.SeriesDetailsUnavailableException
 import com.streamvault.domain.repository.SeriesRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +57,7 @@ import com.streamvault.domain.provider.CapabilityResolution
 import com.streamvault.domain.provider.ProviderContentReference
 import com.streamvault.domain.util.KeyedMutexRegistry
 import com.streamvault.domain.util.BoundedKeySet
+import com.streamvault.domain.util.SearchTextNormalizer
 import javax.inject.Singleton
 
 @Singleton
@@ -82,6 +86,7 @@ class SeriesRepositoryImpl @Inject constructor(
         const val SEARCH_RESULT_LIMIT = 200
         const val SEARCH_OVERSAMPLE_LIMIT = 500
         const val MIN_SEARCH_QUERY_LENGTH = 2
+        const val SEARCH_FALLBACK_PAGE_SIZE = 512
         const val BROWSE_WINDOW_BUFFER = 80
         const val XTREAM_CATEGORY_HYDRATION_CONCURRENCY = 1
         const val XTREAM_EMPTY_CATEGORY_RETRY_COOLDOWN_MILLIS = 30_000L
@@ -91,7 +96,8 @@ class SeriesRepositoryImpl @Inject constructor(
         const val STALKER_INITIAL_CATEGORY_FILL_COUNT = 40
         const val STALKER_INITIAL_CATEGORY_MAX_REMOTE_PAGES = 4
         const val STALKER_COMPLETE_PAGE_BATCH_SIZE = 200
-        const val DETAIL_REFRESH_TTL_MILLIS = 14L * 24L * 60L * 60L * 1000L
+        const val XTREAM_DETAIL_REFRESH_TTL_MILLIS = 6L * 60L * 60L * 1000L
+        const val STALKER_DETAIL_REFRESH_TTL_MILLIS = 24L * 60L * 60L * 1000L
         const val XTREAM_DETAIL_HYDRATION_TIMEOUT_MILLIS = 8_000L
         const val CACHE_STATE_SUMMARY_ONLY = "SUMMARY_ONLY"
         const val CACHE_STATE_DETAIL_HYDRATED = "DETAIL_HYDRATED"
@@ -113,6 +119,12 @@ class SeriesRepositoryImpl @Inject constructor(
         val lastModified: Long,
         val name: String,
         val id: Long
+    )
+
+    private data class CursorWindowResult<T>(
+        val items: List<T>,
+        val totalVisibleCount: Int,
+        val exhausted: Boolean
     )
 
     private val xtreamCategoryLoadLocks = KeyedMutexRegistry<String>()
@@ -147,7 +159,19 @@ class SeriesRepositoryImpl @Inject constructor(
         }.map { list -> list.map { it.toDomain() } }
             .combine(seriesPresentationSettingsFlow) { list, settings ->
                 buildPresentedSeries(list, settings)
-            }
+            }.flowOn(Dispatchers.Default)
+
+    override suspend fun getSeriesByTmdbIds(providerId: Long, tmdbIds: List<Long>): List<Series> {
+        val ids = tmdbIds.asSequence().filter { it > 0L }.distinct().toList()
+        if (ids.isEmpty()) return emptyList()
+        val hideProtected = preferencesRepository.parentalControlLevel.first() >= 3
+        val rows = ids.chunked(400).flatMap { seriesDao.getByProviderTmdbIdsSync(providerId, it) }
+            .asSequence()
+            .filterNot { hideProtected && it.isUserProtected }
+            .map { it.toDomain() }
+            .toList()
+        return buildPresentedSeries(rows, seriesPresentationSettingsFlow.first())
+    }
 
     override fun getSeriesByCategory(providerId: Long, categoryId: Long): Flow<List<Series>> =
         flow {
@@ -165,7 +189,7 @@ class SeriesRepositoryImpl @Inject constructor(
                 }.map { list -> list.map { it.toDomain() } }
                     .combine(seriesPresentationSettingsFlow) { list, settings ->
                         buildPresentedSeries(list, settings)
-                    }
+                    }.flowOn(Dispatchers.Default)
             )
         }
 
@@ -189,7 +213,7 @@ class SeriesRepositoryImpl @Inject constructor(
             }.map { list -> list.map { it.toDomain() } }
                 .combine(seriesPresentationSettingsFlow) { list, settings ->
                     buildPresentedSeries(list, settings)
-                }
+                }.flowOn(Dispatchers.Default)
         )
     }
 
@@ -209,7 +233,7 @@ class SeriesRepositoryImpl @Inject constructor(
                 }.map { list -> list.map { it.toDomain() } }
                     .combine(seriesPresentationSettingsFlow) { list, settings ->
                         buildPresentedSeries(list, settings).take(limit)
-                    }
+                    }.flowOn(Dispatchers.Default)
             )
         }
 
@@ -228,12 +252,18 @@ class SeriesRepositoryImpl @Inject constructor(
                 val provider = loadCompatibilityProvider(providerId)
                 val previewCategories = if (provider?.type == ProviderType.STALKER_PORTAL) {
                     val stalkerProvider = createStalkerProvider(providerId)
-                    filteredCategories.filterNot { category ->
-                        stalkerProvider.isWildcardCategory(ContentType.SERIES, category.categoryId)
+                    if (stalkerProvider == null) {
+                        filteredCategories
+                    } else {
+                        val nonWildcard = filteredCategories.filterNot { category ->
+                            stalkerProvider.isWildcardCategory(ContentType.SERIES, category.categoryId)
+                        }
+                        if (nonWildcard.isNotEmpty()) nonWildcard else filteredCategories
                     }
                 } else {
                     filteredCategories
                 }
+                val allowWildcardHydration = previewCategories.size == filteredCategories.size
                 if (previewCategories.isEmpty()) {
                     send(emptyMap())
                     return@channelFlow
@@ -247,7 +277,7 @@ class SeriesRepositoryImpl @Inject constructor(
                             categoryId = category.categoryId,
                             provider = provider,
                             requiredCount = limitPerCategory,
-                            allowStalkerWildcard = false
+                            allowStalkerWildcard = allowWildcardHydration
                         )
                     }
                 }
@@ -265,7 +295,7 @@ class SeriesRepositoryImpl @Inject constructor(
                     seriesPresentationSettingsFlow
                 ) { previews, settings ->
                     previews.mapValues { (_, items) -> buildPresentedSeries(items, settings).take(limitPerCategory) }
-                }.collect { previews ->
+                }.flowOn(Dispatchers.Default).collect { previews ->
                     send(previews)
                 }
             }
@@ -284,7 +314,7 @@ class SeriesRepositoryImpl @Inject constructor(
         }.map { list -> list.map { it.toDomain() } }
             .combine(seriesPresentationSettingsFlow) { list, settings ->
                 buildPresentedSeries(list, settings).take(limit)
-            }
+            }.flowOn(Dispatchers.Default)
 
     override fun getFreshPreview(providerId: Long, limit: Int): Flow<List<Series>> =
         combine(
@@ -299,7 +329,32 @@ class SeriesRepositoryImpl @Inject constructor(
         }.map { list -> list.map { it.toDomain() } }
             .combine(seriesPresentationSettingsFlow) { list, settings ->
                 buildPresentedSeries(list, settings).take(limit)
+            }.flowOn(Dispatchers.Default)
+
+    override fun getFreshPreviewExcludingHiddenCategories(
+        providerId: Long,
+        hiddenCategoryIds: Set<Long>,
+        limit: Int
+    ): Flow<List<Series>> {
+        if (hiddenCategoryIds.isEmpty()) return getFreshPreview(providerId, limit)
+        return combine(
+            seriesDao.getFreshPreviewExcludingHiddenCategories(
+                providerId = providerId,
+                hiddenCategoryIds = hiddenCategoryIds.toList(),
+                limit = limit
+            ),
+            preferencesRepository.parentalControlLevel
+        ) { entities, level: Int ->
+            if (level >= 3) {
+                entities.filter { !it.isUserProtected }
+            } else {
+                entities
             }
+        }.map { list -> list.map { it.toDomain() } }
+            .combine(seriesPresentationSettingsFlow) { list, settings ->
+                buildPresentedSeries(list, settings).take(limit)
+            }.flowOn(Dispatchers.Default)
+    }
 
     override fun getSeriesByIds(ids: List<Long>): Flow<List<Series>> =
         seriesDao.getByIds(ids).map { entities -> entities.map { it.toDomain() } }
@@ -332,10 +387,11 @@ class SeriesRepositoryImpl @Inject constructor(
                 query.filterBy.type != LibraryFilterType.ALL ||
                 query.sortBy != LibrarySortBy.LIBRARY ||
                 preferencesRepository.vodDuplicateHandlingMode.first() != VodDuplicateHandlingMode.SHOW_ALL
-            if (requiresCompleteCategory) {
-                query.categoryId?.let {
-                    requestCategoryHydration(query.providerId, it, VodCategoryHydrationRequest.COMPLETE)
-                }
+            val browsingProvider = loadCompatibilityProvider(query.providerId)
+            if (browsingProvider?.type == ProviderType.STALKER_PORTAL) {
+                query.categoryId?.let { syncManager.prioritizeStalkerIndexCategory(query.providerId, ContentType.SERIES, it) }
+            } else if (requiresCompleteCategory) {
+                query.categoryId?.let { requestCategoryHydration(query.providerId, it, VodCategoryHydrationRequest.COMPLETE) }
             }
             query.categoryId
                 ?.takeIf { normalizedSearch.length < MIN_SEARCH_QUERY_LENGTH }
@@ -349,7 +405,10 @@ class SeriesRepositoryImpl @Inject constructor(
                         )
                     }
                 }
-            emit(fetchSeriesBrowseResult(query))
+            val browseQuery = if (browsingProvider?.type == ProviderType.STALKER_PORTAL &&
+                query.categoryId?.let { createStalkerProvider(query.providerId)?.isWildcardCategory(ContentType.SERIES, it) } == true
+            ) query.copy(categoryId = null) else query
+            emit(fetchSeriesBrowseResult(browseQuery))
         }.flowOn(Dispatchers.IO)
     }
 
@@ -380,10 +439,10 @@ class SeriesRepositoryImpl @Inject constructor(
     ): Result<Unit> {
         val provider = loadCompatibilityProvider(providerId) ?: return Result.error("Provider not found")
         if (provider.type != ProviderType.STALKER_PORTAL) return Result.success(Unit)
-        val mode = preferencesRepository.vodCategoryLoadMode.first()
-        val effectiveRequest = if (
-            request == VodCategoryHydrationRequest.OPEN && mode == VodCategoryLoadMode.COMPLETE_ON_OPEN
-        ) VodCategoryHydrationRequest.COMPLETE else request
+        syncManager.prioritizeStalkerIndexCategory(providerId, ContentType.SERIES, categoryId)
+        val effectiveRequest = if (request == VodCategoryHydrationRequest.COMPLETE) {
+            VodCategoryHydrationRequest.OPEN
+        } else request
         val current = seriesCategoryHydrationDao.get(providerId, categoryId)
         val requestedPage = if (effectiveRequest == VodCategoryHydrationRequest.NEXT_PAGE) {
             ((current?.lastSuccessfulPage ?: 0) + 1).coerceAtLeast(1)
@@ -413,13 +472,6 @@ class SeriesRepositoryImpl @Inject constructor(
         } else {
             Result.success(Unit)
         }
-        if (derivedResult is Result.Success && request == VodCategoryHydrationRequest.OPEN &&
-            mode == VodCategoryLoadMode.PAGED
-        ) {
-            repositoryScope.launch {
-                requestCategoryHydration(providerId, categoryId, VodCategoryHydrationRequest.NEXT_PAGE)
-            }
-        }
         return derivedResult
     }
 
@@ -430,9 +482,7 @@ class SeriesRepositoryImpl @Inject constructor(
             } else combine(
                 safeSeriesSearchFlow(
                     source = seriesDao.search(providerId, ftsQuery, SEARCH_RESULT_LIMIT),
-                    fallback = {
-                        seriesDao.searchFallback(providerId, query.trim().toSqlLikePattern(), SEARCH_RESULT_LIMIT)
-                    },
+                    fallback = { fallbackSeriesSearch(providerId, query.trim(), SEARCH_RESULT_LIMIT) },
                     rawQuery = query.trim()
                 ),
                 preferencesRepository.parentalControlLevel
@@ -450,11 +500,34 @@ class SeriesRepositoryImpl @Inject constructor(
                 series.map { if (it.id in favoriteIds) it.copy(isFavorite = true) else it }
             }.combine(seriesPresentationSettingsFlow) { series, settings ->
                 buildPresentedSeries(series, settings)
-            }
+            }.flowOn(Dispatchers.Default)
         }
 
     override suspend fun getSeriesById(seriesId: Long): Series? =
         seriesDao.getById(seriesId)?.toDomain()
+
+    override suspend fun getSeriesVariants(seriesId: Long): List<VodSeriesVariant> {
+        val series = getSeriesById(seriesId) ?: return emptyList()
+        if (series.providerId <= 0L) return emptyList()
+        return attachSeriesPresentation(series).variants
+    }
+
+    override suspend fun hasExplicitSeriesVariantSelection(seriesId: Long): Boolean {
+        val series = getSeriesById(seriesId) ?: return true
+        if (series.providerId <= 0L) return true
+        val settings = seriesPresentationSettingsFlow.first()
+        val currentKey = "${series.providerId}|${seriesLogicalGroupId(series)}"
+        if (currentKey in settings.preferredVariants) return true
+        val raw = loadSeriesPresentationCandidates(series).filter { it.providerId == series.providerId }
+        // Membership is derived from existing grouping even if presentation is currently Show All.
+        val members = buildPresentedSeries(raw.map { it.toDomain() }, settings.copy(
+            duplicateHandlingMode = VodDuplicateHandlingMode.GROUPED
+        )).firstOrNull { it.id == series.id || it.variants.any { variant -> variant.rawSeriesId == series.id } }
+        val ids = members?.variants?.map { it.rawSeriesId }.orEmpty().toSet() + series.id
+        return settings.preferredVariants.any { (key, selectedId) ->
+            key.startsWith("${series.providerId}|") && selectedId in ids
+        }
+    }
 
     override suspend fun getEpisodeById(episodeId: Long): Episode? =
         episodeDao.getById(episodeId)?.toDomain()
@@ -476,15 +549,17 @@ class SeriesRepositoryImpl @Inject constructor(
         }
 
         if (provider.type == ProviderType.XTREAM_CODES && seriesEntity.hasFreshXtreamDetails()) {
-            return Result.success(attachSeriesPresentation(buildSeriesWithPersistedEpisodes(seriesEntity), knownPresentation))
+            val localSeries = buildSeriesWithPersistedEpisodes(seriesEntity)
+            if (localSeries.seasons.any { season -> season.episodes.isNotEmpty() }) {
+                return Result.success(attachSeriesPresentation(localSeries, knownPresentation))
+            }
         }
         if (provider.type == ProviderType.STALKER_PORTAL && seriesEntity.hasFreshStalkerDetails()) {
             val localSeries = buildSeriesWithPersistedEpisodes(seriesEntity)
             // Older catalog-page REPLACE writes could cascade-delete the episodes
-            // while leaving the parent marked as freshly hydrated. A VOD-derived
-            // series with that impossible state must self-repair on the next open.
+            // while leaving the parent marked as freshly hydrated. Retry that empty
+            // episode list when the series is opened again.
             if (
-                seriesEntity.catalogOrigin != SeriesCatalogOrigin.VOD_DERIVED ||
                 localSeries.seasons.any { season -> season.episodes.isNotEmpty() }
             ) {
                 return Result.success(attachSeriesPresentation(localSeries, knownPresentation))
@@ -527,16 +602,21 @@ class SeriesRepositoryImpl @Inject constructor(
                     remoteId = seriesEntity.providerSeriesId?.takeIf { it.isNotBlank() } ?: seriesEntity.seriesId.toString(),
                     errorState = "DETAIL_FAILED_RETRYABLE"
                 )
-                return Result.success(attachSeriesPresentation(buildSeriesWithPersistedEpisodes(seriesEntity), knownPresentation))
             }
-            return Result.error(e.message ?: "Failed to access provider credentials", e)
+            return cachedSeriesOrError(
+                seriesEntity = seriesEntity,
+                knownPresentation = knownPresentation,
+                message = e.message ?: "Failed to load series details",
+                exception = e
+            )
         }
 
         return when (remoteResult) {
             is Result.Success -> {
                 val remoteSeries = remoteResult.data
                 val hasRemoteEpisodes = remoteSeries.seasons.any { season -> season.episodes.isNotEmpty() }
-                val hasPersistedEpisodes = episodeDao.getBySeriesSync(seriesEntity.id).isNotEmpty()
+                val persistedEpisodesBefore = episodeDao.getBySeriesSync(seriesEntity.id)
+                val hasPersistedEpisodes = persistedEpisodesBefore.isNotEmpty()
 
                 val updatedSeries = seriesEntity.copy(
                     name = remoteSeries.name.ifBlank { seriesEntity.name },
@@ -604,7 +684,10 @@ class SeriesRepositoryImpl @Inject constructor(
                         }
                     }
 
-                if (episodesToPersist.isNotEmpty()) {
+                val adoptRemoteEpisodes = episodesToPersist.isNotEmpty() &&
+                    (persistedEpisodesBefore.isEmpty() || episodesToPersist.size >= persistedEpisodesBefore.size)
+
+                if (adoptRemoteEpisodes) {
                     episodeDao.replaceAll(seriesEntity.id, providerId, episodesToPersist)
                 }
 
@@ -615,7 +698,7 @@ class SeriesRepositoryImpl @Inject constructor(
                 }
 
                 val remoteSeasonMetadataByNumber = remoteSeries.seasons.associateBy { it.seasonNumber }
-                val mergedSeasons = if (remoteSeries.seasons.any { it.episodes.isNotEmpty() }) {
+                val mergedSeasons = if (adoptRemoteEpisodes) {
                     remoteSeries.seasons
                         .sortedBy { it.seasonNumber }
                         .map { remoteSeason ->
@@ -692,8 +775,12 @@ class SeriesRepositoryImpl @Inject constructor(
                         }
                     )
                 }
-                val localSeries = attachSeriesPresentation(buildSeriesWithPersistedEpisodes(seriesEntity), knownPresentation)
-                Result.success(localSeries)
+                cachedSeriesOrError(
+                    seriesEntity = seriesEntity,
+                    knownPresentation = knownPresentation,
+                    message = remoteResult.message,
+                    exception = remoteResult.exception
+                )
             }
             is Result.Loading -> Result.error("Unexpected loading state")
         }
@@ -720,7 +807,8 @@ class SeriesRepositoryImpl @Inject constructor(
                     proxyPort = resolvedStream.proxyPort,
                     streamType = StreamType.fromContainerExtension(ext),
                     containerExtension = ext,
-                    expirationTime = resolvedStream.expirationTime
+                    expirationTime = resolvedStream.expirationTime,
+                    playbackContentKind = PlaybackContentKind.ON_DEMAND
                 )
             )
         } ?: Result.error("No stream URL available for episode: ${episode.title}")
@@ -730,6 +818,21 @@ class SeriesRepositoryImpl @Inject constructor(
 
     override suspend fun refreshSeries(providerId: Long): Result<Unit> =
         Result.success(Unit) // Handled by ProviderRepository
+
+    private suspend fun cachedSeriesOrError(
+        seriesEntity: SeriesEntity,
+        knownPresentation: SeriesDetailPresentationHint?,
+        message: String,
+        exception: Throwable?
+    ): Result<Series> {
+        val localSeries = attachSeriesPresentation(buildSeriesWithPersistedEpisodes(seriesEntity), knownPresentation)
+        val hasEpisodes = localSeries.seasons.any { season -> season.episodes.isNotEmpty() }
+        return if (hasEpisodes) {
+            Result.success(localSeries)
+        } else {
+            Result.error(message, SeriesDetailsUnavailableException(message, exception))
+        }
+    }
 
     private suspend fun buildSeriesWithPersistedEpisodes(seriesEntity: SeriesEntity): Series {
         val episodes = episodeDao.getBySeriesSync(seriesEntity.id).map { it.toDomain() }
@@ -836,11 +939,11 @@ class SeriesRepositoryImpl @Inject constructor(
                         safeSeriesSearchFlow(
                             source = seriesDao.searchByCategory(query.providerId, categoryId, ftsQuery, SEARCH_OVERSAMPLE_LIMIT),
                             fallback = {
-                                seriesDao.searchByCategoryFallback(
+                                fallbackSeriesSearch(
                                     query.providerId,
-                                    categoryId,
-                                    normalizedSearch.toSqlLikePattern(),
-                                    SEARCH_OVERSAMPLE_LIMIT
+                                    normalizedSearch,
+                                    SEARCH_OVERSAMPLE_LIMIT,
+                                    categoryId
                                 )
                             },
                             rawQuery = normalizedSearch
@@ -1159,11 +1262,12 @@ class SeriesRepositoryImpl @Inject constructor(
             .map { it.contentId }
             .toSet()
 
-        val canUseCursorWindow = presentationSettings.duplicateHandlingMode == VodDuplicateHandlingMode.SHOW_ALL &&
-            supportsCursorBrowse(query)
-        val items = if (canUseCursorWindow) {
-            fetchSeriesCursorWindow(query, favoriteIds)
+        val cursorWindow = if (supportsCursorBrowse(query)) {
+            fetchSeriesCursorWindow(query, favoriteIds, presentationSettings)
         } else {
+            null
+        }
+        val items = cursorWindow?.items ?: run {
             val series = seriesBrowseSource(query).first()
             val history = playbackHistoryDao.getByProvider(query.providerId).first()
             val inProgressIds = history
@@ -1201,7 +1305,9 @@ class SeriesRepositoryImpl @Inject constructor(
                 .take(query.limit)
         }
 
-        val totalCount = if (presentationSettings.duplicateHandlingMode == VodDuplicateHandlingMode.SHOW_ALL) {
+        val totalCount = if (cursorWindow != null) {
+            if (cursorWindow.exhausted) cursorWindow.totalVisibleCount else rawTotalCount
+        } else if (presentationSettings.duplicateHandlingMode == VodDuplicateHandlingMode.SHOW_ALL) {
             rawTotalCount
         } else {
             val series = seriesBrowseSource(query).first()
@@ -1316,16 +1422,18 @@ class SeriesRepositoryImpl @Inject constructor(
 
     private suspend fun fetchSeriesCursorWindow(
         query: LibraryBrowseQuery,
-        favoriteIds: Set<Long>
-    ): List<Series> {
+        favoriteIds: Set<Long>,
+        presentationSettings: SeriesPresentationSettings
+    ): CursorWindowResult<Series> {
         val parentalLevel = preferencesRepository.parentalControlLevel.first()
         val targetVisibleCount = (query.offset + query.limit).coerceAtLeast(query.limit)
         val collected = ArrayList<Series>(targetVisibleCount)
 
-        when {
+        val exhausted = when {
             query.filterBy.type == LibraryFilterType.ALL &&
                 query.sortBy == LibrarySortBy.LIBRARY -> {
                 collectSeriesPages<FreshCursor>(query, parentalLevel, collected, favoriteIds,
+                    presentationSettings,
                     extractCursor = { FreshCursor(it.lastModified, it.name, it.id) }
                 ) { limit, cursor ->
                     loadSeriesFreshPage(query, limit, cursor)
@@ -1334,6 +1442,7 @@ class SeriesRepositoryImpl @Inject constructor(
             query.filterBy.type == LibraryFilterType.ALL &&
                 query.sortBy == LibrarySortBy.TITLE -> {
                 collectSeriesPages<NameCursor>(query, parentalLevel, collected, favoriteIds,
+                    presentationSettings,
                     extractCursor = { NameCursor(it.name, it.id) }
                 ) { limit, cursor ->
                     loadSeriesNamePage(query, limit, cursor)
@@ -1341,6 +1450,7 @@ class SeriesRepositoryImpl @Inject constructor(
             }
             (query.sortBy == LibrarySortBy.RATING || query.filterBy.type == LibraryFilterType.TOP_RATED) -> {
                 collectSeriesPages<RatingCursor>(query, parentalLevel, collected, favoriteIds,
+                    presentationSettings,
                     extractCursor = { RatingCursor(it.rating, it.name, it.id) }
                 ) { limit, cursor ->
                     loadSeriesRatingPage(query, limit, cursor)
@@ -1349,14 +1459,21 @@ class SeriesRepositoryImpl @Inject constructor(
             query.sortBy == LibrarySortBy.UPDATED ||
                 query.filterBy.type == LibraryFilterType.RECENTLY_UPDATED -> {
                 collectSeriesPages<FreshCursor>(query, parentalLevel, collected, favoriteIds,
+                    presentationSettings,
                     extractCursor = { FreshCursor(it.lastModified, it.name, it.id) }
                 ) { limit, cursor ->
                     loadSeriesFreshPage(query, limit, cursor)
                 }
             }
+            else -> true
         }
 
-        return collected.drop(query.offset).take(query.limit)
+        val presented = buildPresentedSeries(collected, presentationSettings)
+        return CursorWindowResult(
+            items = presented.drop(query.offset).take(query.limit),
+            totalVisibleCount = presented.size,
+            exhausted = exhausted
+        )
     }
 
     private suspend fun <C> collectSeriesPages(
@@ -1364,15 +1481,16 @@ class SeriesRepositoryImpl @Inject constructor(
         parentalLevel: Int,
         collected: MutableList<Series>,
         favoriteIds: Set<Long>,
+        presentationSettings: SeriesPresentationSettings,
         extractCursor: (SeriesBrowseEntity) -> C,
         loadPage: suspend (limit: Int, cursor: C?) -> List<SeriesBrowseEntity>
-    ) {
+    ): Boolean {
         var cursor: C? = null
-        val targetVisibleCount = query.offset + query.limit
-        while (collected.size < targetVisibleCount) {
+        val targetVisibleCount = (query.offset + query.limit).coerceAtLeast(query.limit)
+        while (presentedSeriesCount(collected, presentationSettings) < targetVisibleCount) {
             val batch = loadPage(CURSOR_BATCH_SIZE, cursor)
             if (batch.isEmpty()) {
-                return
+                return true
             }
             val visibleBatch = if (parentalLevel >= 3) {
                 batch.filterNot { it.isUserProtected }
@@ -1384,10 +1502,20 @@ class SeriesRepositoryImpl @Inject constructor(
                 if (item.id in favoriteIds) item.copy(isFavorite = true) else item
             }
             if (batch.size < CURSOR_BATCH_SIZE) {
-                return
+                return true
             }
             cursor = extractCursor(batch.last())
         }
+        return false
+    }
+
+    private fun presentedSeriesCount(
+        series: List<Series>,
+        presentationSettings: SeriesPresentationSettings
+    ): Int = if (presentationSettings.duplicateHandlingMode == VodDuplicateHandlingMode.SHOW_ALL) {
+        series.size
+    } else {
+        buildPresentedSeries(series, presentationSettings).size
     }
 
     private suspend fun loadSeriesNamePage(query: LibraryBrowseQuery, limit: Int, cursor: NameCursor?): List<SeriesBrowseEntity> {
@@ -1485,11 +1613,11 @@ class SeriesRepositoryImpl @Inject constructor(
     }
 
     private fun seriesMatchesSearch(series: Series, searchQuery: String): Boolean {
-        val normalizedQuery = searchQuery.trim().lowercase()
+        val normalizedQuery = SearchTextNormalizer.normalize(searchQuery.trim())
         if (normalizedQuery.isBlank()) return true
         return sequenceOf(series.name, series.genre, series.categoryName)
             .filterNotNull()
-            .any { value -> value.lowercase().contains(normalizedQuery) }
+            .any { value -> SearchTextNormalizer.normalize(value).contains(normalizedQuery) }
     }
 
     private fun safeSeriesSearchFlow(
@@ -1506,21 +1634,45 @@ class SeriesRepositoryImpl @Inject constructor(
                 }
             }
         } catch (error: SQLiteException) {
-            Log.w(TAG, "FTS series search failed for queryLength=${rawQuery.length}; using LIKE-only search", error)
+            Log.w(TAG, "FTS series search failed for queryLength=${rawQuery.length}; using normalized search fallback", error)
             emitAll(fallback())
         }
     }
 
-    private fun String.toSqlLikePattern(): String {
-        val escaped = buildString(length) {
-            this@toSqlLikePattern.forEach { char ->
-                when (char) {
-                    '%', '_', '\\' -> append('\\')
+    private fun fallbackSeriesSearch(
+        providerId: Long,
+        query: String,
+        limit: Int,
+        categoryId: Long? = null
+    ): Flow<List<SeriesBrowseEntity>> {
+        val foldedQuery = SearchTextNormalizer.normalize(query)
+        if (foldedQuery.isBlank() || limit <= 0) return flowOf(emptyList())
+
+        return flow {
+            val matches = sortedSetOf(compareBy<SeriesBrowseEntity> { it.name }.thenBy { it.id })
+            var offset = 0
+            while (true) {
+                val page = categoryId?.let {
+                    seriesDao.getByCategoryPage(providerId, it, SEARCH_FALLBACK_PAGE_SIZE, offset)
+                }?.first() ?: seriesDao.getByProviderPage(providerId, SEARCH_FALLBACK_PAGE_SIZE, offset).first()
+                if (page.isEmpty()) break
+
+                page.forEach { item ->
+                    val matchesQuery = sequenceOf(item.name, item.genre, item.categoryName)
+                        .filterNotNull()
+                        .any { SearchTextNormalizer.normalize(it).contains(foldedQuery) }
+                    if (matchesQuery) {
+                        matches += item
+                        if (matches.size > limit) matches.remove(matches.last())
+                    }
                 }
-                append(char)
+
+                offset += page.size
+                if (page.size < SEARCH_FALLBACK_PAGE_SIZE) break
             }
+
+            emit(matches.toList())
         }
-        return "%$escaped%"
     }
 
     private fun String.toSqlPrefixLikePattern(): String {
@@ -1611,6 +1763,12 @@ class SeriesRepositoryImpl @Inject constructor(
                         allowWildcard = allowStalkerWildcard
                     )
                 }
+            } catch (_: CredentialDecryptionException) {
+                logUnreadableProviderCredentials(providerId)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w("SeriesRepositoryImpl", "Background Series refresh failed for provider $providerId: ${error.javaClass.simpleName}")
             } finally {
                 backgroundRefreshes.remove(key)
             }
@@ -1623,10 +1781,12 @@ class SeriesRepositoryImpl @Inject constructor(
         requiredCount: Int,
         loadCompletely: Boolean = false
     ): Boolean {
+        if (localCount > 0) return false
         val now = System.currentTimeMillis()
         val hasEmptySuccessfulCheckpoint = localCount == 0 &&
             (hydration?.lastSuccessfulPage ?: hydration?.lastLoadedPage ?: 0) > 0
         if (hasEmptySuccessfulCheckpoint) return true
+        if (hydration == null || (hydration.isComplete && ContentCachePolicy.shouldRefresh(hydration.lastHydratedAt, ContentCachePolicy.CATALOG_TTL_MILLIS, now))) return true
         if (hydration?.isComplete == true) return false
         if (loadCompletely) return true
         if (localCount >= requiredCount) return false
@@ -1650,13 +1810,17 @@ class SeriesRepositoryImpl @Inject constructor(
         xtreamCategoryLoadLocks.withLock(key) {
             val persistedHydration = seriesCategoryHydrationDao.get(providerId, categoryId)
             if (requestedPage != null && (persistedHydration?.lastSuccessfulPage ?: 0) >= requestedPage) return@withLock
-            val stalkerProvider = createStalkerProvider(providerId)
+            val stalkerProvider = createStalkerProvider(providerId) ?: return@withLock
             if (!allowWildcard && stalkerProvider.isWildcardCategory(ContentType.SERIES, categoryId)) return@withLock
             var currentCount = localCount ?: seriesDao.getCountByCategory(providerId, categoryId).first()
             var currentHydration = persistedHydration ?: hydration
-            if ((currentHydration?.isComplete == true && currentCount > 0) ||
+            val refreshExpired = currentHydration == null || (currentHydration.isComplete && ContentCachePolicy.shouldRefresh(
+                currentHydration.lastHydratedAt, ContentCachePolicy.CATALOG_TTL_MILLIS
+            ))
+            if (refreshExpired) currentHydration = null
+            if (!refreshExpired && ((currentHydration?.isComplete == true && currentCount > 0) ||
                 (!loadCompletely && currentCount >= requiredCount)
-            ) return@withLock
+            )) return@withLock
             if (currentCount == 0 && currentHydration?.isEmptyRetryCoolingDown() == true) return@withLock
 
             val isPreviewLoad = requiredCount <= STALKER_PREVIEW_REQUIRED_COUNT_THRESHOLD
@@ -1687,7 +1851,7 @@ class SeriesRepositoryImpl @Inject constructor(
             var firstIteration = true
             var remotePagesRequested = 0
             val seenPageFingerprints = mutableSetOf<String>()
-            while (currentCount < targetCount) {
+            while (currentCount < targetCount || (refreshExpired && firstIteration)) {
                 val attemptStartedAt = System.currentTimeMillis()
                 if (isPreviewLoad && nextPage > STALKER_PREVIEW_MAX_REMOTE_PAGES) break
                 if (remotePagesRequested >= maxRemotePages) break
@@ -1856,7 +2020,7 @@ class SeriesRepositoryImpl @Inject constructor(
         if (cacheState == CACHE_STATE_SUMMARY_ONLY) return false
         if (detailHydratedAt <= 0L) return false
         if (remoteStaleAt > 0L) return false
-        if (ContentCachePolicy.shouldRefresh(detailHydratedAt, DETAIL_REFRESH_TTL_MILLIS, now)) return false
+        if (ContentCachePolicy.shouldRefresh(detailHydratedAt, XTREAM_DETAIL_REFRESH_TTL_MILLIS, now)) return false
         return true
     }
 
@@ -1870,8 +2034,13 @@ class SeriesRepositoryImpl @Inject constructor(
     private fun seriesUpdatedScore(series: Series): Long =
         series.lastModified.takeIf { it > 0L } ?: 0L
 
-    private suspend fun createStalkerProvider(providerId: Long): StalkerProvider {
-        val snapshot = providerCapabilityResolver.snapshot(providerId)
+    private suspend fun createStalkerProvider(providerId: Long): StalkerProvider? {
+        val snapshot = try {
+            providerCapabilityResolver.snapshot(providerId)
+        } catch (_: CredentialDecryptionException) {
+            logUnreadableProviderCredentials(providerId)
+            return null
+        }
             ?: throw IllegalStateException("Provider $providerId has no typed configuration")
         return when (val resolution = typedProviderClientFactory.stalker(snapshot)) {
             is CapabilityResolution.Available -> resolution.capability
@@ -1885,7 +2054,7 @@ class SeriesRepositoryImpl @Inject constructor(
         if (cacheState != CACHE_STATE_DETAIL_HYDRATED) return false
         if (detailHydratedAt <= 0L) return false
         if (remoteStaleAt > 0L) return false
-        return !ContentCachePolicy.shouldRefresh(detailHydratedAt, DETAIL_REFRESH_TTL_MILLIS, now)
+        return !ContentCachePolicy.shouldRefresh(detailHydratedAt, STALKER_DETAIL_REFRESH_TTL_MILLIS, now)
     }
 
     private fun Provider.contentCapabilityGeneration(): Int = listOf(
@@ -1899,6 +2068,14 @@ class SeriesRepositoryImpl @Inject constructor(
         catalogLayoutDetectionVersion.toString()
     ).joinToString("\u0000").hashCode()
 
-    private suspend fun loadCompatibilityProvider(providerId: Long): Provider? =
+    private suspend fun loadCompatibilityProvider(providerId: Long): Provider? = try {
         providerCapabilityResolver.snapshot(providerId)?.toLegacyProvider()
+    } catch (_: CredentialDecryptionException) {
+        logUnreadableProviderCredentials(providerId)
+        null
+    }
+
+    private fun logUnreadableProviderCredentials(providerId: Long) {
+        Log.w(TAG, "Skipping series provider work because stored credentials are unreadable (providerId=$providerId)")
+    }
 }

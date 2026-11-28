@@ -44,12 +44,15 @@ domain/bin/
 .pi/
 .kotlin/
 hs_err_pid*.log
+replay_pid*.log
 gradle_build.log
 ksp.log
 __pycache__/
 *.pyc
 
 # Local scratch outputs
+artifacts/
+.worktrees/
 capture.txt
 out.txt
 localization_audit.txt
@@ -57,18 +60,24 @@ missing_en.json
 missing_en.tsv
 missing_keys.txt
 docs/review/
-graphify-out/
 tmp/
 tmp/*.txt
 tmp/*_HEAD.kt
 tmp/gha-artifact-inspect/
 .tmp-inspect/
+/app/src/main/java/com/streamvault/app.zip
 translations/
 releases/*.apk
+
+# Raw validation captures
+/validation/phase5_system/task10-logcat.txt
+/validation/phase5_system/task10-screenshots/
+/validation/phase7_player_capability/live-validation.log
 
 # AI tooling
 .claude/
 .opencode/
+docs/superpowers/
 
 # Dev handoff notes
 docs/*-handoff.md
@@ -82,3 +91,4 @@ tools/smoke_*.ps1
 final_narrow_*.log
 gradle_*_test*.log
 gradle_*_rerun.log
+/live-channel-*.log

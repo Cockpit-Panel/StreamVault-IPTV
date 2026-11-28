@@ -1,12 +1,28 @@
 package com.streamvault.data.sync
 
 import com.google.common.truth.Truth.assertThat
+import com.streamvault.data.local.entity.CategoryEntity
 import com.streamvault.data.remote.stalker.StalkerPagedResult
 import com.streamvault.domain.model.CatalogLayout
 import com.streamvault.domain.model.ContentType
 import org.junit.Test
 
 class StalkerIndexPolicyTest {
+    @Test
+    fun `legacy transient terminal checkpoints resume but ambiguous and device failures stay terminal`() {
+        val rateLimited = snapshot(lastStatus = "FAILED_BUDGET_EXHAUSTED", lastAttemptedPage = 7,
+            lastSuccessfulPage = 6, retryBudgetRemaining = 0).copy(lastError = "Portal rate limit reached")
+        val expired = rateLimited.copy(lastStatus = "FAILED_PERMANENT", lastError = "Portal session expired with HTTP 401")
+        val rejected = expired.copy(lastError = "Invalid MAC")
+        val malformed = rateLimited.copy(lastError = "Portal repeated page payload")
+
+        assertThat(StalkerIndexPolicy.canAttempt(rateLimited, 1_000L)).isTrue()
+        assertThat(StalkerIndexPolicy.canAttempt(expired, 1_000L)).isTrue()
+        assertThat(StalkerIndexPolicy.nextAttemptPage(rateLimited)).isEqualTo(7)
+        assertThat(StalkerIndexPolicy.canAttempt(rejected, 1_000L)).isFalse()
+        assertThat(StalkerIndexPolicy.canAttempt(malformed, 1_000L)).isFalse()
+    }
+
     @Test
     fun `split catalogs finish series before derived movie supplementation`() {
         val decision = StalkerIndexPolicy.chooseNextSection(
@@ -94,6 +110,28 @@ class StalkerIndexPolicyTest {
         assertThat(StalkerIndexPolicy.canAttempt(snapshot(retryAfterMs = now), now)).isTrue()
         assertThat(StalkerIndexPolicy.canAttempt(null, now)).isTrue()
     }
+
+    @Test
+    fun `wildcard backfill targets missing and partially covered categories`() {
+        val covered = category(1L, "Action")
+        val partiallyCovered = category(2L, "Adult")
+        val empty = category(3L, "Empty")
+
+        val backfill = StalkerIndexPolicy.wildcardBackfillCategories(
+            normalCategories = listOf(covered, partiallyCovered, empty),
+            localRowCounts = mapOf(1L to 25, 2L to 14),
+            advertisedTotals = mapOf(1L to 25, 2L to 38)
+        )
+
+        assertThat(backfill.map { it.categoryId }).containsExactly(2L, 3L)
+    }
+
+    private fun category(categoryId: Long, name: String) = CategoryEntity(
+        categoryId = categoryId,
+        name = name,
+        type = ContentType.MOVIE,
+        providerId = 1L
+    )
 
     private fun section(
         contentType: ContentType,
