@@ -94,3 +94,9 @@ gradle_*_rerun.log
 .build_fresh/
 dist/
 release-artifacts/
+
+# Removed Cockpit server/scratch files
+.superpowers/
+api.php
+update.php
+phone-pairing-keyboard-test.html
