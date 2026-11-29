@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Låt serier vänta i kön tills filmerna har lästs in.</string>
     <string name="setup_stalker_load_series_first_title">Serier först</string>
     <string name="setup_stalker_load_series_first_description">Låt filmer vänta i kön tills serierna har lästs in.</string>
+    <string name="setup_select_service">Välj tjänst</string>
+    <string name="setup_choose_service">Välj din tjänst</string>
+    <string name="setup_no_services_available">Inga tjänster är tillgängliga just nu. Försök igen om en stund.</string>
+    <string name="setup_service_unavailable">Den valda tjänsten är inte längre tillgänglig.</string>
+    <string name="setup_phone_pairing_send_to_tv">Skicka till TV</string>
+    <string name="setup_phone_pairing_sent_title">Skickat till TV</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault tog emot uppgifterna och verifierar tjänsten på din TV. Du kan stänga den här sidan.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">För portaler som endast använder inloggningsuppgifter lämnar du MAC tomt och fyller i användarnamn och lösenord.</string>
 </resources>

@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Arşivleri, FTP ve Usenet akışlarını oynatmak için çalışan bir Stremio Service bağlayın.</string>
     <string name="stremio_service_required">Stremio Service yapılandırın.</string>
     <string name="stremio_service_save">Kaydet</string>
+    <string name="stremio_addon_panel_managed">Sağlayıcı tarafından yönetilir</string>
 </resources>

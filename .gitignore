@@ -18,7 +18,6 @@ local.properties
 captures/
 .externalNativeBuild
 .cxx
-local.properties
 *.local.properties
 keystore.properties
 secrets.properties
@@ -87,8 +86,11 @@ docs/*-baseline.md
 # Smoke scripts
 tools/smoke_*.ps1
 
-# Build/test logs
+# Build/test logs and local release directories
 final_narrow_*.log
 gradle_*_test*.log
 gradle_*_rerun.log
 /live-channel-*.log
+.build_fresh/
+dist/
+release-artifacts/

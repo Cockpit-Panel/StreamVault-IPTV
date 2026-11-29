@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Manter as séries na fila até terminar o carregamento dos filmes.</string>
     <string name="setup_stalker_load_series_first_title">Séries primeiro</string>
     <string name="setup_stalker_load_series_first_description">Manter os filmes na fila até terminar o carregamento das séries.</string>
+    <string name="setup_select_service">Selecionar serviço</string>
+    <string name="setup_choose_service">Escolha o seu serviço</string>
+    <string name="setup_no_services_available">Nenhum serviço disponível no momento. Tente novamente em instantes.</string>
+    <string name="setup_service_unavailable">O serviço selecionado não está mais disponível.</string>
+    <string name="setup_phone_pairing_send_to_tv">Enviar para a TV</string>
+    <string name="setup_phone_pairing_sent_title">Enviado para a TV</string>
+    <string name="setup_phone_pairing_sent_body">O StreamVault recebeu os detalhes e está validando o serviço na sua TV. Você pode fechar esta página.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Para portais apenas com credenciais, deixe o MAC em branco e preencha usuário e senha.</string>
 </resources>

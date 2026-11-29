@@ -202,26 +202,14 @@ internal fun AdvancedProviderOptionsSection(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        TvSurface(
+        com.streamvault.core.ui.interaction.TvClickableSurface(
             onClick = { showAdvancedOptions = !showAdvancedOptions },
-            modifier = Modifier
-                .fillMaxWidth()
-                .mouseClickable(onClick = { showAdvancedOptions = !showAdvancedOptions }),
-            shape = ClickableSurfaceDefaults.shape(BrowseShapes.Artwork),
-            colors = ClickableSurfaceDefaults.colors(
-                containerColor = if (showAdvancedOptions) Primary.copy(alpha = 0.12f) else Surface,
-                focusedContainerColor = Primary.copy(alpha = 0.24f)
-            ),
-            border = ClickableSurfaceDefaults.border(
-                border = Border(
-                    BorderStroke(
-                        1.dp,
-                        if (showAdvancedOptions) Primary.copy(alpha = 0.45f) else SurfaceHighlight
-                    )
-                ),
-                focusedBorder = Border(BorderStroke(3.dp, PrimaryLight))
-            ),
-            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f)
+            modifier = Modifier.fillMaxWidth(),
+            shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+            colors = com.streamvault.core.ui.design.secondarySurfaceColors(),
+            border = com.streamvault.core.ui.design.selectableFocusBorder(BrowseShapes.Control),
+            scale = ClickableSurfaceDefaults.scale(focusedScale = 1f),
+            glow = ClickableSurfaceDefaults.glow(focusedGlow = androidx.tv.material3.Glow.None)
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
@@ -235,12 +223,12 @@ internal fun AdvancedProviderOptionsSection(
                     Text(
                         text = androidx.compose.ui.res.stringResource(R.string.setup_advanced_options_label),
                         style = MaterialTheme.typography.titleSmall,
-                        color = TextPrimary
+                        color = com.streamvault.core.ui.design.BrowseColors.TextPrimary
                     )
                     Text(
                         text = androidx.compose.ui.res.stringResource(R.string.setup_advanced_options_helper),
                         style = MaterialTheme.typography.bodySmall,
-                        color = OnSurfaceDim
+                        color = com.streamvault.core.ui.design.BrowseColors.TextSecondary
                     )
                 }
                 Text(
@@ -250,7 +238,7 @@ internal fun AdvancedProviderOptionsSection(
                         androidx.compose.ui.res.stringResource(R.string.setup_advanced_options_show)
                     },
                     style = MaterialTheme.typography.labelMedium,
-                    color = PrimaryLight
+                    color = com.streamvault.core.ui.design.BrowseColors.BrandStrong
                 )
             }
         }

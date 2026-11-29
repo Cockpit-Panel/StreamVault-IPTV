@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Kết nối Stremio Service đang chạy để phát tệp lưu trữ, FTP và Usenet.</string>
     <string name="stremio_service_required">Cấu hình Stremio Service.</string>
     <string name="stremio_service_save">Lưu</string>
+    <string name="stremio_addon_panel_managed">Được quản lý bởi nhà cung cấp</string>
 </resources>

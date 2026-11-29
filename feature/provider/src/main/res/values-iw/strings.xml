@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">הסדרות ימתינו בתור עד לסיום טעינת הסרטים.</string>
     <string name="setup_stalker_load_series_first_title">סדרות קודם</string>
     <string name="setup_stalker_load_series_first_description">הסרטים ימתינו בתור עד לסיום טעינת הסדרות.</string>
+    <string name="setup_select_service">בחר שירות</string>
+    <string name="setup_choose_service">בחר את השירות שלך</string>
+    <string name="setup_no_services_available">אין שירותים זמינים כעת. נסה שוב בעוד רגע.</string>
+    <string name="setup_service_unavailable">השירות שנבחר אינו זמין עוד.</string>
+    <string name="setup_phone_pairing_send_to_tv">שלח לטלוויזיה</string>
+    <string name="setup_phone_pairing_sent_title">נשלח לטלוויזיה</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault קיבל את הפרטים ומאמת כעת את השירות בטלוויזיה שלך. אפשר לסגור דף זה.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">עבור פורטלים המשתמשים בפרטי התחברות בלבד, השאר את שדה ה-MAC ריק ומלא שם משתמש וסיסמה.</string>
 </resources>

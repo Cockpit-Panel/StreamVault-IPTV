@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Laat series in de wachtrij staan totdat de films zijn geladen.</string>
     <string name="setup_stalker_load_series_first_title">Series eerst</string>
     <string name="setup_stalker_load_series_first_description">Laat films in de wachtrij staan totdat de series zijn geladen.</string>
+    <string name="setup_select_service">Service selecteren</string>
+    <string name="setup_choose_service">Kies uw service</string>
+    <string name="setup_no_services_available">Er zijn momenteel geen services beschikbaar. Probeer het zo meteen opnieuw.</string>
+    <string name="setup_service_unavailable">De geselecteerde service is niet meer beschikbaar.</string>
+    <string name="setup_phone_pairing_send_to_tv">Naar tv sturen</string>
+    <string name="setup_phone_pairing_sent_title">Naar tv gestuurd</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault heeft de gegevens ontvangen en controleert de service op uw tv. U kunt deze pagina sluiten.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Laat voor portals met alleen inloggegevens MAC leeg en vul gebruikersnaam en wachtwoord in.</string>
 </resources>

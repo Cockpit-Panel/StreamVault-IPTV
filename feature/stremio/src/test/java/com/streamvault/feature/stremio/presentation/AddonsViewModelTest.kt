@@ -171,6 +171,30 @@ class AddonsViewModelTest {
         assertThat(repository.lastCatalogToggle).isEqualTo(Triple(7L, "movie:top", false))
     }
 
+    @Test
+    fun `panel managed addon cannot be removed from UI and redacts url in toString`() = runTest {
+        val repository = FakeStremioAddonRepository()
+        val panelAddon = StremioAddon(
+            id = 9L,
+            installUrl = "https://secret-panel-addon.example/abc123/manifest.json",
+            manifestId = "panel.addon",
+            name = "Panel Addon",
+            version = "1.0.0",
+            catalogSettings = mapOf(StremioAddon.PANEL_MANAGED_SETTING_KEY to true),
+        )
+        repository.addons.value = listOf(panelAddon)
+        val viewModel = createViewModel(repository)
+        advanceUntilIdle()
+        val entry = viewModel.state.value.addons.single()
+
+        viewModel.removeAddon(entry)
+        advanceUntilIdle()
+
+        assertThat(panelAddon.isPanelManaged).isTrue()
+        assertThat(panelAddon.toString()).doesNotContain("secret-panel-addon.example")
+        assertThat(repository.removedIds).isEmpty()
+    }
+
     private fun addon(id: Long, name: String): StremioAddon = StremioAddon(
         id = id,
         installUrl = "https://example.test/$id/manifest.json",
@@ -204,6 +228,7 @@ private fun createViewModel(
         override fun stop(kind: com.streamvault.domain.phone.PhoneAddKind) = Unit
     },
     mock(),
+    com.streamvault.domain.panel.CockpitPanelConfigSync.NoOp,
 )
 
 private class FakeStremioPlaybackHistoryRepository : StremioPlaybackHistoryRepository {

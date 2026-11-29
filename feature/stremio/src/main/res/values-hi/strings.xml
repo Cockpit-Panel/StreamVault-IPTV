@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">संग्रह, FTP और Usenet चलाने के लिए चालू Stremio Service से कनेक्ट करें।</string>
     <string name="stremio_service_required">Stremio Service कॉन्फ़िगर करें।</string>
     <string name="stremio_service_save">सहेजें</string>
+    <string name="stremio_addon_panel_managed">प्रदाता द्वारा प्रबंधित</string>
 </resources>

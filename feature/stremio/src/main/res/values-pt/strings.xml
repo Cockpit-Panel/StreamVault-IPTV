@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Conecte um Stremio Service em execução para reproduzir arquivos compactados, FTP e Usenet.</string>
     <string name="stremio_service_required">Configure o Stremio Service.</string>
     <string name="stremio_service_save">Salvar</string>
+    <string name="stremio_addon_panel_managed">Gerenciado pelo provedor</string>
 </resources>

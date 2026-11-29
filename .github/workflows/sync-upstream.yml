@@ -67,7 +67,7 @@ jobs:
             git checkout --theirs -- "${conflicts[@]}"
             git add -- "${conflicts[@]}"
           fi
-          ! git grep -n -E '^(<<<<<<<|=======|>>>>>>>)' -- . ':!*.md'
+          ! git grep -n -E '^(<<<<<<< |=======$|>>>>>>> )' -- . ':!*.md'
           git commit -m "chore: sync upstream and reapply Cockpit overlay"
           echo "old_head=$old_head" >> "$GITHUB_OUTPUT"
 
@@ -104,8 +104,13 @@ jobs:
           grep -q 'PanelURL.URL + "api.php"' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupViewModel.kt
           grep -q 'PanelURL.URL + "update.php"' app/src/main/java/com/streamvault/app/update/GitHubReleaseChecker.kt
           grep -q 'portalId' feature/provider/src/main/java/com/streamvault/feature/provider/pairing/ProviderQrPairingManager.kt
-          grep -q 'receivedPage()' feature/provider/src/main/java/com/streamvault/feature/provider/pairing/ProviderQrPairingManager.kt
+          grep -q 'receivedPage(' feature/provider/src/main/java/com/streamvault/feature/provider/pairing/ProviderQrPairingManager.kt
           grep -q 'PortalSelector(' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupScreen.kt
+          grep -q 'CockpitPanelConfigSync' data/src/main/java/com/streamvault/data/panel/CockpitPanelConfigSyncImpl.kt
+          grep -q 'isPanelManaged' feature/stremio/src/main/java/com/streamvault/feature/stremio/presentation/AddonsScreen.kt
+          grep -q 'isPanelManaged' feature/settings/src/main/java/com/streamvault/feature/settings/presentation/SportsDataProviderSettingsPage.kt
+          grep -q 'ArtworkUseStatus.CLEARED' data/src/main/java/com/streamvault/data/sports/thesportsdb/TheSportsDbProvider.kt
+          grep -q 'listOf("all", "sports") to listOf("all", "sports")' data/src/main/java/com/streamvault/data/sports/thesportsdb/TheSportsDbProvider.kt
           grep -q 'isEditing && sourceType == SourceType.M3U_URL' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupSourcePanel.kt
           grep -q 'isEditing && sourceType == SourceType.JELLYFIN' feature/provider/src/main/java/com/streamvault/feature/provider/setup/ProviderSetupSourcePanel.kt
           if grep -q 'settingsDriveBackupSection(' feature/settings/src/main/java/com/streamvault/feature/settings/presentation/SettingsContentPane.kt; then

@@ -1044,4 +1044,5 @@
     <string name="featured_random">جرّب حظك</string>
     <string name="featured_for_you">لك</string>
     <string name="featured_up_next">الحلقة التالية</string>
+    <string name="settings_sports_provider_panel_managed">يُدار بواسطة المزود — مفتاح API مخفي</string>
 </resources>

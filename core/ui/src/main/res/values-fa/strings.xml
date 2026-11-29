@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">منوی پیمایش</string>
+    <string name="qr_url_tap_to_copy">برای کپی لینک ضربه بزنید</string>
+    <string name="qr_url_copied">لینک کپی شد</string>
 </resources>

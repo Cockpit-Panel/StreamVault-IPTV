@@ -133,12 +133,21 @@ class BrowsePaletteContrastTest {
     fun fieldTextAndRingAreReadableOnControlContainer() {
         allThemeIds.forEach { id ->
             val palette = AppPalette.forTheme(id)
-            val placeholder = contrast(palette.textSecondary, palette.controlContainer)
-            val typed = contrast(palette.textPrimary, palette.controlContainer)
-            val ring = contrast(palette.focus, palette.controlContainer)
+            val browse = palette.forBrowsing()
+            val placeholder = contrast(browse.textSecondary, browse.controlContainer)
+            val typed = contrast(browse.textPrimary, browse.controlContainer)
+            val focusedTyped = contrast(browse.textPrimary, browse.surfaceAccent)
+            val ring = contrast(browse.focus, browse.controlContainer)
+            val surfaceRing = contrast(browse.focus, browse.surfaceAccent)
+            println(
+                "CONTRAST $id TextPrimary/ControlContainer=$typed TextSecondary/ControlContainer=$placeholder " +
+                    "TextPrimary/SurfaceAccent=$focusedTyped Focus/ControlContainer=$ring Focus/SurfaceAccent=$surfaceRing"
+            )
             assertTrue("$id placeholder on controlContainer was $placeholder", placeholder >= 4.5f)
             assertTrue("$id typed text on controlContainer was $typed", typed >= 4.5f)
+            assertTrue("$id focused text on surfaceAccent was $focusedTyped", focusedTyped >= 4.5f)
             assertTrue("$id focus ring on controlContainer was $ring", ring >= 3f)
+            assertTrue("$id focus ring on surfaceAccent was $surfaceRing", surfaceRing >= 3f)
         }
     }
 

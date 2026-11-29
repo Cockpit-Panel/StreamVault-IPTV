@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">नेविगेशन मेन्यू</string>
+    <string name="qr_url_tap_to_copy">लिंक कॉपी करने के लिए टैप करें</string>
+    <string name="qr_url_copied">लिंक कॉपी किया गया</string>
 </resources>

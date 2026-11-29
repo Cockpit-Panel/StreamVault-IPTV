@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Серіали залишаються в черзі до завершення завантаження фільмів.</string>
     <string name="setup_stalker_load_series_first_title">Спочатку серіали</string>
     <string name="setup_stalker_load_series_first_description">Фільми залишаються в черзі до завершення завантаження серіалів.</string>
+    <string name="setup_select_service">Виберіть сервіс</string>
+    <string name="setup_choose_service">Оберіть свій сервіс</string>
+    <string name="setup_no_services_available">Наразі немає доступних сервісів. Спробуйте ще раз трохи згодом.</string>
+    <string name="setup_service_unavailable">Вибраний сервіс більше недоступний.</string>
+    <string name="setup_phone_pairing_send_to_tv">Надіслати на ТБ</string>
+    <string name="setup_phone_pairing_sent_title">Надіслано на ТБ</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault отримав дані та перевіряє сервіс на вашому телевізорі. Ви можете закрити цю сторінку.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Для порталів лише з обліковими даними залиште MAC порожнім і введіть ім’я користувача та пароль.</string>
 </resources>

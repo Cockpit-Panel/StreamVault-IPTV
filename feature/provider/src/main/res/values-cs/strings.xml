@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Seriály čekají ve frontě, dokud se nenačtou filmy.</string>
     <string name="setup_stalker_load_series_first_title">Nejprve seriály</string>
     <string name="setup_stalker_load_series_first_description">Filmy čekají ve frontě, dokud se nenačtou seriály.</string>
+    <string name="setup_select_service">Vyberte službu</string>
+    <string name="setup_choose_service">Zvolte svou službu</string>
+    <string name="setup_no_services_available">Momentálně nejsou dostupné žádné služby. Zkuste to znovu za chvíli.</string>
+    <string name="setup_service_unavailable">Vybraná služba již není dostupná.</string>
+    <string name="setup_phone_pairing_send_to_tv">Odeslat do TV</string>
+    <string name="setup_phone_pairing_sent_title">Odesláno do TV</string>
+    <string name="setup_phone_pairing_sent_body">Aplikace StreamVault obdržela údaje a ověřuje službu v televizi. Tuto stránku můžete zavřít.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">U portálů pouze s přihlašovacími údaji ponechte MAC prázdné a vyplňte uživatelské jméno a heslo.</string>
 </resources>

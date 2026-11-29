@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Anslut en körande Stremio Service för att spela upp arkiv, FTP och Usenet.</string>
     <string name="stremio_service_required">Konfigurera Stremio Service.</string>
     <string name="stremio_service_save">Spara</string>
+    <string name="stremio_addon_panel_managed">Hanteras av leverantör</string>
 </resources>

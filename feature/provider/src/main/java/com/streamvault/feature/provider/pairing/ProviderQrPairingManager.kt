@@ -305,7 +305,7 @@ class ProviderQrPairingManager @Inject constructor(
                     // some emulator network stacks) to abandon the HTTP connection.
                     // Acknowledge receipt before validation; the TV remains the source
                     // of truth for the eventual validation result.
-                    writeHtml(client.getOutputStream(), 200, receivedPage())
+                    writeHtml(client.getOutputStream(), 200, receivedPage(phoneContext))
                     runCatching { client.shutdownOutput() }
                     try {
                         val result = try {
@@ -389,7 +389,9 @@ class ProviderQrPairingManager @Inject constructor(
         phoneContext: Context,
     ): ProviderPairingSubmitResult {
         val portal = cachedPortals.firstOrNull { it.id == form["portalId"]?.toIntOrNull() }
-            ?: return ProviderPairingSubmitResult.Failed("Selected service is no longer available.")
+            ?: return ProviderPairingSubmitResult.Failed(
+                phoneContext.getString(R.string.setup_service_unavailable),
+            )
         val type = portal.type.lowercase(Locale.US)
         val name = portal.name
         val serverUrl = portal.url
@@ -777,55 +779,85 @@ class ProviderQrPairingManager @Inject constructor(
     }
 
     private fun formPage(token: String, strings: Context): String {
-        if (cachedPortals.isEmpty()) return errorPage(strings, "No services are currently available. Try again shortly.")
+        if (cachedPortals.isEmpty()) {
+            return errorPage(strings, strings.getString(R.string.setup_no_services_available))
+        }
         val options = cachedPortals.joinToString("") { portal ->
             "<option value=\"${portal.id}\" data-type=\"${portal.type.escapeHtml()}\">${portal.name.escapeHtml()}</option>"
         }
+        val language = strings.resources.configuration.locales[0].toLanguageTag().escapeHtml()
+        val direction = pageDirection(strings)
+        val pageTitle = strings.getString(R.string.setup_phone_pairing_title).escapeHtml()
+        val idle = strings.getString(R.string.setup_phone_pairing_idle).escapeHtml()
+        val bodyText = strings.getString(R.string.setup_phone_pairing_body).escapeHtml()
+        val serviceLabel = strings.getString(R.string.setup_select_service).escapeHtml()
+        val usernameLabel = strings.getString(R.string.setup_user_hint).escapeHtml()
+        val passwordLabel = strings.getString(R.string.setup_pass_hint).escapeHtml()
+        val macLabel = strings.getString(R.string.setup_phone_pairing_mac_label).escapeHtml()
+        val stalkerHint = strings.getString(R.string.setup_phone_pairing_stalker_credentials_hint).escapeHtml()
+        val submitLabel = strings.getString(R.string.setup_phone_pairing_send_to_tv).escapeHtml()
+        val warning = strings.getString(R.string.setup_phone_pairing_security_warning).escapeHtml()
+        val sameWifi = strings.getString(R.string.setup_phone_pairing_same_wifi).escapeHtml()
         return """
         <!doctype html>
-        <html lang="en">
+        <html lang="$language" dir="$direction">
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>StreamVault Pairing</title>
-          <style>
-            body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#101820;color:#f8fafc;margin:0;padding:24px}
-            main{max-width:560px;margin:0 auto;background:#172635;border:1px solid #2b4258;border-radius:22px;padding:22px;box-shadow:0 18px 60px rgba(0,0,0,.35)}
-            h1{margin:0 0 8px;font-size:26px} p{color:#b9c6d3;line-height:1.45}
-            label{display:block;margin-top:14px;font-weight:700}
-            input,select{width:100%;box-sizing:border-box;margin-top:7px;padding:13px;border-radius:12px;border:1px solid #39546d;background:#0c1620;color:#fff;font-size:16px}
-            button{width:100%;margin-top:20px;padding:15px;border:0;border-radius:14px;background:#32d6a0;color:#06110d;font-weight:900;font-size:17px}
-            .hint{font-size:13px;color:#93a4b5}.field-group{display:none}.field-group.active{display:block}
-          </style>
+          <meta name="color-scheme" content="dark">
+          <meta name="theme-color" content="#0b0e14">
+          <title>$pageTitle</title>
+          <style>${pageStyles()}</style>
         </head>
         <body>
         <main>
-          <h1>Add provider to StreamVault</h1>
-          <p>Enter details on your phone. They are sent directly to your TV over your local Wi-Fi only.</p>
-          <form method="post" action="/submit">
-            <input type="hidden" name="token" value="${token.escapeHtml()}">
-            <label>Service</label>
-            <select name="portalId" id="portalId" onchange="updateType()">$options</select>
-            <div id="serverFields" class="field-group active">
-              <label>Username</label>
-              <input name="username" autocomplete="username">
-              <label>Password</label>
-              <input name="password" type="password" autocomplete="current-password">
-            </div>
-            <div id="stalkerFields" class="field-group">
-              <label>MAC address</label>
-              <input name="macAddress" placeholder="00:1A:79:AA:BB:CC">
-              <p class="hint">For credential-only portals, leave MAC blank and fill username/password above.</p>
-            </div>
-            <button type="submit">Send to TV</button>
-          </form>
+          ${pageBrand(strings)}
+          <header>
+            <span class="eyebrow"><span class="status-dot" aria-hidden="true"></span>$idle</span>
+            <h1>$pageTitle</h1>
+            <p>$bodyText</p>
+          </header>
+          <div class="form-card">
+            <form method="post" action="/submit" accept-charset="utf-8">
+              <input type="hidden" name="token" value="${token.escapeHtml()}">
+              <div class="source-section">
+                <label for="portalId">$serviceLabel</label>
+                <select name="portalId" id="portalId" onchange="updateType()">$options</select>
+              </div>
+              <div class="details-section">
+                <div id="stalkerFields" class="field-group">
+                  <label for="macAddress">$macLabel</label>
+                  <input id="macAddress" name="macAddress" autocomplete="off" dir="ltr" placeholder="00:1A:79:AA:BB:CC">
+                  <p>$stalkerHint</p>
+                </div>
+                <div class="credentials-row">
+                  <div>
+                    <label for="username">$usernameLabel</label>
+                    <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+                  </div>
+                  <div>
+                    <label for="password">$passwordLabel</label>
+                    <input id="password" name="password" type="password" autocomplete="current-password">
+                  </div>
+                </div>
+              </div>
+              <div class="submit-section">
+                <button type="submit"><span>$submitLabel</span><span class="button-arrow" aria-hidden="true">&rarr;</span></button>
+              </div>
+            </form>
+          </div>
+          <aside class="warning"><span class="warning-icon" aria-hidden="true">!</span><p>$warning</p></aside>
+          <footer>$sameWifi</footer>
         </main>
         <script>
           function updateType(){
-            const s=document.getElementById('portalId');
-            const t=s.options[s.selectedIndex].getAttribute('data-type');
-            document.getElementById('serverFields').classList.toggle('active', t === 'xc');
-            document.getElementById('stalkerFields').classList.toggle('active', t === 'stalker');
+            var s = document.getElementById('portalId');
+            var option = s && s.options && s.options[s.selectedIndex];
+            var t = option ? option.getAttribute('data-type') : 'xc';
+            var stalker = t === 'stalker';
+            document.getElementById('stalkerFields').classList.toggle('active', stalker);
+            document.getElementById('username').required = !stalker;
+            document.getElementById('password').required = !stalker;
           }
           updateType();
         </script>
@@ -834,11 +866,13 @@ class ProviderQrPairingManager @Inject constructor(
         """.trimIndent()
     }
 
-    private fun receivedPage(): String = """
-        <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#101820;color:#f8fafc;padding:28px}main{max-width:520px;margin:auto;background:#172635;border-radius:22px;padding:24px}h1{color:#32d6a0}</style>
-        </head><body><main><h1>Sent to TV</h1><p>StreamVault received the details and is validating the service on your TV. You can close this page.</p></main></body></html>
-    """.trimIndent()
+    private fun receivedPage(strings: Context = context): String = resultPage(
+        strings = strings,
+        success = false,
+        details = strings.getString(R.string.setup_phone_pairing_sent_body),
+        titleResource = R.string.setup_phone_pairing_sent_title,
+        pending = true,
+    )
 
     private suspend fun fetchPortals() = withContext(Dispatchers.IO) {
         runCatching {

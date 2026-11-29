@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Menyja e navigimit</string>
+    <string name="qr_url_tap_to_copy">Prekni për të kopjuar lidhjen</string>
+    <string name="qr_url_copied">Lidhja u kopjua</string>
 </resources>

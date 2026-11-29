@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Serialele rămân în așteptare până se termină încărcarea filmelor.</string>
     <string name="setup_stalker_load_series_first_title">Mai întâi serialele</string>
     <string name="setup_stalker_load_series_first_description">Filmele rămân în așteptare până se termină încărcarea serialelor.</string>
+    <string name="setup_select_service">Selectați serviciul</string>
+    <string name="setup_choose_service">Alegeți serviciul</string>
+    <string name="setup_no_services_available">Nu există servicii disponibile momentan. Încercați din nou în curând.</string>
+    <string name="setup_service_unavailable">Serviciul selectat nu mai este disponibil.</string>
+    <string name="setup_phone_pairing_send_to_tv">Trimite la TV</string>
+    <string name="setup_phone_pairing_sent_title">Trimis la TV</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault a primit detaliile și validează serviciul pe televizor. Puteți închide această pagină.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Pentru portalurile doar cu date de autentificare, lăsați câmpul MAC gol și completați utilizatorul și parola.</string>
 </resources>

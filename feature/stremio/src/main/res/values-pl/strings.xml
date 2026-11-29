@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Połącz działającą usługę Stremio Service, aby odtwarzać archiwa, FTP i Usenet.</string>
     <string name="stremio_service_required">Skonfiguruj Stremio Service.</string>
     <string name="stremio_service_save">Zapisz</string>
+    <string name="stremio_addon_panel_managed">Zarządzane przez dostawcę</string>
 </resources>

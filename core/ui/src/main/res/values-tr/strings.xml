@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Gezinme menüsü</string>
+    <string name="qr_url_tap_to_copy">Bağlantıyı kopyalamak için dokunun</string>
+    <string name="qr_url_copied">Bağlantı kopyalandı</string>
 </resources>

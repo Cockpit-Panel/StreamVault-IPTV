@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">ナビゲーションメニュー</string>
+    <string name="qr_url_tap_to_copy">タップしてリンクをコピー</string>
+    <string name="qr_url_copied">リンクをコピーしました</string>
 </resources>

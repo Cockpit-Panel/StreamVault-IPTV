@@ -136,4 +136,12 @@
     <string name="setup_stalker_load_movies_first_description">سریال‌ها تا پایان بارگیری فیلم‌ها در صف بمانند.</string>
     <string name="setup_stalker_load_series_first_title">ابتدا سریال‌ها</string>
     <string name="setup_stalker_load_series_first_description">فیلم‌ها تا پایان بارگیری سریال‌ها در صف بمانند.</string>
+    <string name="setup_select_service">انتخاب سرویس</string>
+    <string name="setup_choose_service">سرویس خود را انتخاب کنید</string>
+    <string name="setup_no_services_available">در حال حاضر هیچ سرویسی در دسترس نیست. لطفاً کمی بعد دوباره امتحان کنید.</string>
+    <string name="setup_service_unavailable">سرویس انتخاب‌شده دیگر در دسترس نیست.</string>
+    <string name="setup_phone_pairing_send_to_tv">ارسال به تلویزیون</string>
+    <string name="setup_phone_pairing_sent_title">به تلویزیون ارسال شد</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault مشخصات را دریافت کرد و در حال اعتبارسنجی سرویس روی تلویزیون شماست. می‌توانید این صفحه را ببندید.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">برای پورتال‌هایی که فقط با نام کاربری و رمز کار می‌کنند، فیلد MAC را خالی بگذارید.</string>
 </resources>

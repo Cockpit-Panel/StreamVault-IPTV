@@ -59,6 +59,7 @@ import com.streamvault.data.local.entity.StremioAddonEntity
 import com.streamvault.data.local.entity.StremioPlaybackHistoryEntity
 import com.streamvault.data.mapper.toDomain
 import com.streamvault.data.mapper.toEntity
+import com.streamvault.data.repository.StremioCatalogSettingsCodec
 import com.streamvault.data.preferences.ParentalPinBackupData
 import com.streamvault.data.preferences.PreferencesRepository
 import com.streamvault.data.preferences.toDomainPreference
@@ -416,7 +417,7 @@ class BackupManagerImpl @Inject constructor(
                 plan.exportPlaybackHistory || plan.exportMultiViewPresets || plan.exportRecordingSchedules
             val providerEntities = if (needsProviders) providerDao.getAll().first() else emptyList()
             val sportsStore = sportsProviderStore.takeIf { plan.exportProviders }
-            val sportsProviderConfigs = sportsStore?.configurations()
+            val sportsProviderConfigs = sportsStore?.configurations()?.filterNot { it.isPanelManaged }
             val sportsProviderCredentials = sportsProviderConfigs.orEmpty().mapNotNull { config ->
                 sportsStore?.credentials(config.instanceId)?.let { credentials ->
                     SportsProviderCredentialsBackup(
@@ -940,7 +941,11 @@ class BackupManagerImpl @Inject constructor(
                 portableVariantChoices = portableVariantChoices.takeIf { plan.exportPreferences },
                 portableManualEpgMappings = portableManualEpgMappings.takeIf { plan.exportSavedLibrary },
                 portableMultiViewPresetsV14 = portableMultiViewPresetsV14.takeIf { plan.exportMultiViewPresets },
-                stremioAddons = stremioAddonDao.takeIf { plan.exportStremioAddons }?.getAll()?.map(StremioAddonEntity::toBackup),
+                stremioAddons = stremioAddonDao.takeIf { plan.exportStremioAddons }?.getAll()
+                    ?.filterNot { entity ->
+                        StremioCatalogSettingsCodec.decode(entity.catalogSettingsJson)[com.streamvault.domain.model.stremio.StremioAddon.PANEL_MANAGED_SETTING_KEY] == true
+                    }
+                    ?.map(StremioAddonEntity::toBackup),
                 stremioPlaybackHistory = stremioPlaybackHistoryDao.takeIf { plan.exportPlaybackHistory }?.getAll()?.map(StremioPlaybackHistoryEntity::toBackup)
             )
 

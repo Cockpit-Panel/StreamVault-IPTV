@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Connectez un Stremio Service en cours d’exécution pour lire les archives, FTP et Usenet.</string>
     <string name="stremio_service_required">Configurez Stremio Service.</string>
     <string name="stremio_service_save">Enregistrer</string>
+    <string name="stremio_addon_panel_managed">Géré par le fournisseur</string>
 </resources>

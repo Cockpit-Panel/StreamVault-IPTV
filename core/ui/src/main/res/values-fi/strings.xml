@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Navigointivalikko</string>
+    <string name="qr_url_tap_to_copy">Kopioi linkki napauttamalla</string>
+    <string name="qr_url_copied">Linkki kopioitu</string>
 </resources>

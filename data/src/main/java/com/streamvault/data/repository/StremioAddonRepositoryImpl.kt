@@ -3,6 +3,7 @@ package com.streamvault.data.repository
 import com.streamvault.data.local.dao.StremioAddonDao
 import com.streamvault.data.local.entity.StremioAddonEntity
 import com.streamvault.data.remote.stremio.StremioAddonClient
+import com.streamvault.data.remote.stremio.StremioAddonUrl
 import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.stremio.StremioAddon
 import com.streamvault.domain.model.stremio.StremioCatalogPage
@@ -227,7 +228,89 @@ class StremioAddonRepositoryImpl @Inject constructor(
     }
 
     override suspend fun removeAddon(id: Long): Result<Unit> {
+        val existing = dao.getById(id)
+        if (existing != null &&
+            StremioCatalogSettingsCodec.decode(existing.catalogSettingsJson)[StremioAddon.PANEL_MANAGED_SETTING_KEY] == true
+        ) {
+            return Result.error("This add-on is managed by your provider")
+        }
         dao.delete(id)
+        return Result.success(Unit)
+    }
+
+    override suspend fun syncPanelAddons(panelAddonUrls: List<String>): Result<Unit> {
+        val desiredUrls = panelAddonUrls
+            .mapNotNull { raw ->
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty()) null else StremioAddonUrl.parse(trimmed)?.manifestUrl ?: trimmed
+            }
+            .distinct()
+
+        val existingEntities = dao.getAll()
+        val existingByUrl = existingEntities.associateBy { it.installUrl }.toMutableMap()
+        val activePanelIds = mutableSetOf<Long>()
+        val now = System.currentTimeMillis()
+
+        for (targetUrl in desiredUrls) {
+            val existing = existingByUrl[targetUrl]
+            if (existing != null) {
+                val settings = StremioCatalogSettingsCodec.decode(existing.catalogSettingsJson)
+                if (settings[StremioAddon.PANEL_MANAGED_SETTING_KEY] != true) {
+                    val updated = settings.toMutableMap().apply {
+                        this[StremioAddon.PANEL_MANAGED_SETTING_KEY] = true
+                    }
+                    dao.setCatalogSettings(existing.id, StremioCatalogSettingsCodec.encode(updated), now)
+                }
+                activePanelIds.add(existing.id)
+                continue
+            }
+
+            val snapshot = client.fetchManifestSnapshot(targetUrl).getOrNull() ?: continue
+            if (snapshot.manifest.behaviorHints.configurationRequired) continue
+
+            val matchedByResolvedUrl = existingByUrl[snapshot.manifestUrl] ?: dao.getByInstallUrl(snapshot.manifestUrl)
+            if (matchedByResolvedUrl != null) {
+                val settings = StremioCatalogSettingsCodec.decode(matchedByResolvedUrl.catalogSettingsJson)
+                if (settings[StremioAddon.PANEL_MANAGED_SETTING_KEY] != true) {
+                    val updated = settings.toMutableMap().apply {
+                        this[StremioAddon.PANEL_MANAGED_SETTING_KEY] = true
+                    }
+                    dao.setCatalogSettings(matchedByResolvedUrl.id, StremioCatalogSettingsCodec.encode(updated), now)
+                }
+                activePanelIds.add(matchedByResolvedUrl.id)
+                existingByUrl[snapshot.manifestUrl] = matchedByResolvedUrl
+                continue
+            }
+
+            val panelSettings = StremioCatalogSettingsCodec.encode(
+                mapOf(StremioAddon.PANEL_MANAGED_SETTING_KEY to true)
+            )
+            val entity = StremioAddonEntity(
+                installUrl = snapshot.manifestUrl,
+                manifestId = snapshot.manifest.id,
+                name = snapshot.manifest.name,
+                version = snapshot.manifest.version,
+                manifestJson = snapshot.manifestJson,
+                enabled = true,
+                sortOrder = dao.maxSortOrder() + 1,
+                catalogSettingsJson = panelSettings,
+                createdAt = now,
+                updatedAt = now,
+                manifestRefreshedAt = now
+            )
+            val insertedId = dao.insert(entity)
+            activePanelIds.add(insertedId)
+            existingByUrl[snapshot.manifestUrl] = entity.copy(id = insertedId)
+        }
+
+        existingEntities.forEach { entity ->
+            val isPanelManaged =
+                StremioCatalogSettingsCodec.decode(entity.catalogSettingsJson)[StremioAddon.PANEL_MANAGED_SETTING_KEY] == true
+            if (isPanelManaged && entity.id !in activePanelIds) {
+                dao.delete(entity.id)
+            }
+        }
+
         return Result.success(Unit)
     }
 

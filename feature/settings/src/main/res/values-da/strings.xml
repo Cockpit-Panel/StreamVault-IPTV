@@ -1032,4 +1032,5 @@
     <string name="featured_random">Prøv lykken</string>
     <string name="featured_for_you">Til dig</string>
     <string name="featured_up_next">Næste afsnit</string>
+    <string name="settings_sports_provider_panel_managed">Administreret af udbyder — API-nøglen er skjult</string>
 </resources>

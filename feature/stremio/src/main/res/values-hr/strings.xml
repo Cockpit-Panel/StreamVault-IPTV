@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Povežite pokrenuti Stremio Service za reprodukciju arhiva, FTP-a i Useneta.</string>
     <string name="stremio_service_required">Postavite Stremio Service.</string>
     <string name="stremio_service_save">Spremi</string>
+    <string name="stremio_addon_panel_managed">Upravlja pružatelj</string>
 </resources>

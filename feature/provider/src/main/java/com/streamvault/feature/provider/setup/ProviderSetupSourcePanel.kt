@@ -1,21 +1,27 @@
 package com.streamvault.feature.provider.setup
 
+import com.streamvault.core.ui.design.BrowseColors
 import com.streamvault.core.ui.design.BrowseShapes
-import androidx.compose.foundation.BorderStroke
+import com.streamvault.core.ui.design.selectableFocusBorder
+import com.streamvault.core.ui.design.selectableSurfaceColors
 import androidx.compose.foundation.layout.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Glow
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface as TvSurface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
 import com.streamvault.feature.provider.R
-import com.streamvault.core.ui.interaction.mouseClickable
+import com.streamvault.core.ui.interaction.TvClickableSurface
 import com.streamvault.core.ui.design.browse.*
 
 @Composable
@@ -129,34 +135,50 @@ internal fun SourceTypeCard(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
-    TvSurface(
+    val textColor = if (selected) BrowseColors.OnSelectedContainer else BrowseColors.TextPrimary
+    TvClickableSurface(
         onClick = { if (enabled) onClick() },
-        modifier = Modifier.fillMaxWidth().mouseClickable(enabled = enabled, onClick = onClick),
-        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Artwork),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor  = if (selected) Primary.copy(alpha = 0.18f) else SurfaceElevated,
-            focusedContainerColor = if (selected) Primary.copy(alpha = 0.28f) else SurfaceHighlight
-        ),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, if (selected) Primary.copy(alpha = 0.5f) else SurfaceHighlight)),
-            focusedBorder = Border(BorderStroke(2.dp, FocusBorder))
-        )
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+        colors = selectableSurfaceColors(selected),
+        border = selectableFocusBorder(BrowseShapes.Control),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow.None)
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = if (selected) Primary else TextPrimary
+                    color = textColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
+                if (selected) {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = textColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
-            Text(text = subtitle, style = MaterialTheme.typography.bodySmall, color = OnSurfaceDim, maxLines = 2)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = textColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

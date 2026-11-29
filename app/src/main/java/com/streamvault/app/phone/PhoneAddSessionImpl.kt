@@ -5,6 +5,8 @@ import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.streamvault.core.ui.companion.companionPageBrand
+import com.streamvault.core.ui.companion.companionPageStyles
 import com.streamvault.domain.model.Result
 import com.streamvault.domain.model.XmltvTimezonePolicy
 import com.streamvault.domain.phone.PhoneAddKind
@@ -152,7 +154,7 @@ class PhoneAddSessionImpl @Inject constructor(
                 }
                 val strings = localizedContext(headers["accept-language"])
                 if (server !== socket || token != secret || System.currentTimeMillis() >= expiresAt) {
-                    return respond(client, 403, page(strings.getString(ProviderR.string.setup_phone_pairing_error)))
+                    return respond(client, 403, resultPage(strings, success = false, message = strings.getString(ProviderR.string.setup_phone_pairing_error)))
                 }
                 if (parts[0] == "GET" && parts[1] == "/add?t=$secret") {
                     return respond(client, 200, form(strings, sessionKind, secret))
@@ -184,7 +186,7 @@ class PhoneAddSessionImpl @Inject constructor(
                     false
                 }
                 if (result) {
-                    respond(client, 200, page(strings.getString(ProviderR.string.setup_phone_pairing_complete)))
+                    respond(client, 200, resultPage(strings, success = true, message = strings.getString(ProviderR.string.setup_phone_pairing_complete)))
                     mutex.withLock { if (server === socket) closeLocked(completed = true) }
                 } else {
                     mutex.withLock { if (server === socket) mutableState.value = mutableState.value.copy(busy = false) }
@@ -267,10 +269,7 @@ class PhoneAddSessionImpl @Inject constructor(
         }
         val body = """
             <main>
-              <div class="brand">
-                <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M8 9h16v11H8z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m14 12 6 3.5-6 3.5v-7Z" fill="currentColor"/><path d="M12 24h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
-                <span>$brand</span>
-              </div>
+              ${companionPageBrand(brand)}
               <header>
                 <span class="eyebrow"><span class="status-dot" aria-hidden="true"></span>$idle</span>
                 <h1>${title.html()}</h1>
@@ -292,7 +291,24 @@ class PhoneAddSessionImpl @Inject constructor(
               <footer>$sameWifi</footer>
             </main>
         """.trimIndent()
-        return page(body)
+        return page(strings, body)
+    }
+
+    private fun resultPage(strings: Context, success: Boolean, message: String): String {
+        val brand = strings.getString(ProviderR.string.setup_title_streamvault)
+        val resultClass = if (success) "success" else "failure"
+        val icon = if (success) "&#10003;" else "!"
+        val role = if (success) "status" else "alert"
+        val body = """
+            <main>
+              ${companionPageBrand(brand)}
+              <section class="form-card result" role="$role">
+                <span class="result-icon $resultClass" aria-hidden="true">$icon</span>
+                <h1>${message.html()}</h1>
+              </section>
+            </main>
+        """.trimIndent()
+        return page(strings, body, title = message)
     }
 
     private fun input(name: String, label: String, required: Boolean = true): String {
@@ -306,10 +322,10 @@ class PhoneAddSessionImpl @Inject constructor(
             "$requiredAttribute maxlength=\"2048\">"
     }
 
-    private fun page(body: String): String {
-        val language = context.resources.configuration.locales[0].toLanguageTag().html()
-        val direction = if (context.resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL) "rtl" else "ltr"
-        val pageTitle = context.getString(ProviderR.string.setup_phone_pairing_title).html()
+    private fun page(strings: Context, body: String, title: String? = null): String {
+        val language = strings.resources.configuration.locales[0].toLanguageTag().html()
+        val direction = if (strings.resources.configuration.layoutDirection == android.view.View.LAYOUT_DIRECTION_RTL) "rtl" else "ltr"
+        val pageTitle = (title ?: strings.getString(ProviderR.string.setup_phone_pairing_title)).html()
         return """
             <!doctype html>
             <html lang="$language" dir="$direction">
@@ -319,47 +335,12 @@ class PhoneAddSessionImpl @Inject constructor(
               <title>$pageTitle</title>
               <meta name="color-scheme" content="dark">
               <meta name="theme-color" content="#0b0e14">
-              <style>${pageStyles()}</style>
+              <style>${companionPageStyles()}</style>
             </head>
             <body>$body</body>
             </html>
         """.trimIndent()
     }
-
-    private fun pageStyles(): String = """
-        *{box-sizing:border-box}
-        :root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#eff2f8;background:#0b0e14}
-        body{margin:0;min-height:100vh;min-height:100svh;padding:48px 24px;background:radial-gradient(ellipse at 50% 0,rgba(101,85,211,.14),transparent 65%);-webkit-font-smoothing:antialiased}
-        main{max-width:600px;margin:0 auto}
-        .brand{display:flex;align-items:center;gap:11px;font-size:20px;font-weight:750;letter-spacing:-.6px;margin-bottom:46px}
-        .brand-mark{display:grid;place-items:center;width:40px;height:40px;border-radius:12px;color:#d7cfff;background:linear-gradient(140deg,#7660d1,#493381);box-shadow:0 4px 20px #7960d122}
-        .brand-mark svg{width:30px;height:30px}
-        header{margin-bottom:28px}
-        .eyebrow{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase;color:#aba2d5;margin-bottom:15px}
-        .status-dot{height:6px;width:6px;border-radius:50%;background:#aa97ef;box-shadow:0 0 10px #aa97ef66}
-        h1{font-size:clamp(28px,5vw,36px);line-height:1.2;letter-spacing:-1.2px;margin:0 0 12px;font-weight:750;overflow-wrap:anywhere}
-        p{font-size:14px;line-height:1.65;color:#9ca4b6;margin:0}
-        .form-card{background:linear-gradient(145deg,#191c28,#131620);border:1px solid #2b2e3f;border-radius:22px;box-shadow:0 24px 80px #00000035;overflow:hidden}
-        form{margin:0}
-        .details-section{padding:8px 28px 6px}
-        label{display:block;margin:19px 0 9px;font-size:12px;font-weight:600;color:#c4c8d5;letter-spacing:.2px}
-        input,select{display:block;width:100%;min-width:0;min-height:50px;padding:13px 14px;border-radius:10px;border:1px solid #333747;background:#0f121c;color:#f0f1f6;font:inherit;font-size:16px;transition:border-color .15s,box-shadow .15s}
-        select{cursor:pointer;padding-inline-end:32px}
-        input:hover,select:hover{border-color:#515368}
-        input:focus-visible,select:focus-visible{outline:0;border-color:#ac96f3;box-shadow:0 0 0 3px #a68be51c}
-        .form-error{color:#e6ad9b;margin:0 0 16px}
-        .submit-section{padding:24px 28px 28px}
-        button{display:flex;align-items:center;justify-content:center;gap:14px;width:100%;min-height:52px;padding:14px 20px;border:1px solid #c4b5f6;border-radius:11px;background:linear-gradient(110deg,#c0acf6,#a98aeb);color:#1d1236;font:inherit;font-weight:750;font-size:15px;cursor:pointer;box-shadow:0 4px 20px #a98aeb16;transition:filter .15s,transform .15s}
-        button:hover{filter:brightness(1.09)}button:active{transform:translateY(1px)}
-        button:focus-visible{outline:2px solid #e0d6ff;outline-offset:4px}
-        .button-arrow{font-size:21px;line-height:1}[dir=rtl] .button-arrow{transform:scaleX(-1)}
-        .warning{display:flex;align-items:flex-start;gap:11px;border:1px solid #d4a76526;border-radius:12px;background:#d4a76507;padding:14px 16px;margin-top:20px}
-        .warning p{font-size:12px;line-height:1.6;color:#b9a789}
-        .warning-icon{display:grid;place-items:center;flex-shrink:0;width:17px;height:17px;border:1px solid #b9a789;border-radius:50%;font-size:11px;font-weight:700;color:#b9a789;margin-top:2px}
-        footer{padding:20px 20px 0;color:#828a9e;font-size:11px;line-height:1.7;text-align:center}
-        @media(max-width:480px){body{padding:28px 20px}.brand{margin-bottom:34px}.details-section{padding:4px 20px}.submit-section{padding:22px 20px}.form-card{border-radius:18px}}
-        @media(prefers-reduced-motion:reduce){*{transition:none!important}}
-    """.trimIndent()
 
     private fun String.html(): String = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         .replace("\"", "&quot;").replace("'", "&#39;")

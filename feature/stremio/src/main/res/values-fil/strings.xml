@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Kumonekta sa tumatakbong Stremio Service para mag-play ng mga archive, FTP at Usenet.</string>
     <string name="stremio_service_required">I-configure ang Stremio Service.</string>
     <string name="stremio_service_save">I-save</string>
+    <string name="stremio_addon_panel_managed">Pinamamahalaan ng provider</string>
 </resources>

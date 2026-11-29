@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Verbind een actieve Stremio Service om archieven, FTP en Usenet af te spelen.</string>
     <string name="stremio_service_required">Configureer Stremio Service.</string>
     <string name="stremio_service_save">Opslaan</string>
+    <string name="stremio_addon_panel_managed">Beheerd door provider</string>
 </resources>

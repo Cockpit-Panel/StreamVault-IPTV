@@ -1030,4 +1030,5 @@
     <string name="featured_random">Пробај среќа</string>
     <string name="featured_for_you">За вас</string>
     <string name="featured_up_next">Следна епизода</string>
+    <string name="settings_sports_provider_panel_managed">Управувано од давателот — API клучот е скриен</string>
 </resources>

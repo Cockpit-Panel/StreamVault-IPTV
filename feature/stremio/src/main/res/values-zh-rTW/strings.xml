@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">連線至執行中的 Stremio Service 以播放壓縮檔、FTP 和 Usenet。</string>
     <string name="stremio_service_required">請設定 Stremio Service。</string>
     <string name="stremio_service_save">儲存</string>
+    <string name="stremio_addon_panel_managed">由供應商管理</string>
 </resources>

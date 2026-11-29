@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Pripojte spustenú službu Stremio Service na prehrávanie archívov, FTP a Usenetu.</string>
     <string name="stremio_service_required">Nastavte Stremio Service.</string>
     <string name="stremio_service_save">Uložiť</string>
+    <string name="stremio_addon_panel_managed">Spravované poskytovateľom</string>
 </resources>

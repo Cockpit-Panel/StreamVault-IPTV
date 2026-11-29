@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.Border
@@ -108,6 +109,7 @@ internal fun ProviderFormContent(
     onSelectXtreamLiveSyncMode: (ProviderXtreamLiveSyncMode) -> Unit,
     onSelectGuideSourcePolicy: (GuideSourcePolicy) -> Unit,
     onSelectChannelLogoSourcePolicy: (ChannelLogoSourcePolicy) -> Unit,
+    primaryActionFocusRequester: FocusRequester,
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
@@ -213,6 +215,7 @@ internal fun ProviderFormContent(
                     password = password,
                     onPasswordChange = onPasswordChange,
                     options = advancedOptions,
+                    primaryActionFocusRequester = primaryActionFocusRequester,
                     onLogin = onLoginXtream
                 )
                 SourceType.STALKER -> StalkerProviderForm(
@@ -226,6 +229,7 @@ internal fun ProviderFormContent(
                     onStalkerMacAddressChange = onStalkerMacAddressChange,
                     stalkerAuthMode = stalkerAuthMode,
                     options = advancedOptions,
+                    primaryActionFocusRequester = primaryActionFocusRequester,
                     onLogin = onLoginStalker,
                     onRepair = onRepairStalker,
                     onSelectProtocol = onSelectStalkerProtocolPreference,
@@ -239,6 +243,7 @@ internal fun ProviderFormContent(
                     isFile = false,
                     onFilePick = onFilePick,
                     options = advancedOptions,
+                    primaryActionFocusRequester = primaryActionFocusRequester,
                     onAdd = onAddM3u
                 )
                 SourceType.M3U_FILE -> M3uProviderForm(
@@ -249,6 +254,7 @@ internal fun ProviderFormContent(
                     isFile = true,
                     onFilePick = onFilePick,
                     options = advancedOptions,
+                    primaryActionFocusRequester = primaryActionFocusRequester,
                     onAdd = onAddM3u
                 )
                 SourceType.JELLYFIN -> JellyfinProviderSetupForm(
@@ -263,6 +269,7 @@ internal fun ProviderFormContent(
                     onNameChange = onNameChange,
                     quickConnectCode = quickConnectCode,
                     onQuickConnectRequest = onQuickConnectRequest,
+                    primaryActionFocusRequester = primaryActionFocusRequester,
                     onLogin = onLoginJellyfin
                 )
             }

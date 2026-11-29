@@ -34,6 +34,7 @@ private class TheSportsDbTestServer : AutoCloseable {
     private val apiKeyHeaders = CopyOnWriteArrayList<String?>()
     @Volatile private var eventScenario = EventScenario.VALID
     @Volatile private var scoreScenario = ScoreScenario.VALID
+    @Volatile private var allSportsBody = """{"sports": []}"""
 
     init {
         server.dispatcher = object : Dispatcher() {
@@ -42,7 +43,7 @@ private class TheSportsDbTestServer : AutoCloseable {
                 paths += path
                 apiKeyHeaders += request.getHeader("X-API-KEY")
                 return when {
-                    path.endsWith("/all/sports") -> MockResponse().setBody("""{"sports": []}""")
+                    path.endsWith("/all/sports") -> MockResponse().setBody(allSportsBody)
                     path.endsWith("/schedule/next/league/4328") -> MockResponse().setBody("""{"schedule": []}""")
                     path.endsWith("/lookup/event_tv/584911") -> MockResponse().setBody("""{"lookup": []}""")
                     path.endsWith("/list/seasons/4328") -> fixture("thesportsdb_seasons.json")
@@ -69,6 +70,10 @@ private class TheSportsDbTestServer : AutoCloseable {
     fun apiKeyHeaders(): List<String?> = apiKeyHeaders.toList()
     fun updateCredentials(credentials: SportsProviderCredentials) {
         store.savedCredentials["test-account"] = credentials
+    }
+
+    fun setAllSportsBody(body: String) {
+        allSportsBody = body
     }
 
     fun providerAt(basePath: String): TheSportsDbProvider = createProvider(
@@ -217,6 +222,16 @@ class TheSportsDbProviderTest {
             "/api/v2/json/livescore/all", "/api/v2/json/lookup/event_tv/584911",
         ).inOrder()
         assertThat(server.apiKeyHeaders()).containsExactlyElementsIn(List(4) { EventProviderContract.SECRET_MARKER })
+    }
+
+    @Test fun `connection test accepts live all envelope key on all-sports endpoint`() = runTest {
+        server.setAllSportsBody("""{"all": [{"idSport":"102","strSport":"Soccer"}]}""")
+
+        val result = server.provider(EventScenario.VALID).testConnection(
+            SportsProviderCredentials(EventProviderContract.SECRET_MARKER),
+        )
+
+        assertThat(result).isEqualTo(SportsProviderResult.Success(Unit))
     }
 
     @Test fun `event request selects matching season filters range and uses header auth`() = runTest {

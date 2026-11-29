@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">قائمة التنقل</string>
+    <string name="qr_url_tap_to_copy">انقر لنسخ الرابط</string>
+    <string name="qr_url_copied">تم نسخ الرابط</string>
 </resources>

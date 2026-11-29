@@ -1032,4 +1032,5 @@
     <string name="featured_random">Coba keberuntungan</string>
     <string name="featured_for_you">Untuk Anda</string>
     <string name="featured_up_next">Episode berikutnya</string>
+    <string name="settings_sports_provider_panel_managed">Dikelola oleh penyedia — kunci API disembunyikan</string>
 </resources>

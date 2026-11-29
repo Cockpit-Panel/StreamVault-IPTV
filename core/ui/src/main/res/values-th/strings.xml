@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">เมนูนำทาง</string>
+    <string name="qr_url_tap_to_copy">แตะเพื่อคัดลอกลิงก์</string>
+    <string name="qr_url_copied">คัดลอกลิงก์แล้ว</string>
 </resources>

@@ -276,13 +276,15 @@ internal fun SportsDataProviderSettingsPage(
                         busy = config.instanceId in uiState.busyInstances,
                         onEnabledChange = { viewModel.setEnabled(config, it) },
                         onTest = { viewModel.testConnection(config) },
-                        onEdit = if (descriptor == null) null else {
+                        onEdit = if (descriptor == null || config.isPanelManaged) null else {
                             {
                                 editingConfig = config
                                 selectedDescriptor = descriptor
                             }
                         },
-                        onRemove = { removingConfig = config },
+                        onRemove = if (config.isPanelManaged) null else {
+                            { removingConfig = config }
+                        },
                     )
                 }
             }
@@ -471,7 +473,7 @@ private fun SportsProviderAccountCard(
     onEnabledChange: (Boolean) -> Unit,
     onTest: () -> Unit,
     onEdit: (() -> Unit)?,
-    onRemove: () -> Unit,
+    onRemove: (() -> Unit)?,
 ) {
     val colors = SettingsDesignTokens.colors(AppColors.current)
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -505,6 +507,13 @@ private fun SportsProviderAccountCard(
             Text(
                 text = stringResource(R.string.settings_sports_provider_capabilities) + ": " +
                     capabilitySummary(capabilities),
+                color = colors.secondaryText,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        if (config.isPanelManaged) {
+            Text(
+                text = stringResource(R.string.settings_sports_provider_panel_managed),
                 color = colors.secondaryText,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -562,12 +571,14 @@ private fun SportsProviderAccountCard(
                     onClick = onEdit,
                 )
             }
-            CompactSettingsActionChip(
-                label = stringResource(R.string.settings_delete),
-                accent = colors.error,
-                enabled = !busy,
-                onClick = onRemove,
-            )
+            if (onRemove != null) {
+                CompactSettingsActionChip(
+                    label = stringResource(R.string.settings_delete),
+                    accent = colors.error,
+                    enabled = !busy,
+                    onClick = onRemove,
+                )
+            }
         }
     }
 }
@@ -795,7 +806,13 @@ private fun SportsProviderConfigDialog(
                     }
                 }
 
-                when (descriptor.auth) {
+                if (existing?.isPanelManaged == true) {
+                    Text(
+                        text = stringResource(R.string.settings_sports_provider_panel_managed),
+                        color = colors.secondaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else when (descriptor.auth) {
                     SportsProviderAuth.None -> if (isCustomProvider) {
                         CustomProviderCredentialsFields(
                             username = username,

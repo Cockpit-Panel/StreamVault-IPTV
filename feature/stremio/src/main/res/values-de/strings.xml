@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Verbinden Sie einen laufenden Stremio Service, um Archive, FTP und Usenet abzuspielen.</string>
     <string name="stremio_service_required">Stremio Service einrichten.</string>
     <string name="stremio_service_save">Speichern</string>
+    <string name="stremio_addon_panel_managed">Vom Anbieter verwaltet</string>
 </resources>

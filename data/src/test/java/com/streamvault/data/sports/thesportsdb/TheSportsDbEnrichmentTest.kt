@@ -35,14 +35,15 @@ class TheSportsDbEnrichmentTest {
     @Before fun start() = server.start()
     @After fun stop() = server.shutdown()
 
-    @Test fun `production registration requires working attribution and never enables artwork`() {
+    @Test fun `production registration requires working attribution and enables artwork`() {
         assertThat(SportsProviderRegistry(listOf(factory)).descriptors).isEmpty()
         val registry = SportsProviderRegistry(listOf(factory), SportsProviderReleasePolicy(
             attributionSupportedTypes = setOf("thesportsdb")))
         assertThat(registry.create(config)).isInstanceOf(BroadcastProvider::class.java)
+        assertThat(registry.create(config)).isInstanceOf(ArtworkProvider::class.java)
         assertThat(registry.capabilities(config)).containsAtLeast(SportsCapability.STANDINGS,
-            SportsCapability.TEAM_METADATA, SportsCapability.LEAGUE_METADATA)
-        assertThat(registry.capabilities(config)).doesNotContain(SportsCapability.ARTWORK)
+            SportsCapability.TEAM_METADATA, SportsCapability.LEAGUE_METADATA, SportsCapability.ARTWORK)
+        assertThat(factory.descriptor.compliance?.artworkStatus).isEqualTo(ArtworkUseStatus.CLEARED)
         assertThat(factory.descriptor.compliance?.requiresPaidAccount).isTrue()
     }
 
@@ -89,9 +90,10 @@ class TheSportsDbEnrichmentTest {
         assertThat(result.value.league.id).isEqualTo("4328")
         assertThat(result.value.season).isEqualTo("2026-2027")
         assertThat(result.value.groups.single().rows.map { it.rank }).containsExactly(1, 2).inOrder()
+        assertThat(result.value.groups.single().rows[1].competitor.logoUrl).isEqualTo("https://image.invalid/logo")
         assertThat(result.value.groups.single().rows.first().values["intPoints"]).isEqualTo("24")
         assertThat(result.value.toString()).doesNotContain(secret)
-        assertThat(result.value.toString()).doesNotContain("https://")
+        assertThat(result.value.toString()).contains("ProviderStandings")
         assertThat(server.takeRequest().path).isEqualTo("/v2/all/sports")
         val httpRequest = server.takeRequest()
         assertThat(httpRequest.path).isEqualTo("/v1/$secret/lookuptable.php?l=4328&s=2026-2027")
@@ -139,20 +141,52 @@ class TheSportsDbEnrichmentTest {
         assertThat(request.path).doesNotContain(secret)
     }
 
-    @Test fun `team and league lookup validate identity and exclude artwork`() = runTest {
+    @Test fun `team and league lookup validate identity and map https badges`() = runTest {
         server.enqueue(MockResponse().setBody("""{"lookup":[{"idTeam":"133604","strTeam":"Arsenal","strTeamShort":"ARS","strCountry":"England","strBadge":"https://image.invalid/logo"}]}"""))
         server.enqueue(MockResponse().setBody("""{"lookup":[{"idLeague":"4328","strLeague":"English Premier League","strSport":"Soccer","strCountry":"England","strCurrentSeason":"2026-2027"}]}"""))
         val adapter = provider()
         val team = adapter.teamMetadata(ProviderTeamMetadataRequest("133604")) as SportsProviderResult.Success
         val league = adapter.leagueMetadata(ProviderLeagueMetadataRequest("4328")) as SportsProviderResult.Success
         assertThat(team.value.shortName).isEqualTo("ARS")
-        assertThat(team.value.toString()).doesNotContain("https://")
+        assertThat(team.value.team.logoUrl).isEqualTo("https://image.invalid/logo")
         assertThat(league.value.season).isEqualTo("2026-2027")
         server.enqueue(MockResponse().setBody("""{"lookup":[{"idTeam":"999","strTeam":"Other"}]}"""))
         assertThat(adapter.teamMetadata(ProviderTeamMetadataRequest("133599"))).isEqualTo(
             SportsProviderResult.Failure(SportsProviderError.INVALID_RESPONSE))
         adapter.teamMetadata(ProviderTeamMetadataRequest("133604"))
         assertThat(server.requestCount).isEqualTo(3)
+    }
+
+    @Test fun `artwork lookup returns team and league images and skips non-https URLs`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"lookup":[{"idTeam":"133604","strBadge":"https://image.invalid/team-badge.png","strLogo":"http://insecure.invalid/logo.png"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"lookup":[{"idLeague":"4328","strBadge":"https://image.invalid/league-badge.png","strLogo":"https://image.invalid/league-logo.png"}]}"""))
+        val adapter = provider()
+        val teamArtwork = adapter.artwork(ProviderEntityRef(ProviderEntityType.TEAM, "133604")) as SportsProviderResult.Success
+        val leagueArtwork = adapter.artwork(ProviderEntityRef(ProviderEntityType.LEAGUE, "4328")) as SportsProviderResult.Success
+        assertThat(teamArtwork.value.items.map { it.uri.toString() to it.kind }).containsExactly(
+            "https://image.invalid/team-badge.png" to ProviderArtworkKind.BADGE,
+        )
+        assertThat(leagueArtwork.value.items.map { it.kind }).containsExactly(
+            ProviderArtworkKind.BADGE,
+            ProviderArtworkKind.LOGO,
+        ).inOrder()
+    }
+
+    @Test fun `schedule and live scores map https team badges and drop invalid urls`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"list":[{"strSeason":"2026-2027"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"schedule":[{"idEvent":"10","strSport":"Basketball","idLeague":"4387","strLeague":"NBA","strHomeTeam":"Toronto Raptors","idHomeTeam":"134864","strAwayTeam":"Miami Heat","idAwayTeam":"134882","strHomeTeamBadge":"https://image.invalid/tor.png","strAwayTeamBadge":"http://insecure.invalid/mia.png","strTimestamp":"2026-10-17T18:00:00Z","strStatus":"NS"}]}"""))
+        server.enqueue(MockResponse().setBody("""{"livescore":[{"idEvent":"10","strHomeTeam":"Toronto Raptors","idHomeTeam":"134864","strAwayTeam":"Miami Heat","idAwayTeam":"134882","strHomeTeamBadge":"https://image.invalid/tor-live.png","strAwayTeamBadge":"https://image.invalid/mia-live.png","intHomeScore":"54","intAwayScore":"50","strStatus":"LIVE"}]}"""))
+        val adapter = provider()
+        val events = adapter.events(ProviderEventRequest(now(), now().plusSeconds(86400), leagueId = "4387")) as SportsProviderResult.Success
+        val scores = adapter.liveScores(ProviderScoreRequest(setOf("10"))) as SportsProviderResult.Success
+        assertThat(events.value.items.single().competitors.map { it.logoUrl }).containsExactly(
+            "https://image.invalid/tor.png",
+            null,
+        ).inOrder()
+        assertThat(scores.value.items.single().scores.map { it.competitor.logoUrl }).containsExactly(
+            "https://image.invalid/tor-live.png",
+            "https://image.invalid/mia-live.png",
+        ).inOrder()
     }
 
     @Test fun `shared free key and malformed IDs never reach the network`() = runTest {

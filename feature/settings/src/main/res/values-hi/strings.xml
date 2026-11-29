@@ -1030,4 +1030,5 @@
     <string name="featured_random">किस्मत आज़माएँ</string>
     <string name="featured_for_you">आपके लिए</string>
     <string name="featured_up_next">अगला एपिसोड</string>
+    <string name="settings_sports_provider_panel_managed">प्रदाता द्वारा प्रबंधित — API कुंजी छिपी हुई है</string>
 </resources>

@@ -1030,4 +1030,5 @@
     <string name="featured_random">おまかせ</string>
     <string name="featured_for_you">あなたへのおすすめ</string>
     <string name="featured_up_next">次のエピソード</string>
+    <string name="settings_sports_provider_panel_managed">プロバイダーによって管理 — API キーは非表示です</string>
 </resources>

@@ -2,6 +2,7 @@ package com.streamvault.feature.settings.presentation
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.streamvault.domain.panel.CockpitPanelConfigSync
 import com.streamvault.domain.sports.provider.SportsProvider
 import com.streamvault.domain.sports.provider.SportsProviderAuth
 import com.streamvault.domain.sports.provider.SportsProviderConfig
@@ -66,6 +67,7 @@ internal class SportsProviderSettingsViewModel @Inject constructor(
     private val scoreSourceSettings: SportsScoreSourceSettings,
     private val standingsSourceSettings: SportsStandingsSourceSettings,
     private val metadataSourceSettings: SportsMetadataSourceSettings,
+    private val panelConfigSync: CockpitPanelConfigSync,
 ) : ViewModel() {
     private var draftTestGeneration = 0L
     private val mutableState = MutableStateFlow(
@@ -81,6 +83,13 @@ internal class SportsProviderSettingsViewModel @Inject constructor(
         viewModelScope.launch {
             mutableState.update { it.copy(isLoading = true, loadFailed = false) }
             try {
+                try {
+                    panelConfigSync.syncNow()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Continue with persisted local configuration if panel sync is unreachable.
+                }
                 val configurations = store.configurations()
                 val credentialedInstanceIds = store.credentialedInstanceIds()
                 val usageSnapshots = buildMap {
@@ -123,6 +132,7 @@ internal class SportsProviderSettingsViewModel @Inject constructor(
         eventLeagueIds: List<String> = emptyList(),
         customDefinitionJson: String? = null,
     ) {
+        if (existing?.isPanelManaged == true) return
         if (mutableState.value.isSaving ||
             mutableState.value.draftConnectionState == SportsProviderConnectionState.TESTING
         ) return
@@ -261,6 +271,8 @@ internal class SportsProviderSettingsViewModel @Inject constructor(
     }
 
     fun remove(instanceId: String) {
+        val target = mutableState.value.configurations.firstOrNull { it.instanceId == instanceId }
+        if (target?.isPanelManaged == true) return
         if (instanceId in mutableState.value.busyInstances) return
         mutableState.update {
             it.copy(

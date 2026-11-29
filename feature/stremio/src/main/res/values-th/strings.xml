@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">เชื่อมต่อ Stremio Service ที่กำลังทำงานเพื่อเล่นไฟล์เก็บถาวร FTP และ Usenet</string>
     <string name="stremio_service_required">กำหนดค่า Stremio Service</string>
     <string name="stremio_service_save">บันทึก</string>
+    <string name="stremio_addon_panel_managed">จัดการโดยผู้ให้บริการ</string>
 </resources>

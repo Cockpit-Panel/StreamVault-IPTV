@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">连接正在运行的 Stremio Service 以播放压缩文件、FTP 和 Usenet。</string>
     <string name="stremio_service_required">请配置 Stremio Service。</string>
     <string name="stremio_service_save">保存</string>
+    <string name="stremio_addon_panel_managed">由提供商托管</string>
 </resources>

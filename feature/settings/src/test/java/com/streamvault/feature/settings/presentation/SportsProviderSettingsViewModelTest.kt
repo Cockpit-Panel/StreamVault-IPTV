@@ -1,5 +1,6 @@
 package com.streamvault.feature.settings.presentation
 
+import com.streamvault.domain.panel.CockpitPanelConfigSync
 import com.streamvault.domain.sports.provider.SportsProviderReleasePolicy
 import com.google.common.truth.Truth.assertThat
 import com.streamvault.domain.sports.provider.SportsProvider
@@ -63,6 +64,7 @@ class SportsProviderSettingsViewModelTest {
                 TestScoreSourceSettings(),
                 TestStandingsSourceSettings(),
                 TestMetadataSourceSettings(),
+                CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
             val definition = """{"name":"North Hockey","events":{},"scores":{}}"""
@@ -112,7 +114,7 @@ class SportsProviderSettingsViewModelTest {
             val metadataSourceSettings = TestMetadataSourceSettings()
             val viewModel = SportsProviderSettingsViewModel(
                 store, SportsProviderRegistry(listOf(factory), SportsProviderReleasePolicy(development = true)), TestEventSourceSettings(), scoreSourceSettings,
-                standingsSourceSettings, metadataSourceSettings,
+                standingsSourceSettings, metadataSourceSettings, CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
 
@@ -152,7 +154,7 @@ class SportsProviderSettingsViewModelTest {
             val viewModel = SportsProviderSettingsViewModel(
                 store, SportsProviderRegistry(listOf(factory), SportsProviderReleasePolicy(development = true)),
                 TestEventSourceSettings(), TestScoreSourceSettings(), TestStandingsSourceSettings(),
-                TestMetadataSourceSettings(),
+                TestMetadataSourceSettings(), CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
             viewModel.saveProvider(factory.descriptor, null, "", "", "premium-key")
@@ -184,7 +186,7 @@ class SportsProviderSettingsViewModelTest {
             val factory = TestProviderFactory()
             val viewModel = SportsProviderSettingsViewModel(
                 store, SportsProviderRegistry(listOf(factory), SportsProviderReleasePolicy(development = true)), TestEventSourceSettings(), TestScoreSourceSettings(),
-                TestStandingsSourceSettings(), TestMetadataSourceSettings(),
+                TestStandingsSourceSettings(), TestMetadataSourceSettings(), CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
 
@@ -213,6 +215,7 @@ class SportsProviderSettingsViewModelTest {
                 TestScoreSourceSettings(),
                 TestStandingsSourceSettings(),
                 TestMetadataSourceSettings(),
+                CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
 
@@ -243,6 +246,7 @@ class SportsProviderSettingsViewModelTest {
                 scoreSettings,
                 standingsSettings,
                 metadataSettings,
+                CockpitPanelConfigSync.NoOp,
             )
             advanceUntilIdle()
 

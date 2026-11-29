@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Pidä sarjat jonossa, kunnes elokuvat on ladattu.</string>
     <string name="setup_stalker_load_series_first_title">Sarjat ensin</string>
     <string name="setup_stalker_load_series_first_description">Pidä elokuvat jonossa, kunnes sarjat on ladattu.</string>
+    <string name="setup_select_service">Valitse palvelu</string>
+    <string name="setup_choose_service">Valitse palvelusi</string>
+    <string name="setup_no_services_available">Palveluja ei ole tällä hetkellä saatavilla. Yritä pian uudelleen.</string>
+    <string name="setup_service_unavailable">Valittu palvelu ei ole enää saatavilla.</string>
+    <string name="setup_phone_pairing_send_to_tv">Lähetä televisioon</string>
+    <string name="setup_phone_pairing_sent_title">Lähetetty televisioon</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault vastaanotti tiedot ja tarkistaa palvelua televisiossasi. Voit sulkea tämän sivun.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Pelkillä tunnuksilla toimivissa portaaleissa jätä MAC tyhjäksi ja syötä käyttäjätunnus ja salasana.</string>
 </resources>

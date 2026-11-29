@@ -6,6 +6,8 @@ import com.streamvault.core.ui.companion.companionPageStyles
 /** Text is inserted by the script from localized Android resources after pairing. */
 internal fun phoneOrderingPage(brand: String, error: String, initialCategory: Long?): String = """
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#0b0e14">
+<title>${brand.escapeAttribute()}</title>
 <meta name="referrer" content="no-referrer"><style>${companionPageStyles()}
 main{max-width:900px}.brand{margin-bottom:24px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .toolbar button,.toolbar select,.toolbar input{width:auto;min-width:0;flex:1 1 130px}.toolbar button{min-height:44px}

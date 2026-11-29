@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Menu de navigation</string>
+    <string name="qr_url_tap_to_copy">Appuyez pour copier le lien</string>
+    <string name="qr_url_copied">Lien copié</string>
 </resources>

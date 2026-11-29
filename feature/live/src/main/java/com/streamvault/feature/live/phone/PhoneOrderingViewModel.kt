@@ -32,7 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal data class PhoneOrderingState(val loading: Boolean = true, val pinRequired: Boolean = false,
-    val incorrectPin: Boolean = false, val qr: Bitmap? = null, val failed: Boolean = false)
+    val incorrectPin: Boolean = false, val qr: Bitmap? = null, val url: String? = null, val failed: Boolean = false)
 
 internal enum class PhoneAccess { UNRESTRICTED, REQUIRE_PIN, FILTER_PROTECTED, UNSUPPORTED }
 internal fun phoneAccess(level: Int, hasPin: Boolean): PhoneAccess = when {
@@ -119,7 +119,8 @@ internal class PhoneOrderingViewModel @Inject constructor(
                 val brand = context.applicationInfo.loadLabel(context.packageManager).toString()
                 val page = phoneOrderingPage(brand, context.getString(R.string.live_phone_error), categoryId)
                 val script = context.assets.open("phone_ordering.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
-                val qr = qr("http://$host/#pair=$code")
+                val qrUrl = "http://$host/#pair=$code"
+                val qr = qr(qrUrl)
                 lateinit var createdServer: PhoneOrderingServer
                 createdServer = PhoneOrderingServer(listener, guard, api, host, page, script) {
                     viewModelScope.launch {
@@ -129,13 +130,13 @@ internal class PhoneOrderingViewModel @Inject constructor(
                         }
                     }
                 }
-                createdServer to qr
+                Triple(createdServer, qr, qrUrl)
             }
             // The live server is owned by this dialog's ViewModel and revoked on disposal.
             server = result.first
             unclaimed = null
             result.first.start()
-            mutable.value = PhoneOrderingState(loading = false, qr = result.second)
+            mutable.value = PhoneOrderingState(loading = false, qr = result.second, url = result.third)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { server?.close(); server = null; mutable.value = PhoneOrderingState(loading = false, failed = true) }
         finally { runCatching { unclaimed?.close() } }

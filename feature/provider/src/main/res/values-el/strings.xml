@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Οι σειρές παραμένουν στην ουρά μέχρι να φορτωθούν οι ταινίες.</string>
     <string name="setup_stalker_load_series_first_title">Πρώτα οι σειρές</string>
     <string name="setup_stalker_load_series_first_description">Οι ταινίες παραμένουν στην ουρά μέχρι να φορτωθούν οι σειρές.</string>
+    <string name="setup_select_service">Επιλέξτε υπηρεσία</string>
+    <string name="setup_choose_service">Επιλέξτε την υπηρεσία σας</string>
+    <string name="setup_no_services_available">Δεν υπάρχουν διαθέσιμες υπηρεσίες αυτήν τη στιγμή. Δοκιμάστε ξανά σε λίγο.</string>
+    <string name="setup_service_unavailable">Η επιλεγμένη υπηρεσία δεν είναι πλέον διαθέσιμη.</string>
+    <string name="setup_phone_pairing_send_to_tv">Αποστολή στην τηλεόραση</string>
+    <string name="setup_phone_pairing_sent_title">Στάλθηκε στην τηλεόραση</string>
+    <string name="setup_phone_pairing_sent_body">Το StreamVault έλαβε τα στοιχεία και επαληθεύει την υπηρεσία στην τηλεόρασή σας. Μπορείτε να κλείσετε αυτή τη σελίδα.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Για πύλες μόνο με στοιχεία σύνδεσης, αφήστε κενή τη διεύθυνση MAC και συμπληρώστε όνομα χρήστη και κωδικό.</string>
 </resources>

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Меню навігації</string>
+    <string name="qr_url_tap_to_copy">Торкніться, щоб скопіювати посилання</string>
+    <string name="qr_url_copied">Посилання скопійовано</string>
 </resources>

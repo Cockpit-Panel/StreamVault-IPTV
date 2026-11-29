@@ -1,6 +1,5 @@
 package com.streamvault.feature.provider.setup
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,33 +11,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Border
-import androidx.tv.material3.ClickableSurfaceDefaults
-import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.Surface
-import com.streamvault.core.ui.components.dialogs.PremiumDialog
-import com.streamvault.core.ui.components.dialogs.PremiumDialogFooterButton
-import com.streamvault.core.ui.design.browse.ErrorColor
-import com.streamvault.core.ui.design.browse.FocusBorder
-import com.streamvault.core.ui.design.browse.OnBackground
-import com.streamvault.core.ui.design.browse.OnSurfaceDim
-import com.streamvault.core.ui.design.browse.SurfaceElevated
-import com.streamvault.core.ui.design.browse.SurfaceHighlight
 import com.streamvault.domain.model.StalkerAuthMode
 import com.streamvault.feature.provider.R
-import com.streamvault.feature.provider.pairing.PortalInfo
-import com.streamvault.feature.provider.pairing.ProviderQrPairingState
 
 @Composable
 internal fun XtreamProviderForm(
@@ -53,6 +34,7 @@ internal fun XtreamProviderForm(
     password: String,
     onPasswordChange: (String) -> Unit,
     options: ProviderAdvancedOptions,
+    primaryActionFocusRequester: FocusRequester,
     onLogin: () -> Unit
 ) {
     PortalSelector(
@@ -96,6 +78,7 @@ internal fun XtreamProviderForm(
             else -> stringResource(R.string.setup_login)
         },
         isLoading = uiState.isLoading,
+        modifier = Modifier.focusRequester(primaryActionFocusRequester),
         onClick = onLogin
     )
 }
@@ -112,6 +95,7 @@ internal fun StalkerProviderForm(
     onStalkerMacAddressChange: (String) -> Unit,
     stalkerAuthMode: StalkerAuthMode,
     options: ProviderAdvancedOptions,
+    primaryActionFocusRequester: FocusRequester,
     onLogin: () -> Unit,
     onRepair: () -> Unit,
     onSelectProtocol: (com.streamvault.domain.model.StalkerProtocolPreference) -> Unit,
@@ -160,6 +144,7 @@ internal fun StalkerProviderForm(
             else -> stringResource(R.string.setup_login)
         },
         isLoading = uiState.isLoading,
+        modifier = Modifier.focusRequester(primaryActionFocusRequester),
         onClick = onLogin
     )
     if (uiState.isEditing) {
@@ -180,6 +165,7 @@ internal fun M3uProviderForm(
     isFile: Boolean,
     onFilePick: () -> Unit,
     options: ProviderAdvancedOptions,
+    primaryActionFocusRequester: FocusRequester,
     onAdd: () -> Unit
 ) {
     if (isFile) {
@@ -191,7 +177,7 @@ internal fun M3uProviderForm(
             onClick = onFilePick
         )
         fileImportError?.let {
-            Text(text = it, style = MaterialTheme.typography.bodyMedium, color = ErrorColor)
+            Text(text = it, style = androidx.tv.material3.MaterialTheme.typography.bodyMedium, color = com.streamvault.core.ui.design.BrowseColors.Live)
         }
     } else {
         ProviderTextField(
@@ -213,6 +199,7 @@ internal fun M3uProviderForm(
             else -> stringResource(R.string.setup_add)
         },
         isLoading = uiState.isLoading,
+        modifier = Modifier.focusRequester(primaryActionFocusRequester),
         onClick = onAdd
     )
 }
@@ -230,6 +217,7 @@ internal fun JellyfinProviderSetupForm(
     onNameChange: (String) -> Unit,
     quickConnectCode: String,
     onQuickConnectRequest: () -> Unit,
+    primaryActionFocusRequester: FocusRequester,
     onLogin: () -> Unit
 ) {
     JellyfinProviderForm(
@@ -253,6 +241,7 @@ internal fun JellyfinProviderSetupForm(
             else -> stringResource(R.string.setup_add)
         },
         isLoading = uiState.isLoading,
+        modifier = Modifier.focusRequester(primaryActionFocusRequester),
         onClick = onLogin
     )
 }

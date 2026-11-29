@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">תפריט ניווט</string>
+    <string name="qr_url_tap_to_copy">הקש כדי להעתיק את הקישור</string>
+    <string name="qr_url_copied">הקישור הועתק</string>
 </resources>

@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">电影加载完成前，剧集保持排队。</string>
     <string name="setup_stalker_load_series_first_title">剧集优先</string>
     <string name="setup_stalker_load_series_first_description">剧集加载完成前，电影保持排队。</string>
+    <string name="setup_select_service">选择服务</string>
+    <string name="setup_choose_service">选择您的服务</string>
+    <string name="setup_no_services_available">当前没有可用服务，请稍后再试。</string>
+    <string name="setup_service_unavailable">所选服务已不可用。</string>
+    <string name="setup_phone_pairing_send_to_tv">发送到电视</string>
+    <string name="setup_phone_pairing_sent_title">已发送到电视</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault 已收到信息，正在您的电视上验证该服务。您可以关闭此页面。</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">对于仅凭账号登录的门户，请留空 MAC 地址并填写用户名和密码。</string>
 </resources>

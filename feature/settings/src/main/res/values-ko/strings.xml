@@ -1028,4 +1028,5 @@
     <string name="featured_random">무작위 추천</string>
     <string name="featured_for_you">맞춤 추천</string>
     <string name="featured_up_next">다음 에피소드</string>
+    <string name="settings_sports_provider_panel_managed">제공업체에서 관리됨 — API 키가 숨겨져 있습니다</string>
 </resources>

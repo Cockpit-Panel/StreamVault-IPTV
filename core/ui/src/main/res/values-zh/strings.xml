@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">导航菜单</string>
+    <string name="qr_url_tap_to_copy">点击复制链接</string>
+    <string name="qr_url_copied">已复制链接</string>
 </resources>

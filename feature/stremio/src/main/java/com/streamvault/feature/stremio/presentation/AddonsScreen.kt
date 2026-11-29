@@ -452,6 +452,7 @@ private fun AddonCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (addon.isPanelManaged) StatusPill(label = stringResource(R.string.stremio_addon_panel_managed))
                     if (entry.catalogs.isNotEmpty()) StatusPill(label = stringResource(R.string.stremio_catalogs_capability))
                     if (hasStreams) StatusPill(label = stringResource(R.string.stremio_streams_capability))
                     if (hasSubtitles) StatusPill(label = stringResource(R.string.stremio_subtitles_capability))
@@ -472,7 +473,7 @@ private fun AddonCard(
         }
         if (expanded) {
             if (openFailed) Text(stringResource(R.string.stremio_error_generic))
-            if (manifest?.behaviorHints?.configurable == true) {
+            if (!addon.isPanelManaged && manifest?.behaviorHints?.configurable == true) {
                 TvButton(onClick = {
                     val url = stremioConfigureUrl(addon.installUrl)
                     openFailed = url == null || runCatching { uriHandler.openUri(url) }.isFailure
@@ -491,8 +492,12 @@ private fun AddonCard(
             Text(
                 text = stringResource(R.string.stremio_version_and_server_format,
                     addon.version,
-                    stremioAddonOriginLabel(addon.installUrl)
-                        ?: stringResource(R.string.stremio_addon_server_unknown)
+                    if (addon.isPanelManaged) {
+                        stringResource(R.string.stremio_addon_panel_managed)
+                    } else {
+                        stremioAddonOriginLabel(addon.installUrl)
+                            ?: stringResource(R.string.stremio_addon_server_unknown)
+                    }
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = AppColors.TextTertiary,
@@ -531,9 +536,11 @@ private fun AddonCard(
                 TvIconButton(onClick = onMoveDown, enabled = canMoveDown && !busy) {
                     Icon(Icons.Default.KeyboardArrowDown, contentDescription = stringResource(R.string.stremio_move_down))
                 }
-                Spacer(Modifier.weight(1f))
-                TvButton(onClick = onRemove, enabled = !busy) {
-                    Text(stringResource(R.string.stremio_remove))
+                if (!addon.isPanelManaged) {
+                    Spacer(Modifier.weight(1f))
+                    TvButton(onClick = onRemove, enabled = !busy) {
+                        Text(stringResource(R.string.stremio_remove))
+                    }
                 }
             }
             if (entry.catalogs.isNotEmpty()) {

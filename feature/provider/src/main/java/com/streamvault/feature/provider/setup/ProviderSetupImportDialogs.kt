@@ -1,37 +1,31 @@
 package com.streamvault.feature.provider.setup
 
+import com.streamvault.core.ui.design.BrowseColors
 import com.streamvault.core.ui.design.BrowseShapes
-import androidx.compose.foundation.BorderStroke
+import com.streamvault.core.ui.design.secondarySurfaceColors
+import com.streamvault.core.ui.design.selectableFocusBorder
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SettingsBackupRestore
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.tv.material3.Border
 import androidx.tv.material3.ClickableSurfaceDefaults
+import androidx.tv.material3.Glow
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
-import androidx.tv.material3.Surface as TvSurface
 import androidx.tv.material3.Text
 import com.streamvault.feature.provider.R
 import com.streamvault.core.ui.components.dialogs.PremiumDialog
 import com.streamvault.core.ui.components.dialogs.PremiumDialogFooterButton
 import com.streamvault.core.ui.interaction.TvClickableSurface
-import com.streamvault.core.ui.interaction.mouseClickable
 import com.streamvault.core.ui.design.browse.*
 import com.streamvault.domain.manager.DriveBackupSnapshot
 
@@ -42,28 +36,21 @@ internal fun ImportOptionsButton(
     modifier: Modifier = Modifier,
     compact: Boolean = false
 ) {
-    var isFocused by remember { mutableStateOf(false) }
-
     TvClickableSurface(
         onClick = onClick,
         modifier = modifier
-            .height(if (compact) 38.dp else 44.dp)
-            .onFocusEvent { isFocused = it.hasFocus }
+            .heightIn(min = 48.dp)
             .semantics { contentDescription = text },
-        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Artwork),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = Surface.copy(alpha = 0.9f),
-            focusedContainerColor = SurfaceHighlight
-        ),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, if (isFocused) PrimaryLight else SurfaceHighlight)),
-            focusedBorder = Border(BorderStroke(2.dp, FocusBorder))
-        )
+        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+        colors = secondarySurfaceColors(),
+        border = selectableFocusBorder(BrowseShapes.Control),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow.None)
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = if (compact) 10.dp else 14.dp),
+                .fillMaxWidth()
+                .padding(horizontal = if (compact) 10.dp else 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -71,13 +58,13 @@ internal fun ImportOptionsButton(
                 imageVector = Icons.Default.SettingsBackupRestore,
                 contentDescription = null,
                 modifier = Modifier.size(if (compact) 18.dp else 22.dp),
-                tint = if (isFocused) TextPrimary else OnSurface
+                tint = BrowseColors.TextPrimary
             )
             Spacer(modifier = Modifier.width(if (compact) 6.dp else 8.dp))
             Text(
                 text = text,
                 style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-                color = if (isFocused) TextPrimary else OnSurface
+                color = BrowseColors.TextPrimary
             )
         }
     }
@@ -201,19 +188,14 @@ internal fun FileSelectorCard(
     emptySelectionHint: String,
     onClick: () -> Unit
 ) {
-    var isFocused by remember { mutableStateOf(false) }
-    val borderColor = if (isFocused) Primary else SurfaceHighlight
-    val bgColor     = if (isFocused) Surface  else SurfaceElevated
-
-    TvSurface(
+    TvClickableSurface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().height(80.dp).onFocusEvent { isFocused = it.hasFocus }.mouseClickable(onClick = onClick),
-        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Artwork),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, borderColor)),
-            focusedBorder = Border(BorderStroke(2.dp, FocusBorder))
-        ),
-        colors = ClickableSurfaceDefaults.colors(containerColor = bgColor, focusedContainerColor = bgColor)
+        modifier = Modifier.fillMaxWidth().height(80.dp),
+        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+        border = selectableFocusBorder(BrowseShapes.Control),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow.None),
+        colors = secondarySurfaceColors()
     ) {
         Column(
             modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -221,11 +203,11 @@ internal fun FileSelectorCard(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             if (fileName != null) {
-                Text(text = fileName, style = MaterialTheme.typography.bodyLarge, color = OnBackground, textAlign = TextAlign.Center)
-                Text(text = fileSelectedHint, style = MaterialTheme.typography.bodySmall, color = OnSurfaceDim)
+                Text(text = fileName, style = MaterialTheme.typography.bodyLarge, color = BrowseColors.TextPrimary, textAlign = TextAlign.Center)
+                Text(text = fileSelectedHint, style = MaterialTheme.typography.bodySmall, color = BrowseColors.TextSecondary)
             } else {
-                Text(text = emptySelectionTitle, style = MaterialTheme.typography.bodyLarge, color = OnBackground)
-                Text(text = emptySelectionHint, style = MaterialTheme.typography.bodySmall, color = OnSurfaceDim)
+                Text(text = emptySelectionTitle, style = MaterialTheme.typography.bodyLarge, color = BrowseColors.TextPrimary)
+                Text(text = emptySelectionHint, style = MaterialTheme.typography.bodySmall, color = BrowseColors.TextSecondary)
             }
         }
     }

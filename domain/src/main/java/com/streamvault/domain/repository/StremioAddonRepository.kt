@@ -77,4 +77,6 @@ interface StremioAddonRepository {
     suspend fun moveAddon(id: Long, offset: Int): Result<Unit>
 
     suspend fun setCatalogEnabled(addonId: Long, catalogKey: String, enabled: Boolean): Result<Unit>
+
+    suspend fun syncPanelAddons(panelAddonUrls: List<String>): Result<Unit> = Result.success(Unit)
 }

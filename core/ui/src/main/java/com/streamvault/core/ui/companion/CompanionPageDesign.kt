@@ -28,6 +28,7 @@ fun companionPageStyles(): String = """
         .credentials-row>div{min-width:0}
         .field-group{display:none}.field-group.active{display:block}
         .field-group p{font-size:12px;margin-top:10px}
+        .form-error{color:#e6ad9b;margin:0 0 16px}
         .submit-section{padding:24px 28px 28px}
         button{display:flex;align-items:center;justify-content:center;gap:14px;width:100%;min-height:52px;padding:14px 20px;border:1px solid #c4b5f6;border-radius:11px;background:linear-gradient(110deg,#c0acf6,#a98aeb);color:#1d1236;font:inherit;font-weight:750;font-size:15px;cursor:pointer;box-shadow:0 4px 20px #a98aeb16;transition:filter .15s,transform .15s}
         button:hover{filter:brightness(1.09)}button:active{transform:translateY(1px)}

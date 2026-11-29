@@ -1036,4 +1036,5 @@
     <string name="featured_random">Skúsiť šťastie</string>
     <string name="featured_for_you">Pre vás</string>
     <string name="featured_up_next">Ďalšia epizóda</string>
+    <string name="settings_sports_provider_panel_managed">Spravované poskytovateľom — kľúč API je skrytý</string>
 </resources>

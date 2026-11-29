@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Csatlakozzon egy futó Stremio Service szolgáltatáshoz az archívumok, FTP és Usenet lejátszásához.</string>
     <string name="stremio_service_required">Állítsa be a Stremio Service szolgáltatást.</string>
     <string name="stremio_service_save">Mentés</string>
+    <string name="stremio_addon_panel_managed">Szolgáltató által kezelt</string>
 </resources>

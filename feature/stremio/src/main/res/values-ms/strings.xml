@@ -158,4 +158,5 @@
     <string name="stremio_streaming_service_description">Sambungkan Stremio Service yang sedang berjalan untuk memainkan arkib, FTP dan Usenet.</string>
     <string name="stremio_service_required">Konfigurasikan Stremio Service.</string>
     <string name="stremio_service_save">Simpan</string>
+    <string name="stremio_addon_panel_managed">Diuruskan oleh pembekal</string>
 </resources>

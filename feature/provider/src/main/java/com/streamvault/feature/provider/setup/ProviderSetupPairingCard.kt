@@ -20,6 +20,7 @@ import androidx.tv.material3.Text
 import com.streamvault.feature.provider.R
 import com.streamvault.feature.provider.pairing.ProviderQrPairingState
 import com.streamvault.feature.provider.pairing.ProviderQrPairingStatus
+import com.streamvault.core.ui.components.CopyableQrUrlRow
 import com.streamvault.core.ui.components.shell.StatusPill
 import com.streamvault.core.ui.design.browse.*
 
@@ -111,12 +112,7 @@ internal fun PhonePairingCard(
                             color = ErrorColor
                         )
                         pairingState.url?.let { url ->
-                            Text(
-                                text = url,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Primary,
-                                maxLines = 3
-                            )
+                            CopyableQrUrlRow(url = url)
                         }
                     }
                 }

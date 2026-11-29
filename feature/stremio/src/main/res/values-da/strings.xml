@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Tilslut en kørende Stremio Service for at afspille arkiver, FTP og Usenet.</string>
     <string name="stremio_service_required">Konfigurer Stremio Service.</string>
     <string name="stremio_service_save">Gem</string>
+    <string name="stremio_addon_panel_managed">Administreret af udbyder</string>
 </resources>

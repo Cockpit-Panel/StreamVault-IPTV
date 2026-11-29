@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Lidhni një Stremio Service në punë për të luajtur arkiva, FTP dhe Usenet.</string>
     <string name="stremio_service_required">Konfiguroni Stremio Service.</string>
     <string name="stremio_service_save">Ruaj</string>
+    <string name="stremio_addon_panel_managed">Menaxhohet nga ofruesi</string>
 </resources>

@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">영화 로딩이 끝날 때까지 시리즈를 대기열에 둡니다.</string>
     <string name="setup_stalker_load_series_first_title">시리즈 먼저</string>
     <string name="setup_stalker_load_series_first_description">시리즈 로딩이 끝날 때까지 영화를 대기열에 둡니다.</string>
+    <string name="setup_select_service">서비스 선택</string>
+    <string name="setup_choose_service">사용할 서비스를 선택하세요</string>
+    <string name="setup_no_services_available">현재 사용할 수 있는 서비스가 없습니다. 잠시 후 다시 시도하세요.</string>
+    <string name="setup_service_unavailable">선택한 서비스를 더 이상 사용할 수 없습니다.</string>
+    <string name="setup_phone_pairing_send_to_tv">TV로 보내기</string>
+    <string name="setup_phone_pairing_sent_title">TV로 전송됨</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault가 정보를 수신했으며 TV에서 서비스를 확인하고 있습니다. 이 페이지를 닫으셔도 됩니다.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">계정 로그인만 사용하는 포털의 경우 MAC을 비워 두고 사용자 이름과 비밀번호를 입력하세요.</string>
 </resources>

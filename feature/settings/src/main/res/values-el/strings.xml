@@ -1032,4 +1032,5 @@
     <string name="featured_random">Δοκίμασε την τύχη σου</string>
     <string name="featured_for_you">Για εσένα</string>
     <string name="featured_up_next">Επόμενο επεισόδιο</string>
+    <string name="settings_sports_provider_panel_managed">Υπό διαχείριση παρόχου — το κλειδί API είναι κρυφό</string>
 </resources>

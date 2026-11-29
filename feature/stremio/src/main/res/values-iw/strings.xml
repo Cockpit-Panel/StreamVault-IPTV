@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">יש להתחבר לשירות Stremio Service פעיל כדי לנגן ארכיונים, FTP ו־Usenet.</string>
     <string name="stremio_service_required">יש להגדיר את Stremio Service.</string>
     <string name="stremio_service_save">שמור</string>
+    <string name="stremio_addon_panel_managed">מנוהל על ידי הספק</string>
 </resources>

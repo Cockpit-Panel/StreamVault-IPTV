@@ -11,6 +11,7 @@ enum class SportsCapability {
 
 const val CUSTOM_SPORTS_PROVIDER_TYPE_ID = "custom-json"
 const val CUSTOM_SPORTS_PROVIDER_MAX_CONFIGURATION_CHARS = 32 * 1024
+const val PANEL_THESPORTSDB_INSTANCE_ID = "panel-thesportsdb"
 
 /** Describes credential placement; secrets are stored separately from configuration. */
 sealed interface SportsProviderAuth {
@@ -83,6 +84,8 @@ data class SportsProviderConfig(
         require(customDefinitionJson == null ||
             customDefinitionJson.length <= CUSTOM_SPORTS_PROVIDER_MAX_CONFIGURATION_CHARS)
     }
+
+    val isPanelManaged: Boolean get() = instanceId == PANEL_THESPORTSDB_INSTANCE_ID
 
     override fun toString(): String =
         "SportsProviderConfig(instanceId=$instanceId, typeId=$typeId, version=$configurationVersion, enabled=$enabled)"

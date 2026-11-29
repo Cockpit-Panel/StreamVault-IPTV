@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">Giữ phim bộ trong hàng đợi cho đến khi tải xong phim.</string>
     <string name="setup_stalker_load_series_first_title">Phim bộ trước</string>
     <string name="setup_stalker_load_series_first_description">Giữ phim trong hàng đợi cho đến khi tải xong phim bộ.</string>
+    <string name="setup_select_service">Chọn dịch vụ</string>
+    <string name="setup_choose_service">Chọn dịch vụ của bạn</string>
+    <string name="setup_no_services_available">Hiện không có dịch vụ nào khả dụng. Vui lòng thử lại sau ít phút.</string>
+    <string name="setup_service_unavailable">Dịch vụ đã chọn không còn khả dụng.</string>
+    <string name="setup_phone_pairing_send_to_tv">Gửi tới TV</string>
+    <string name="setup_phone_pairing_sent_title">Đã gửi tới TV</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault đã nhận thông tin và đang xác thực dịch vụ trên TV của bạn. Bạn có thể đóng trang này.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Với cổng chỉ dùng tài khoản, hãy để trống MAC và điền tên người dùng cùng mật khẩu.</string>
 </resources>

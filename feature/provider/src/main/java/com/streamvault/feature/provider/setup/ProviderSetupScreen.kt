@@ -7,7 +7,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.SettingsBackupRestore
+import androidx.compose.material3.Icon
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -82,6 +86,11 @@ import com.streamvault.core.ui.progress.extractProgressFraction
 import com.streamvault.core.ui.interaction.TvButton
 import com.streamvault.core.ui.interaction.TvClickableSurface
 import com.streamvault.core.ui.components.shell.StatusPill
+import com.streamvault.core.ui.design.BrowseColors
+import com.streamvault.core.ui.design.BrowseShapes
+import com.streamvault.core.ui.design.secondarySurfaceColors
+import com.streamvault.core.ui.design.selectableFocusBorder
+import com.streamvault.core.ui.design.selectableSurfaceColors
 import com.streamvault.core.ui.design.browse.*
 import com.streamvault.domain.model.StalkerCompatibilityRegistry
 import com.streamvault.domain.model.StalkerCatalogMode
@@ -165,8 +174,13 @@ fun ProviderSetupScreen(
     var handledInitialImportUri by rememberSaveable { mutableStateOf<String?>(null) }
     var showDiscardDraftDialog by rememberSaveable { mutableStateOf(false) }
     var showImportOptionsDialog by rememberSaveable { mutableStateOf(false) }
+    val primaryActionFocusRequester = remember { FocusRequester() }
     val showXtream = uiState.portals.isEmpty() || uiState.portals.any { it.type.equals("xc", true) }
     val showStalker = uiState.portals.isEmpty() || uiState.portals.any { it.type.equals("stalker", true) }
+
+    LaunchedEffect(Unit) {
+        runCatching { primaryActionFocusRequester.requestFocus() }
+    }
 
     LaunchedEffect(uiState.portals) {
         if (!uiState.isEditing && uiState.portals.isNotEmpty()) {
@@ -500,6 +514,7 @@ fun ProviderSetupScreen(
                         onSelectXtreamLiveSyncMode = viewModel::updateXtreamLiveSyncMode,
                         onSelectGuideSourcePolicy = viewModel::updateGuideSourcePolicy,
                         onSelectChannelLogoSourcePolicy = viewModel::updateChannelLogoSourcePolicy,
+                        primaryActionFocusRequester = primaryActionFocusRequester,
                         modifier = Modifier.weight(1f).fillMaxHeight()
                     )
                 }
@@ -568,6 +583,7 @@ fun ProviderSetupScreen(
                         onSelectXtreamLiveSyncMode = viewModel::updateXtreamLiveSyncMode,
                         onSelectGuideSourcePolicy = viewModel::updateGuideSourcePolicy,
                         onSelectChannelLogoSourcePolicy = viewModel::updateChannelLogoSourcePolicy,
+                        primaryActionFocusRequester = primaryActionFocusRequester,
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     )
                 }
@@ -733,43 +749,105 @@ internal fun PortalSelector(
     var showDialog by remember { mutableStateOf(false) }
     val filtered = portals.filter { it.type.equals(portalType, ignoreCase = true) }
     val selected = filtered.firstOrNull { it.url == selectedUrl }
-    Surface(
+
+    TvClickableSurface(
         onClick = { showDialog = true },
-        modifier = modifier.fillMaxWidth().height(54.dp),
-        shape = ClickableSurfaceDefaults.shape(androidx.compose.foundation.shape.RoundedCornerShape(10.dp)),
-        border = ClickableSurfaceDefaults.border(
-            border = Border(BorderStroke(1.dp, SurfaceHighlight)),
-            focusedBorder = Border(BorderStroke(2.dp, FocusBorder))
-        ),
-        colors = ClickableSurfaceDefaults.colors(containerColor = SurfaceElevated)
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp),
+        shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+        border = selectableFocusBorder(BrowseShapes.Control),
+        colors = secondarySurfaceColors(),
+        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f),
+        glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow.None)
     ) {
         Row(
-            Modifier.fillMaxSize().padding(horizontal = 16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(selected?.name ?: "Select service", color = if (selected == null) OnSurfaceDim else OnBackground)
-            Text("▼", color = OnSurfaceDim)
+            Text(
+                text = selected?.name ?: stringResource(R.string.setup_select_service),
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (selected == null) BrowseColors.TextSecondary else BrowseColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = Icons.Default.ArrowDropDown,
+                contentDescription = null,
+                tint = BrowseColors.TextSecondary,
+                modifier = Modifier.padding(start = 8.dp).size(20.dp)
+            )
         }
     }
+
     if (showDialog) {
         PremiumDialog(
-            title = "Select service",
-            subtitle = "Choose your service",
+            title = stringResource(R.string.setup_select_service),
+            subtitle = stringResource(R.string.setup_choose_service),
             onDismissRequest = { showDialog = false },
+            heightFraction = null,
             content = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    if (filtered.isEmpty()) Text("No services available.", color = OnSurfaceDim)
-                    filtered.forEach { portal ->
-                        SmallActionButton(
-                            text = portal.name,
-                            isLoading = false,
-                            onClick = { onPortalSelected(portal); showDialog = false }
+                    if (filtered.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.setup_no_services_available),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = BrowseColors.TextSecondary
                         )
+                    }
+                    filtered.forEach { portal ->
+                        val isSelected = portal.url == selectedUrl
+                        val itemTextColor = if (isSelected) BrowseColors.OnSelectedContainer else BrowseColors.TextPrimary
+                        TvClickableSurface(
+                            onClick = { onPortalSelected(portal); showDialog = false },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shape = ClickableSurfaceDefaults.shape(BrowseShapes.Control),
+                            colors = if (isSelected) selectableSurfaceColors(true) else secondarySurfaceColors(),
+                            border = selectableFocusBorder(BrowseShapes.Control),
+                            scale = ClickableSurfaceDefaults.scale(focusedScale = 1.0f),
+                            glow = ClickableSurfaceDefaults.glow(focusedGlow = Glow.None)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = portal.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = itemTextColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = null,
+                                        tint = itemTextColor,
+                                        modifier = Modifier.padding(start = 8.dp).size(18.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             },
-            footer = { PremiumDialogFooterButton(label = "Cancel", onClick = { showDialog = false }) }
+            footer = {
+                PremiumDialogFooterButton(
+                    label = stringResource(R.string.add_group_cancel),
+                    onClick = { showDialog = false }
+                )
+            }
         )
     }
 }

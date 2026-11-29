@@ -136,4 +136,12 @@
     <string name="setup_stalker_load_movies_first_description">Biarkan siri dalam baris gilir sehingga filem selesai dimuatkan.</string>
     <string name="setup_stalker_load_series_first_title">Siri dahulu</string>
     <string name="setup_stalker_load_series_first_description">Biarkan filem dalam baris gilir sehingga siri selesai dimuatkan.</string>
+    <string name="setup_select_service">Pilih perkhidmatan</string>
+    <string name="setup_choose_service">Pilih perkhidmatan anda</string>
+    <string name="setup_no_services_available">Tiada perkhidmatan tersedia buat masa ini. Cuba lagi sebentar nanti.</string>
+    <string name="setup_service_unavailable">Perkhidmatan yang dipilih tidak lagi tersedia.</string>
+    <string name="setup_phone_pairing_send_to_tv">Hantar ke TV</string>
+    <string name="setup_phone_pairing_sent_title">Dihantar ke TV</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault menerima butiran tersebut dan sedang mengesahkan perkhidmatan pada TV anda. Anda boleh menutup halaman ini.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Untuk portal kelayakan sahaja, biarkan MAC kosong dan isi nama pengguna serta kata laluan.</string>
 </resources>

@@ -136,4 +136,12 @@
     <string name="setup_stalker_load_movies_first_description">Panatilihing nakapila ang mga serye hanggang matapos ma-load ang mga pelikula.</string>
     <string name="setup_stalker_load_series_first_title">Mga serye muna</string>
     <string name="setup_stalker_load_series_first_description">Panatilihing nakapila ang mga pelikula hanggang matapos ma-load ang mga serye.</string>
+    <string name="setup_select_service">Pumili ng serbisyo</string>
+    <string name="setup_choose_service">Piliin ang iyong serbisyo</string>
+    <string name="setup_no_services_available">Walang serbisyong magagamit sa ngayon. Subukan muli maya-maya.</string>
+    <string name="setup_service_unavailable">Hindi na magagamit ang napiling serbisyo.</string>
+    <string name="setup_phone_pairing_send_to_tv">Ipadala sa TV</string>
+    <string name="setup_phone_pairing_sent_title">Naipadala sa TV</string>
+    <string name="setup_phone_pairing_sent_body">Natanggap ng StreamVault ang mga detalye at bini-verify na ang serbisyo sa iyong TV. Maaari mo nang isara ang pahinang ito.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Para sa mga portal na kredensyal lang ang kailangan, iwang blangko ang MAC at punan ang username at password.</string>
 </resources>

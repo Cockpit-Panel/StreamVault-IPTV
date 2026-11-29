@@ -1029,4 +1029,5 @@
     <string name="featured_random">Thử vận may</string>
     <string name="featured_for_you">Dành cho bạn</string>
     <string name="featured_up_next">Tập tiếp theo</string>
+    <string name="settings_sports_provider_panel_managed">Được quản lý bởi nhà cung cấp — khóa API đã được ẩn</string>
 </resources>

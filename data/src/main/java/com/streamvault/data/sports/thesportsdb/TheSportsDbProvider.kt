@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.streamvault.data.sports.provider.SportsProviderHttpClient
 import com.streamvault.domain.sports.provider.*
+import java.net.URI
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Duration
@@ -37,6 +38,7 @@ class TheSportsDbProviderFactory @Inject constructor(
             SportsCapability.BROADCASTERS,
             SportsCapability.TEAM_METADATA,
             SportsCapability.LEAGUE_METADATA,
+            SportsCapability.ARTWORK,
         ),
         auth = SportsProviderAuth.ApiKeyHeader("X-API-KEY"),
         defaultBaseUrl = BASE_URL,
@@ -50,6 +52,7 @@ class TheSportsDbProviderFactory @Inject constructor(
             attribution = ProviderAttribution("TheSportsDB", "https://www.thesportsdb.com"),
             appStoreAllowed = true,
             commercialUseStatus = CommercialUseStatus.PERMITTED,
+            artworkStatus = ArtworkUseStatus.CLEARED,
             releaseGate = ProviderReleaseGate.REQUIRES_ATTRIBUTION,
             requiresPaidAccount = true,
         ),
@@ -81,7 +84,7 @@ internal class TheSportsDbProvider(
     private val clock: Clock = Clock.systemUTC(),
     private val standingsBaseUrl: String = "https://www.thesportsdb.com/api/v1/json",
 ) : EventProvider, LiveScoreProvider, GameStatusProvider, StandingsProvider, BroadcastProvider,
-    TeamMetadataProvider, LeagueMetadataProvider, SportsProviderConnectionTester {
+    TeamMetadataProvider, LeagueMetadataProvider, ArtworkProvider, SportsProviderConnectionTester {
     override val instanceId: String = config.instanceId
 
     override suspend fun testConnection(
@@ -91,15 +94,15 @@ internal class TheSportsDbProvider(
             SportsProviderError.INVALID_CONFIGURATION,
         )
         val probes = listOf(
-            listOf("all", "sports") to "sports",
-            listOf("schedule", "next", "league", config.eventLeagueIds.firstOrNull() ?: "4328") to "schedule",
-            listOf("livescore", "all") to "livescore",
-            listOf("lookup", "event_tv", "584911") to "lookup",
+            listOf("all", "sports") to listOf("all", "sports"),
+            listOf("schedule", "next", "league", config.eventLeagueIds.firstOrNull() ?: "4328") to listOf("schedule"),
+            listOf("livescore", "all") to listOf("livescore"),
+            listOf("lookup", "event_tv", "584911") to listOf("lookup"),
         )
-        for ((path, field) in probes) {
+        for ((path, fields) in probes) {
             when (val response = getObject(path, credentials)) {
                 is SportsProviderResult.Failure -> return response
-                is SportsProviderResult.Success -> if (response.value.arrayOrEmpty(field) == null) {
+                is SportsProviderResult.Success -> if (fields.none { response.value.arrayOrEmpty(it) != null }) {
                     return SportsProviderResult.Failure(SportsProviderError.INVALID_RESPONSE)
                 }
             }
@@ -134,6 +137,43 @@ internal class TheSportsDbProvider(
         }
     }
 
+    override suspend fun artwork(
+        request: ProviderEntityRef,
+    ): SportsProviderResult<ProviderBatch<ProviderArtwork>> {
+        return when (request.type) {
+            ProviderEntityType.TEAM -> {
+                if (!LEAGUE_ID.matches(request.id)) return invalidConfiguration()
+                cachedLookup("artwork-team", request.id, listOf("lookup", "team", request.id),
+                    Duration.ofHours(24)) { obj ->
+                    val row = obj.arrayOrEmpty("lookup")?.singleOrNull()?.asJsonObject
+                        ?: throw IllegalArgumentException()
+                    require(row.text("idTeam") == request.id)
+                    val items = listOfNotNull(
+                        validHttpsUri(row.text("strBadge"))?.let { ProviderArtwork(request, it, ProviderArtworkKind.BADGE) },
+                        validHttpsUri(row.text("strLogo"))?.let { ProviderArtwork(request, it, ProviderArtworkKind.LOGO) },
+                    ).distinctBy { it.uri }
+                    SportsProviderResult.Success(ProviderBatch(items))
+                }
+            }
+            ProviderEntityType.LEAGUE -> {
+                if (!LEAGUE_ID.matches(request.id)) return invalidConfiguration()
+                cachedLookup("artwork-league", request.id, listOf("lookup", "league", request.id),
+                    Duration.ofHours(24)) { obj ->
+                    val row = obj.arrayOrEmpty("lookup")?.singleOrNull()?.asJsonObject
+                        ?: throw IllegalArgumentException()
+                    require(row.text("idLeague") == request.id)
+                    val items = listOfNotNull(
+                        validHttpsUri(row.text("strBadge"))?.let { ProviderArtwork(request, it, ProviderArtworkKind.BADGE) },
+                        validHttpsUri(row.text("strLogo"))?.let { ProviderArtwork(request, it, ProviderArtworkKind.LOGO) },
+                        validHttpsUri(row.text("strPoster"))?.let { ProviderArtwork(request, it, ProviderArtworkKind.POSTER) },
+                    ).distinctBy { it.uri }
+                    SportsProviderResult.Success(ProviderBatch(items))
+                }
+            }
+            else -> SportsProviderResult.Success(ProviderBatch(emptyList()))
+        }
+    }
+
     override suspend fun teamMetadata(
         request: ProviderTeamMetadataRequest,
     ): SportsProviderResult<ProviderTeamMetadata> {
@@ -144,8 +184,12 @@ internal class TheSportsDbProvider(
                 ?: throw IllegalArgumentException()
             require(row.text("idTeam") == request.teamId)
             SportsProviderResult.Success(ProviderTeamMetadata(
-                team = ProviderCompetitor(requireNotNull(row.text("strTeam")), request.teamId,
-                    ProviderCompetitorKind.TEAM),
+                team = ProviderCompetitor(
+                    name = requireNotNull(row.text("strTeam")),
+                    id = request.teamId,
+                    kind = ProviderCompetitorKind.TEAM,
+                    logoUrl = validHttpsLogoUrl(row.text("strBadge") ?: row.text("strLogo")),
+                ),
                 shortName = row.text("strTeamShort"), country = row.text("strCountry"),
             ))
         }
@@ -192,8 +236,12 @@ internal class TheSportsDbProvider(
                 require(row.text("idLeague") == request.leagueId)
                 require(request.season == null || row.text("strSeason") == request.season)
                 ProviderStandingRow(
-                    competitor = ProviderCompetitor(requireNotNull(row.text("strTeam")), row.text("idTeam"),
-                        ProviderCompetitorKind.TEAM),
+                    competitor = ProviderCompetitor(
+                        name = requireNotNull(row.text("strTeam")),
+                        id = row.text("idTeam"),
+                        kind = ProviderCompetitorKind.TEAM,
+                        logoUrl = validHttpsLogoUrl(row.text("strBadge")),
+                    ),
                     rank = row.text("intRank")?.toIntOrNull()?.takeIf { it > 0 },
                     values = TABLE_FIELDS.associateWith { row.text(it) },
                 )
@@ -220,7 +268,10 @@ internal class TheSportsDbProvider(
         if (cache.get<Boolean>(key, clock.instant()) == true) return SportsProviderResult.Success(Unit)
         return when (val response = getObject(listOf("all", "sports"), credentials)) {
             is SportsProviderResult.Failure -> response
-            is SportsProviderResult.Success -> if (response.value.arrayOrEmpty("sports") == null) {
+            is SportsProviderResult.Success -> if (
+                response.value.arrayOrEmpty("all") == null &&
+                response.value.arrayOrEmpty("sports") == null
+            ) {
                 SportsProviderResult.Failure(SportsProviderError.INVALID_RESPONSE)
             } else {
                 cache.put(key, true, Duration.ofMinutes(15), clock.instant())
@@ -420,8 +471,8 @@ internal class TheSportsDbProvider(
             ?: if (date != null) parseUtcDateTime(date, obj.text("strTime")) else null
         val sport = obj.text("strSport")
         val competitors = listOfNotNull(
-            competitor(obj, "strHomeTeam", "idHomeTeam", ProviderCompetitorRole.HOME),
-            competitor(obj, "strAwayTeam", "idAwayTeam", ProviderCompetitorRole.AWAY),
+            competitor(obj, "strHomeTeam", "idHomeTeam", "strHomeTeamBadge", ProviderCompetitorRole.HOME),
+            competitor(obj, "strAwayTeam", "idAwayTeam", "strAwayTeamBadge", ProviderCompetitorRole.AWAY),
         )
         return MappedScheduleEvent(
             event = ProviderEvent(
@@ -447,8 +498,8 @@ internal class TheSportsDbProvider(
         val obj = element.asJsonObject
         val id = obj.text("idEvent") ?: throw IllegalArgumentException()
         val scores = listOfNotNull(
-            score(obj, "strHomeTeam", "idHomeTeam", "intHomeScore", ProviderCompetitorRole.HOME),
-            score(obj, "strAwayTeam", "idAwayTeam", "intAwayScore", ProviderCompetitorRole.AWAY),
+            score(obj, "strHomeTeam", "idHomeTeam", "strHomeTeamBadge", "intHomeScore", ProviderCompetitorRole.HOME),
+            score(obj, "strAwayTeam", "idAwayTeam", "strAwayTeamBadge", "intAwayScore", ProviderCompetitorRole.AWAY),
         )
         val status = mapStatus(obj.text("strStatus"), obj.text("strProgress"), obj.text("updated"))
         return ProviderScore(
@@ -463,19 +514,36 @@ internal class TheSportsDbProvider(
         obj: JsonObject,
         nameField: String,
         idField: String,
+        badgeField: String,
         role: ProviderCompetitorRole,
     ): ProviderCompetitor? = obj.text(nameField)?.let {
-        ProviderCompetitor(name = it, id = obj.text(idField), kind = ProviderCompetitorKind.TEAM, role = role)
+        ProviderCompetitor(
+            name = it,
+            id = obj.text(idField),
+            kind = ProviderCompetitorKind.TEAM,
+            role = role,
+            logoUrl = validHttpsLogoUrl(obj.text(badgeField)),
+        )
     }
 
     private fun score(
         obj: JsonObject,
         nameField: String,
         idField: String,
+        badgeField: String,
         valueField: String,
         role: ProviderCompetitorRole,
-    ): ProviderCompetitorScore? = competitor(obj, nameField, idField, role)?.let {
+    ): ProviderCompetitorScore? = competitor(obj, nameField, idField, badgeField, role)?.let {
         ProviderCompetitorScore(it, obj.text(valueField))
+    }
+
+    private fun validHttpsLogoUrl(raw: String?): String? = validHttpsUri(raw)?.toString()
+
+    private fun validHttpsUri(raw: String?): URI? = raw?.let { candidate ->
+        runCatching {
+            val uri = URI(candidate)
+            uri.takeIf { it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null && it.fragment == null }
+        }.getOrNull()
     }
 
     private fun mapStatus(rawStatus: String?, progress: String?, updated: String?): ProviderGameStatus? {

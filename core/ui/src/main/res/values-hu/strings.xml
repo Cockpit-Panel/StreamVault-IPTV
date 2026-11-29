@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Navigációs menü</string>
+    <string name="qr_url_tap_to_copy">Koppintson a hivatkozás másolásához</string>
+    <string name="qr_url_copied">Hivatkozás másolva</string>
 </resources>

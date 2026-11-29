@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">압축 파일, FTP 및 Usenet을 재생하려면 실행 중인 Stremio Service에 연결하세요.</string>
     <string name="stremio_service_required">Stremio Service를 설정하세요.</string>
     <string name="stremio_service_save">저장</string>
+    <string name="stremio_addon_panel_managed">제공업체에서 관리됨</string>
 </resources>

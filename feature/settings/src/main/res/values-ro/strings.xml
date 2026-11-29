@@ -1035,4 +1035,5 @@
     <string name="featured_random">Încearcă-ți norocul</string>
     <string name="featured_for_you">Pentru tine</string>
     <string name="featured_up_next">Episodul următor</string>
+    <string name="settings_sports_provider_panel_managed">Gestionat de furnizor — cheia API este ascunsă</string>
 </resources>

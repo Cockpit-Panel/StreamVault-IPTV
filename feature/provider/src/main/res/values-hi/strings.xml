@@ -136,4 +136,12 @@
     <string name="setup_stalker_load_movies_first_description">फ़िल्में लोड होने तक सीरीज़ को कतार में रखें।</string>
     <string name="setup_stalker_load_series_first_title">पहले सीरीज़</string>
     <string name="setup_stalker_load_series_first_description">सीरीज़ लोड होने तक फ़िल्मों को कतार में रखें।</string>
+    <string name="setup_select_service">सेवा चुनें</string>
+    <string name="setup_choose_service">अपनी सेवा चुनें</string>
+    <string name="setup_no_services_available">फ़िलहाल कोई सेवा उपलब्ध नहीं है। थोड़ी देर में फिर प्रयास करें।</string>
+    <string name="setup_service_unavailable">चयनित सेवा अब उपलब्ध नहीं है।</string>
+    <string name="setup_phone_pairing_send_to_tv">टीवी पर भेजें</string>
+    <string name="setup_phone_pairing_sent_title">टीवी पर भेजा गया</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault को विवरण मिल गए हैं और वह आपके टीवी पर सेवा की पुष्टि कर रहा है। आप इस पेज को बंद कर सकते हैं।</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">केवल लॉगिन विवरण वाले पोर्टल के लिए MAC खाली छोड़ें और उपयोगकर्ता नाम व पासवर्ड भरें।</string>
 </resources>

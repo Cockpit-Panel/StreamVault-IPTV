@@ -495,7 +495,7 @@ internal class SportsHubRepository @Inject constructor(
                 if (cacheKey != null) cacheEvents(cacheKey, resolved, providerEventLoad)
                 resolved to providerEventLoad
             }
-            publishEvents(baseEvents, range, now, window)
+            publishEvents(applyKnownTeamLogos(baseEvents, listOf(reusableProviderEvents)), range, now, window)
             val selectedEventProviderInstanceId = reusableProviderEvents.instanceId
             val scoreProviders = sportsProviderScoreSourceRouter.eligibleProviders(
                 configuredProviders,
@@ -553,7 +553,7 @@ internal class SportsHubRepository @Inject constructor(
                     events = scoreLoad.events,
                 ),
             )
-            publishEvents(resolvedEvents, range, now, window)
+            publishEvents(applyKnownTeamLogos(resolvedEvents, eventCatalogs), range, now, window)
             val metadata = withContext(dispatchers.default) {
                 withTimeoutOrNull(ENRICHMENT_TIMEOUT_MS) { sportsProviderMetadataRouter.load(
                     configs = configuredProviders,
@@ -563,9 +563,10 @@ internal class SportsHubRepository @Inject constructor(
                     now = Instant.ofEpochMilli(now),
                 ) } ?: LoadedSportsProviderMetadata()
             }
-            val events = sportsProviderMetadataRouter.enrichEvents(resolvedEvents, metadata).map { event ->
+            val enrichedEvents = sportsProviderMetadataRouter.enrichEvents(resolvedEvents, metadata).map { event ->
                 event.copy(providerAttributions = sportsProviderEventSourceRouter.attributions(event.provenance))
             }
+            val events = applyKnownTeamLogos(enrichedEvents, eventCatalogs, metadata, scoreLoad.scores.map { it.value })
             SportsDiagnostics.performance(
                 stage = if (cachedEvents == null) "window-cold" else "window-cache-hit",
                 elapsedMillis = SystemClock.elapsedRealtime() - loadStartedAt,
@@ -1057,6 +1058,51 @@ internal class SportsHubRepository @Inject constructor(
         val entries: List<SportsChannelIndexEntry>,
         val index: SportsChannelIndex,
     )
+
+    private fun applyKnownTeamLogos(
+        events: List<SportsEvent>,
+        catalogs: List<LoadedSportsProviderEvents>,
+        metadata: LoadedSportsProviderMetadata = LoadedSportsProviderMetadata(),
+        scores: List<com.streamvault.domain.sports.provider.ProviderScore> = emptyList(),
+    ): List<SportsEvent> {
+        val teamLogos = buildMap {
+            catalogs.forEach { catalog ->
+                catalog.events.forEach { providerEvent ->
+                    providerEvent.competitors.forEach { competitor ->
+                        competitor.logoUrl?.let { logo ->
+                            putIfAbsent(SportsAliasRegistry.normalizeTeamName(competitor.name), logo)
+                        }
+                    }
+                }
+            }
+            scores.forEach { score ->
+                score.scores.forEach { entry ->
+                    entry.competitor.logoUrl?.let { logo ->
+                        putIfAbsent(SportsAliasRegistry.normalizeTeamName(entry.competitor.name), logo)
+                    }
+                }
+            }
+            metadata.teams.values.forEach { entry ->
+                entry.value.team.logoUrl?.let { logo ->
+                    putIfAbsent(SportsAliasRegistry.normalizeTeamName(entry.value.team.name), logo)
+                }
+            }
+        }
+        if (teamLogos.isEmpty()) return events
+        return events.map { event ->
+            var changed = false
+            val updatedCompetitors = event.competitors.map { competitor ->
+                val resolvedLogo = competitor.logoUrl ?: teamLogos[competitor.canonicalName]
+                if (resolvedLogo != competitor.logoUrl) {
+                    changed = true
+                    competitor.copy(logoUrl = resolvedLogo)
+                } else {
+                    competitor
+                }
+            }
+            if (changed) event.copy(competitors = updatedCompetitors) else event
+        }
+    }
 
     private data class SportsIndexKey(
         val sources: List<SportsSourceKey>,

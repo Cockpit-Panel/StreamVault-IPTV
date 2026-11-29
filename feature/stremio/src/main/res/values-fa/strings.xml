@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">برای پخش بایگانی‌ها، FTP و Usenet به یک Stremio Service در حال اجرا متصل شوید.</string>
     <string name="stremio_service_required">Stremio Service را پیکربندی کنید.</string>
     <string name="stremio_service_save">ذخیره</string>
+    <string name="stremio_addon_panel_managed">مدیریت‌شده توسط ارائه‌دهنده</string>
 </resources>

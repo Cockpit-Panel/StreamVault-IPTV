@@ -1028,4 +1028,5 @@
     <string name="featured_random">Voy a tener suerte</string>
     <string name="featured_for_you">Para ti</string>
     <string name="featured_up_next">Siguiente episodio</string>
+    <string name="settings_sports_provider_panel_managed">Administrado por el proveedor — la clave API está oculta</string>
 </resources>

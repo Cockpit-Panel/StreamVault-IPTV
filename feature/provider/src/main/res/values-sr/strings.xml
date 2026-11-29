@@ -136,4 +136,12 @@
     <string name="setup_stalker_load_movies_first_description">Серије чекају у реду док се филмови не учитају.</string>
     <string name="setup_stalker_load_series_first_title">Прво серије</string>
     <string name="setup_stalker_load_series_first_description">Филмови чекају у реду док се серије не учитају.</string>
+    <string name="setup_select_service">Изаберите услугу</string>
+    <string name="setup_choose_service">Изаберите своју услугу</string>
+    <string name="setup_no_services_available">Тренутно нема доступних услуга. Покушајте поново ускоро.</string>
+    <string name="setup_service_unavailable">Изабрана услуга више није доступна.</string>
+    <string name="setup_phone_pairing_send_to_tv">Пошаљи на ТВ</string>
+    <string name="setup_phone_pairing_sent_title">Послато на ТВ</string>
+    <string name="setup_phone_pairing_sent_body">StreamVault је примио податке и проверава услугу на вашем ТВ-у. Можете затворити ову страницу.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">За портале само са креденцијалима, оставите MAC празно и унесите корисничко име и лозинку.</string>
 </resources>

@@ -10,6 +10,7 @@ import com.streamvault.domain.model.stremio.StremioPlaybackHistory
 import com.streamvault.domain.model.stremio.StremioCatalogRef
 import com.streamvault.domain.model.stremio.StremioManifest
 import com.streamvault.domain.model.stremio.StremioResourceKind
+import com.streamvault.domain.panel.CockpitPanelConfigSync
 import com.streamvault.domain.repository.StremioAddonRepository
 import com.streamvault.domain.phone.PhoneAddKind
 import com.streamvault.domain.phone.PhoneAddSession
@@ -34,7 +35,8 @@ class AddonsViewModel @Inject constructor(
     private val historyRepository: StremioPlaybackHistoryRepository,
     private val contentAccess: StremioContentAccess,
     private val phoneAddSession: PhoneAddSession,
-    @param:ApplicationContext private val context: Context
+    @param:ApplicationContext private val context: Context,
+    private val panelConfigSync: CockpitPanelConfigSync,
 ) : ViewModel() {
     val phoneAddState = phoneAddSession.state
 
@@ -70,6 +72,9 @@ class AddonsViewModel @Inject constructor(
     private val lastAutomaticRefreshAttemptAt = mutableMapOf<Long, Long>()
 
     init {
+        viewModelScope.launch {
+            runCatching { panelConfigSync.syncNow() }
+        }
         viewModelScope.launch {
             repository.observeAddons()
                 .catch { error ->
@@ -237,7 +242,8 @@ class AddonsViewModel @Inject constructor(
         performAddonAction(entry, action = { repository.setAddonEnabled(entry.addon.id, enabled) })
     }
 
-    fun removeAddon(entry: AddonEntry) {
+    fun removeAddon(entry: AddonsViewModel.AddonEntry) {
+        if (entry.addon.isPanelManaged) return
         performAddonAction(
             entry = entry,
             action = { repository.removeAddon(entry.addon.id) },

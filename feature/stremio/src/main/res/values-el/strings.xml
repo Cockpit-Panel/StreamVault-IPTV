@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Συνδέστε μια ενεργή υπηρεσία Stremio Service για αναπαραγωγή αρχείων συμπίεσης, FTP και Usenet.</string>
     <string name="stremio_service_required">Ρυθμίστε το Stremio Service.</string>
     <string name="stremio_service_save">Αποθήκευση</string>
+    <string name="stremio_addon_panel_managed">Υπό διαχείριση παρόχου</string>
 </resources>

@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">アーカイブ、FTP、Usenetを再生するには、実行中のStremio Serviceに接続してください。</string>
     <string name="stremio_service_required">Stremio Serviceを設定してください。</string>
     <string name="stremio_service_save">保存</string>
+    <string name="stremio_addon_panel_managed">プロバイダーによって管理</string>
 </resources>

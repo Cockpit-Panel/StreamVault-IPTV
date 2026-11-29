@@ -23,6 +23,23 @@ data class StremioAddon(
     }
 
     fun isCatalogEnabled(catalogKey: String): Boolean = catalogSettings[catalogKey] ?: true
+
+    val isPanelManaged: Boolean get() = catalogSettings[PANEL_MANAGED_SETTING_KEY] == true
+
+    override fun toString(): String = buildString {
+        append("StremioAddon(id=").append(id)
+        append(", installUrl=").append(if (isPanelManaged) "[REDACTED]" else installUrl)
+        append(", manifestId=").append(manifestId)
+        append(", name=").append(name)
+        append(", version=").append(version)
+        append(", enabled=").append(enabled)
+        append(", sortOrder=").append(sortOrder)
+        append(')')
+    }
+
+    companion object {
+        const val PANEL_MANAGED_SETTING_KEY = "__panel_managed"
+    }
 }
 
 /** Stable, non-secret identity for a configured addon install. */

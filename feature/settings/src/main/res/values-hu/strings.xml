@@ -1032,4 +1032,5 @@
     <string name="featured_random">Próbálj szerencsét</string>
     <string name="featured_for_you">Neked</string>
     <string name="featured_up_next">Következő epizód</string>
+    <string name="settings_sports_provider_panel_managed">Szolgáltató által kezelt — az API-kulcs rejtve van</string>
 </resources>

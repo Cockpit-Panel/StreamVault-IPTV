@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">إبقاء المسلسلات في الانتظار حتى يكتمل تحميل الأفلام.</string>
     <string name="setup_stalker_load_series_first_title">المسلسلات أولًا</string>
     <string name="setup_stalker_load_series_first_description">إبقاء الأفلام في الانتظار حتى يكتمل تحميل المسلسلات.</string>
+    <string name="setup_select_service">اختر الخدمة</string>
+    <string name="setup_choose_service">اختر خدمتك</string>
+    <string name="setup_no_services_available">لا توجد خدمات متاحة حالياً. حاول مرة أخرى بعد قليل.</string>
+    <string name="setup_service_unavailable">الخدمة المحددة لم تعد متاحة.</string>
+    <string name="setup_phone_pairing_send_to_tv">إرسال إلى التلفزيون</string>
+    <string name="setup_phone_pairing_sent_title">تم الإرسال إلى التلفزيون</string>
+    <string name="setup_phone_pairing_sent_body">تلقى StreamVault التفاصيل ويتحقق الآن من الخدمة على تلفزيونك. يمكنك إغلاق هذه الصفحة.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">للبوابات التي تعتمد على اسم المستخدم وكلمة المرور فقط، اترك حقل MAC فارغاً وأدخل بيانات الدخول.</string>
 </resources>

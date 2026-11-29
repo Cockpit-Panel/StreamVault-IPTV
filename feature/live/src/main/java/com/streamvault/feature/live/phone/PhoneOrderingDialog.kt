@@ -18,6 +18,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
+import com.streamvault.core.ui.components.CopyableQrUrlRow
 import com.streamvault.core.ui.components.dialogs.AppDialog
 import com.streamvault.core.ui.components.dialogs.PinDialog
 import com.streamvault.core.ui.design.BrowseShapes
@@ -56,6 +57,7 @@ private fun PhoneOrderingDialogContent(providerId: Long?, profileId: Long?, cate
             Column(Modifier.padding(28.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 Text(stringResource(R.string.live_phone_scan), color = OnSurface)
                 state.qr?.let { Image(it.asImageBitmap(), contentDescription = stringResource(R.string.live_phone_scan), modifier = Modifier.size(240.dp)) }
+                state.url?.let { CopyableQrUrlRow(url = it) }
                 if (state.failed) Text(stringResource(R.string.live_phone_error), color = OnSurface)
                 if (state.loading) androidx.compose.material3.CircularProgressIndicator()
                 TvButton(onClick = onDismiss) { Text(stringResource(R.string.live_phone_stop)) }

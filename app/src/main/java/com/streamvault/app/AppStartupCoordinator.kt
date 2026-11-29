@@ -10,6 +10,7 @@ import com.streamvault.app.tv.WatchNextManager
 import com.streamvault.data.manager.PendingBackupRestoreCoordinator
 import com.streamvault.data.sync.ProviderSyncLifecycle
 import com.streamvault.domain.manager.ProgramReminderManager
+import com.streamvault.domain.panel.CockpitPanelConfigSync
 import com.streamvault.domain.repository.DownloadManager
 import com.streamvault.player.timeshift.TimeshiftDiskManager
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -65,9 +66,11 @@ internal class AppStartupCoordinator internal constructor(
         pendingBackupRestoreCoordinator: Provider<PendingBackupRestoreCoordinator>,
         watchNextManager: Provider<WatchNextManager>,
         launcherRecommendationsManager: Provider<LauncherRecommendationsManager>,
-        tvInputChannelSyncManager: Provider<com.streamvault.app.tvinput.TvInputChannelSyncManager>
+        tvInputChannelSyncManager: Provider<com.streamvault.app.tvinput.TvInputChannelSyncManager>,
+        cockpitPanelConfigSync: Provider<CockpitPanelConfigSync>,
     ) : this(
         processTasks = listOf(
+            providerTask("cockpit-panel-config-sync", cockpitPanelConfigSync) { it.syncNow() },
             providerTask("work-registration", startupWorkRegistry) { it.register() },
             AppStartupTask("stale-timeshift-cleanup") {
                 TimeshiftDiskManager(context.applicationContext)

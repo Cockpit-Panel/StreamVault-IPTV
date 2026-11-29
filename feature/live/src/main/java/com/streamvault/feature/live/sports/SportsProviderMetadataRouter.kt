@@ -230,7 +230,21 @@ internal class SportsProviderMetadataRouter @Inject constructor(
             val leagueValue = league?.let {
                 SourcedValue(it, source, it.updatedAt, isStale = leagueResult?.isStale == true)
             }
+            val logoByCanonicalName = teams.mapNotNull { teamMeta ->
+                teamMeta.team.logoUrl?.let { logo ->
+                    SportsAliasRegistry.normalizeTeamName(teamMeta.team.name) to logo
+                }
+            }.toMap()
+            val updatedCompetitors = if (logoByCanonicalName.isEmpty()) {
+                event.competitors
+            } else {
+                event.competitors.map { competitor ->
+                    if (competitor.logoUrl != null) competitor
+                    else competitor.copy(logoUrl = logoByCanonicalName[competitor.canonicalName])
+                }
+            }
             event.copy(
+                competitors = updatedCompetitors,
                 metadataAttributionName = metadata.providerName,
                 provenance = event.provenance.copy(
                     sources = event.provenance.sources + source,

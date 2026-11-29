@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Meniu de navigare</string>
+    <string name="qr_url_tap_to_copy">Atingeți pentru a copia linkul</string>
+    <string name="qr_url_copied">Link copiat</string>
 </resources>

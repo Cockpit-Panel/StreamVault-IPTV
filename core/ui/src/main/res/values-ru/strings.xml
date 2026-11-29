@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Меню навигации</string>
+    <string name="qr_url_tap_to_copy">Нажмите, чтобы скопировать ссылку</string>
+    <string name="qr_url_copied">Ссылка скопирована</string>
 </resources>

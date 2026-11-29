@@ -156,4 +156,5 @@
     <string name="stremio_streaming_service_description">Connect a running Stremio Service to play archives, FTP and Usenet.</string>
     <string name="stremio_service_required">Configure Stremio Service.</string>
     <string name="stremio_service_save">Save</string>
+    <string name="stremio_addon_panel_managed">Managed by provider</string>
 </resources>

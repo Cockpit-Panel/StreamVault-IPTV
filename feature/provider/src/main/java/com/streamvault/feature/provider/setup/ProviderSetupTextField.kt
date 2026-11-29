@@ -27,6 +27,9 @@ import androidx.tv.material3.Text
 import com.streamvault.feature.provider.R
 import com.streamvault.core.ui.device.rememberIsTelevisionDevice
 import com.streamvault.core.ui.interaction.mouseClickable
+import com.streamvault.core.ui.design.BrowseColors
+import com.streamvault.core.ui.design.BrowseFocusSpec
+import com.streamvault.core.ui.design.BrowseShapes
 import com.streamvault.core.ui.design.browse.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -147,8 +150,11 @@ internal fun ProviderTextField(
         if (revealedPasswordIndex == idx) revealedPasswordIndex = null
     }
 
-    val borderColor by animateColorAsState(if (isFocused) Primary else SurfaceHighlight, tween(150), label = "border")
-    val bgColor     by animateColorAsState(if (isFocused) Surface  else SurfaceElevated, tween(150), label = "bg")
+    val bgColor by animateColorAsState(
+        if (isFocused) BrowseColors.SurfaceAccent else BrowseColors.ControlContainer,
+        tween(150),
+        label = "bg"
+    )
 
     Box(
         modifier = modifier
@@ -237,17 +243,20 @@ internal fun ProviderTextField(
             readOnly = isTelevisionDevice && !acceptsInput,
             keyboardOptions = keyboardOptions,
             keyboardActions = keyboardActions,
-            textStyle = MaterialTheme.typography.bodyMedium.copy(color = OnBackground),
+            textStyle = MaterialTheme.typography.bodyMedium.copy(color = BrowseColors.TextPrimary),
             visualTransformation = when {
                 !isPassword || isPasswordVisible -> VisualTransformation.None
                 else -> RevealingPasswordVisualTransformation(revealedPasswordIndex)
             },
-            cursorBrush = SolidColor(Primary),
+            cursorBrush = SolidColor(BrowseColors.Brand),
             decorationBox = { innerTextField ->
                 Row(
                     modifier = Modifier
-                        .background(bgColor, RoundedCornerShape(10.dp))
-                        .border(if (isFocused) 2.dp else 1.dp, borderColor, RoundedCornerShape(10.dp))
+                        .background(bgColor, BrowseShapes.Control)
+                        .then(
+                            if (isFocused) Modifier.border(BrowseFocusSpec.SelectableRingWidth, BrowseColors.Focus, BrowseShapes.Control)
+                            else Modifier
+                        )
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -256,7 +265,7 @@ internal fun ProviderTextField(
                         contentAlignment = Alignment.CenterStart
                     ) {
                         if (fieldValue.text.isEmpty()) {
-                            Text(text = placeholder, style = MaterialTheme.typography.bodyMedium, color = OnSurfaceDim)
+                            Text(text = placeholder, style = MaterialTheme.typography.bodyMedium, color = BrowseColors.TextSecondary)
                         }
                         innerTextField()
                     }
@@ -292,7 +301,7 @@ internal fun ProviderTextField(
                         ) {
                             PasswordVisibilityGlyph(
                                 isVisible = isPasswordVisible,
-                                tint = if (isFocused) Primary else OnSurfaceDim,
+                                tint = BrowseColors.TextPrimary,
                                 modifier = Modifier.align(Alignment.Center)
                             )
                         }

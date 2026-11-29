@@ -132,4 +132,12 @@
     <string name="setup_stalker_load_movies_first_description">A sorozatok várakozzanak, amíg a filmek betöltődnek.</string>
     <string name="setup_stalker_load_series_first_title">Először a sorozatok</string>
     <string name="setup_stalker_load_series_first_description">A filmek várakozzanak, amíg a sorozatok betöltődnek.</string>
+    <string name="setup_select_service">Szolgáltatás kiválasztása</string>
+    <string name="setup_choose_service">Válassza ki a szolgáltatását</string>
+    <string name="setup_no_services_available">Jelenleg nem érhető el szolgáltatás. Próbálja újra rövidesen.</string>
+    <string name="setup_service_unavailable">A kiválasztott szolgáltatás már nem érhető el.</string>
+    <string name="setup_phone_pairing_send_to_tv">Küldés a TV-re</string>
+    <string name="setup_phone_pairing_sent_title">Elküldve a TV-re</string>
+    <string name="setup_phone_pairing_sent_body">A StreamVault megkapta az adatokat, és ellenőrzi a szolgáltatást a TV-jén. Bezárhatja ezt az oldalt.</string>
+    <string name="setup_phone_pairing_stalker_credentials_hint">Csak belépési adatokkal működő portáloknál hagyja üresen a MAC-címet, és adja meg a felhasználónevet és a jelszót.</string>
 </resources>

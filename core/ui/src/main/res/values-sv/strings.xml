@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="navigation_menu">Navigeringsmeny</string>
+    <string name="qr_url_tap_to_copy">Tryck för att kopiera länken</string>
+    <string name="qr_url_copied">Länk kopierad</string>
 </resources>

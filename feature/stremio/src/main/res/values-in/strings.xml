@@ -157,4 +157,5 @@
     <string name="stremio_streaming_service_description">Hubungkan Stremio Service yang berjalan untuk memutar arsip, FTP, dan Usenet.</string>
     <string name="stremio_service_required">Konfigurasikan Stremio Service.</string>
     <string name="stremio_service_save">Simpan</string>
+    <string name="stremio_addon_panel_managed">Dikelola oleh penyedia</string>
 </resources>
