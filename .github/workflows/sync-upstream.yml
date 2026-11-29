@@ -76,12 +76,13 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
           cache: gradle
 
-      - name: Set up Android SDK
+      - name: Accept Android SDK licenses
         if: steps.overlay.outputs.no_changes != 'true'
-        uses: android-actions/setup-android@v3
+        shell: bash
+        run: yes | "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
 
       - name: Prepare optional signing
         if: steps.overlay.outputs.no_changes != 'true'
